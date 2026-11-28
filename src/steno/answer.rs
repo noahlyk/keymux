@@ -423,10 +423,18 @@ fn reverse_rows(base: &Translator, text: &str, ask: Ask, cancelled: &dyn Fn() ->
     let words: Vec<&str> = spans.iter().map(|&(s, e)| &text[s..e]).collect();
     let segments = reverse::reverse_phrase_cancellable(base, base.dictionary(), text, cancelled);
     let mut rows = Vec::new();
-    for (word, segment) in words.iter().zip(&segments) {
+    // A segment is one word, or several when one phrase entry writes them all
+    let mut at = 0;
+    for segment in &segments {
+        let covered = segment.as_ref().map_or(1, |s| s.words);
+        let word = segment
+            .as_ref()
+            .map_or_else(|| words[at].to_string(), |s| s.text.clone());
+        at += covered;
+        let word = word.as_str();
         let Some(segment) = segment else {
             rows.push(Row {
-                word: (*word).to_string(),
+                word: word.to_string(),
                 strokes: Vec::new(),
                 mark: Mark::Missing,
             });
@@ -439,7 +447,7 @@ fn reverse_rows(base: &Translator, text: &str, ask: Ask, cancelled: &dyn Fn() ->
         };
         let real = mark == Mark::Entry;
         rows.push(Row {
-            word: (*word).to_string(),
+            word: word.to_string(),
             strokes: segment.strokes.clone(),
             mark,
         });
@@ -507,6 +515,9 @@ mod tests {
         "AEU": "I",
         "APL": "am",
         "KAEUBG": "cake",
+        "-F": "of",
+        "-FT": "of the",
+        "KAT/-T": "cat the",
         "KA": "ca"
     }"#;
 
@@ -572,6 +583,31 @@ mod tests {
         assert_eq!(rows[2].0, "nvim");
         assert_eq!(rows[2].2, Mark::Fingerspelled);
         assert_eq!(rows[2].1, "TPH/SR*/SKW*/PH*");
+    }
+
+    #[test]
+    fn a_phrase_entry_is_answered_as_one_row_in_place_of_its_words() {
+        // `of the` is one stroke, `of` and `the` are two
+        let rows = outlines(&ask("of the", ALL));
+        assert_eq!(
+            rows[0],
+            ("of the".to_string(), "-FT".to_string(), Mark::Entry)
+        );
+        assert_eq!(rows.len(), 1);
+        // in a longer phrase it replaces only the words it covers
+        let rows = outlines(&ask("cat of the cat", ALL));
+        let shown: Vec<(&str, &str)> = rows.iter().map(|r| (r.0.as_str(), r.1.as_str())).collect();
+        assert_eq!(shown, [("cat", "KAT"), ("of the", "-FT"), ("cat", "KAT")]);
+        // the totals count the strokes the best outlines take
+        assert_eq!(ask("of the", ALL).totals().0, 1);
+    }
+
+    #[test]
+    fn a_phrase_entry_that_takes_no_fewer_strokes_than_its_words_is_not_used() {
+        // `cat the` is two strokes, the same as `cat` then `the`
+        let rows = outlines(&ask("cat the", ALL));
+        let shown: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(shown, ["cat", "the"]);
     }
 
     #[test]

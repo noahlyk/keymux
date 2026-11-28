@@ -7,7 +7,7 @@
 //! letter at a time is a materially worse answer than a real outline, not just a different-
 //! looking one, and a caller showing the answer to someone has reason to say which it got.
 
-use super::commands::{exact_strokes, ranked_strokes, word_spans};
+use super::commands::{exact_spans, ranked_strokes, word_spans, Span};
 use super::compose;
 use super::dict::Dictionary;
 use super::layout::Layout;
@@ -67,7 +67,13 @@ pub struct Segment {
     /// The entries a word with none of its own was written from (`["everybody", "'s"]`, see
     /// [`super::compose`]), when it was.
     pub composed_of: Option<Vec<String>>,
+    /// How many words of the query it covers: one, or several when a single phrase entry writes
+    /// them all (`of the` as `-FT`)
+    pub words: usize,
 }
+
+/// The most words one phrase entry is looked for over.
+const MAX_PHRASE_WORDS: usize = 8;
 
 /// `phrase`'s reverse lookup, one segment per word in order.
 ///
@@ -115,24 +121,52 @@ pub fn reverse_phrase_cancellable(
                     .join(" ")
             })
             .collect();
-        let as_segment = |word: &str, strokes: Vec<u32>| Segment {
+        let as_segment = |word: &str, strokes: Vec<u32>, words: usize| Segment {
             text: word.to_string(),
             strokes,
             fingerspelled: false,
             composed_of: None,
+            words,
         };
-        match exact_strokes(base, &wants, &candidates[start..end]) {
-            Some(exact) => chosen.extend(
-                words[start..end]
-                    .iter()
-                    .zip(exact)
-                    .map(|(&w, s)| Some(as_segment(w, s))),
-            ),
+        // The text of words `from..to` as typed, spaces squeezed
+        let text_of = |from: usize, to: usize| {
+            phrase[spans[from].0..spans[to - 1].1]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        // Each word's ways to be written, from word `i` on: a phrase entry for the words from
+        // here (longest first), when it takes fewer strokes than the words one by one, then the
+        // word's own outlines
+        let options: Vec<Vec<Span>> = (start..end)
+            .map(|i| {
+                let mut list: Vec<Span> = Vec::new();
+                for len in (2..=(end - i).min(MAX_PHRASE_WORDS)).rev() {
+                    let alone: usize = (i..i + len).map(|w| candidates[w][0].len()).sum();
+                    list.extend(
+                        ranked_strokes(dict, &text_of(i, i + len))
+                            .into_iter()
+                            .filter(|strokes| strokes.len() < alone)
+                            .map(|strokes| (len, strokes)),
+                    );
+                }
+                list.extend(candidates[i].iter().map(|strokes| (1, strokes.clone())));
+                list
+            })
+            .collect();
+        match exact_spans(base, &wants, &options) {
+            Some(exact) => {
+                let mut at = start;
+                for (len, strokes) in exact {
+                    chosen.push(Some(as_segment(&text_of(at, at + len), strokes, len)));
+                    at += len;
+                }
+            }
             None => chosen.extend(
                 words[start..end]
                     .iter()
                     .zip(&candidates[start..end])
-                    .map(|(&w, opts)| opts.first().cloned().map(|s| as_segment(w, s))),
+                    .map(|(&w, opts)| opts.first().cloned().map(|s| as_segment(w, s, 1))),
             ),
         }
         start = end;
@@ -157,6 +191,7 @@ pub(crate) fn missing_word(
                 strokes: found.strokes,
                 fingerspelled: false,
                 composed_of: Some(found.pieces),
+                words: 1,
             });
         }
     }
@@ -165,6 +200,7 @@ pub(crate) fn missing_word(
         strokes: found.strokes,
         fingerspelled: found.fingerspelled,
         composed_of: None,
+        words: 1,
     })
 }
 
@@ -274,11 +310,35 @@ mod tests {
                 strokes: vec![Layout::plover().parse_stroke("KAT").unwrap()],
                 fingerspelled: false,
                 composed_of: None,
+                words: 1,
             })]
         );
         let (words, strokes) = display(&segments);
         assert_eq!(words, "cat");
         assert_eq!(strokes, "KAT");
+    }
+
+    #[test]
+    fn a_phrase_entry_covers_its_words_in_one_segment() {
+        let mut dict = Dictionary::default();
+        dict.merge_json(
+            r#"{"KAT": "cat", "-F": "of", "-T": "the", "-FT": "of the"}"#,
+            &Layout::plover(),
+        )
+        .unwrap();
+        let base = Translator::new(dict.clone());
+        let segments = reverse_phrase(&base, &dict, "cat of the cat");
+        let shown: Vec<(&str, usize)> = segments
+            .iter()
+            .map(|s| {
+                let s = s.as_ref().unwrap();
+                (s.text.as_str(), s.words)
+            })
+            .collect();
+        assert_eq!(shown, [("cat", 1), ("of the", 2), ("cat", 1)]);
+        let (words, strokes) = display(&segments);
+        assert_eq!(words, "cat of the cat");
+        assert_eq!(strokes, "KAT / -FT / KAT");
     }
 
     #[test]

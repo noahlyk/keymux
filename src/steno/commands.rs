@@ -327,47 +327,73 @@ pub(crate) fn ranked_strokes(dict: &Dictionary, word: &str) -> Vec<Vec<u32>> {
     found
 }
 
+/// One way to write the words from some word on: `len` words in a row (more than one for a
+/// phrase entry), typed by these strokes.
+pub(crate) type Span = (usize, Vec<u32>);
+
 /// One stroke sequence per word that together type the text exactly, or `None`.
 /// `wants[i]` is the text that should be typed once word `i` is done.
 /// `base` is a fresh translator, so the run starts with no leading space.
+#[cfg(test)]
 pub(crate) fn exact_strokes(
     base: &Translator,
     wants: &[String],
     candidates: &[Vec<Vec<u32>>],
 ) -> Option<Vec<Vec<u32>>> {
-    let mut chosen = Vec::new();
-    let mut budget = SEARCH_BUDGET;
-    search(base, wants, candidates, &mut budget, &mut chosen).then_some(chosen)
+    let options: Vec<Vec<Span>> = candidates
+        .iter()
+        .map(|strokes| strokes.iter().map(|s| (1, s.clone())).collect())
+        .collect();
+    exact_spans(base, wants, &options)
+        .map(|spans| spans.into_iter().map(|(_, strokes)| strokes).collect())
 }
 
-/// Depth-first search over each word's stroke sequences. A choice is kept when the
-/// text so far is exactly the words up to it. Each try runs on a copy of the
-/// translator, so a rejected choice leaves nothing behind.
+/// The words written by a run of entries, each covering one word or several (a phrase entry),
+/// that together type the text exactly, or `None`. `options[i]` are the ways to write the words
+/// from word `i` on, tried in order, and `wants[i]` the text that should be typed once word `i`
+/// is done, so an option of `len` words must leave `wants[i + len - 1]`.
+pub(crate) fn exact_spans(
+    base: &Translator,
+    wants: &[String],
+    options: &[Vec<Span>],
+) -> Option<Vec<Span>> {
+    let mut chosen = Vec::new();
+    let mut budget = SEARCH_BUDGET;
+    search(base, wants, options, &mut budget, &mut chosen).then_some(chosen)
+}
+
+/// Depth-first search over the ways to write each word. A choice is kept when the text so far
+/// is exactly the words up to it. Each try runs on a copy of the translator, so a rejected
+/// choice leaves nothing behind.
 fn search(
     translator: &Translator,
     wants: &[String],
-    candidates: &[Vec<Vec<u32>>],
+    options: &[Vec<Span>],
     budget: &mut usize,
-    chosen: &mut Vec<Vec<u32>>,
+    chosen: &mut Vec<Span>,
 ) -> bool {
-    let i = chosen.len();
-    if i == wants.len() {
+    let at: usize = chosen.iter().map(|(len, _)| len).sum();
+    if at == wants.len() {
         return true;
     }
-    for option in &candidates[i] {
+    for (len, option) in &options[at] {
         if *budget == 0 {
             return false;
         }
         *budget -= 1;
+        let end = at + len;
+        if end > wants.len() {
+            continue;
+        }
         let mut next = translator.clone();
         let mut fits = true;
         for &bits in option {
             next.stroke(bits);
             fits &= !next.was_unmatched();
         }
-        if fits && next.text() == wants[i] {
-            chosen.push(option.clone());
-            if search(&next, wants, candidates, budget, chosen) {
+        if fits && next.text() == wants[end - 1] {
+            chosen.push((*len, option.clone()));
+            if search(&next, wants, options, budget, chosen) {
                 return true;
             }
             chosen.pop();

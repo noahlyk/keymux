@@ -304,7 +304,7 @@ pub enum StenoAction {
     },
     /// Look a word, phrase, or stroke up, whichever it is: `keymux steno lookup cat` lists every
     /// stroke that types it, best first, then longer words that start with it; `keymux steno
-    /// lookup "tell me how"` does each word of a phrase; and `keymux steno lookup KAT/-D` (all
+    /// lookup "tell me how"` does each word of a phrase, or one outline for the words a phrase entry writes together; and `keymux steno lookup KAT/-D` (all
     /// caps, valid notation) finds what that stroke types instead. A word with no entry is
     /// composed from entries or fingerspelled, and marked (quotes, or a note). It resolves
     /// against the steno layer you run: its dictionaries, plugin, extra keys and join key.
