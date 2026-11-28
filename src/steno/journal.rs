@@ -95,6 +95,11 @@ pub struct History {
     pub formatter: Formatter,
     /// What is on screen, as far as it is known
     pub screen: String,
+    /// Where in [`Self::screen`] the last key press (a `{#...}` combination such as Tab) was
+    /// sent: the text before it is not part of a word typed after it, even one attached to it
+    /// (`{#Tab}{^}`), since the key put something between them that `screen` does not hold.
+    /// Never past the end of `screen` (see [`Self::keep_keys_mark`]).
+    pub keys_at: Option<usize>,
     /// Groups of translations that undo took back, last group on top. Redo puts one back. Any
     /// new input empties it.
     pub redo: Vec<Vec<Translation>>,
@@ -159,6 +164,14 @@ impl History {
         };
     }
 
+    /// Text was taken off the end of the screen: a key press mark past the end moves back to it.
+    pub fn keep_keys_mark(&mut self) {
+        let end = self.screen.len();
+        if let Some(at) = self.keys_at.as_mut() {
+            *at = (*at).min(end);
+        }
+    }
+
     /// The text that undoing would take back, if anything is recorded.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -201,6 +214,12 @@ impl History {
             return false;
         };
         let machine = last.machine;
+        let recorded = self.backspace_recorded(last, machine);
+        self.keep_keys_mark();
+        recorded
+    }
+
+    fn backspace_recorded(&mut self, last: Translation, machine: MachineId) -> bool {
         match last.origin.clone() {
             Origin::Typed(mut text) => {
                 self.screen.pop();

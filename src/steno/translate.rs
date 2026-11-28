@@ -859,13 +859,16 @@ impl Translator {
         let mut copy = self.clone();
         copy.plugin_deadline = wait;
         copy.budget.set_preview();
-        let before = journal::lock(&copy.shared).screen.clone();
+        let (before, keys_at) = {
+            let history = journal::lock(&copy.shared);
+            (history.screen.clone(), history.keys_at)
+        };
         let output = copy.stroke(stroke);
         let after = journal::lock(&copy.shared).screen.clone();
         let outline = copy.last_outline();
         let groups = copy.plugin_groups.clone();
         let read = copy.plugin_read.is_some();
-        let word = super::preview::changed_word(&before, &after);
+        let word = super::preview::changed_word_after(&before, &after, keys_at);
         let acts = copy.transparent
             || copy.ran_macro
             || matches!(&output, Some(StenoOutput::Ops(ops))
@@ -1170,6 +1173,7 @@ impl Translator {
                             .nth_back(count - 1)
                             .map_or(0, |(at, _)| at);
                         self.hist.screen.truncate(cut);
+                        self.hist.keep_keys_mark();
                     }
                     out.push(OutputOp::Backspaces(count));
                 }
@@ -1178,7 +1182,10 @@ impl Translator {
                     out.push(OutputOp::Text(text));
                 }
                 Op::Combo(combo) => match key_events(&combo) {
-                    Ok(events) => out.push(OutputOp::Keys(events)),
+                    Ok(events) => {
+                        self.hist.keys_at = Some(self.hist.screen.len());
+                        out.push(OutputOp::Keys(events));
+                    }
                     Err(e) => warn!("steno key combination not sent: {e}"),
                 },
                 Op::Command(command) => out.push(OutputOp::Command(command)),
@@ -2303,6 +2310,38 @@ pub extern "C" fn joins(bits: i64) -> i32 {
         assert_eq!((preview.kind, preview.text.as_str()), (Kind::Text, "today"));
         assert_eq!(word, "today");
         assert_eq!(preview.outline, vec![stroke("KPA"), stroke("TKAOEU")]);
+    }
+
+    #[test]
+    fn a_preview_after_a_key_press_is_only_the_word_after_it() {
+        use crate::steno::preview::Kind;
+        let mut t = translator(
+            r#"{"KAT": "cat", "R": "are", "STR": "center", "TA*B": "{#Tab}{^}", "R-R": "{#Return}"}"#,
+        );
+        for s in ["KAT", "R", "TA*B"] {
+            t.stroke(stroke(s));
+        }
+        // `are` then Tab, attached: the screen record reads `cat are` + `are`, the screen
+        // `are<Tab>are`
+        for (s, shown) in [("R", "are"), ("STR", "center")] {
+            let preview = t.preview(stroke(s));
+            assert_eq!((preview.kind, preview.text.as_str()), (Kind::Text, shown));
+        }
+        t.stroke(stroke("R"));
+        assert_eq!(t.preview(stroke("STR")).text, "center");
+        // A key press with a space after it: the word as ever
+        t.stroke(stroke("R-R"));
+        assert_eq!(t.preview(stroke("KAT")).text, "cat");
+        // Undone back past the key press: a word typed there again is whole
+        let mut t = translator(r#"{"KAT": "cat", "TA*B": "{#Tab}{^}", "-G": "{^ing}"}"#);
+        for s in ["KAT", "TA*B", "KAT"] {
+            t.stroke(stroke(s));
+        }
+        t.stroke(UNDO_STROKE);
+        t.stroke(UNDO_STROKE);
+        assert_eq!(t.text(), "");
+        t.stroke(stroke("KAT"));
+        assert_eq!(t.preview(stroke("-G")).text, "catting");
     }
 
     #[test]

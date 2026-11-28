@@ -83,6 +83,15 @@ pub struct Struck {
 /// text away.
 #[must_use]
 pub fn changed_word(before: &str, after: &str) -> String {
+    changed_word_after(before, after, None)
+}
+
+/// [`changed_word`], starting no earlier than `keys_at`, where a key press such as Tab was sent.
+///
+/// A word attached after the key (`{#Tab}{^}`) is its own on screen, not part of the word
+/// before it. A change that reaches back before `keys_at` is taken as [`changed_word`] takes it.
+#[must_use]
+pub fn changed_word_after(before: &str, after: &str, keys_at: Option<usize>) -> String {
     let mut at = before
         .bytes()
         .zip(after.bytes())
@@ -104,6 +113,9 @@ pub fn changed_word(before: &str, after: &str) -> String {
             .find(|(_, c)| c.is_whitespace())
             .map_or(0, |(i, c)| i + c.len_utf8())
     };
+    let start = keys_at
+        .filter(|&keys| keys <= at && keys > start && after.is_char_boundary(keys))
+        .unwrap_or(start);
     after[start..].trim().to_string()
 }
 
@@ -368,6 +380,24 @@ mod tests {
             "a character boundary is kept"
         );
         assert_eq!(changed_word("x", "x in the"), "in the");
+    }
+
+    #[test]
+    fn the_changed_word_starts_no_earlier_than_a_key_press() {
+        // `just`, Tab, then `are` attached: the record holds no Tab
+        assert_eq!(changed_word_after("a just", "a justare", Some(6)), "are");
+        assert_eq!(changed_word_after("a just", "a just are", Some(6)), "are");
+        assert_eq!(
+            changed_word_after("a just", "a justing", Some(2)),
+            "justing",
+            "a key press before the word"
+        );
+        assert_eq!(
+            changed_word_after("a just", "a jest", Some(6)),
+            "jest",
+            "a change from before the key press"
+        );
+        assert_eq!(changed_word_after("a just", "a justare", None), "justare");
     }
 
     #[test]
