@@ -111,6 +111,11 @@ struct Table {
     /// The theory's dictionary keys are spelled in this notation (`"spelled": "keys"`): a key that
     /// is not Plover's notation is read with the table, and is how that outline is written
     spelled: bool,
+    /// A stroke whose outline is written with another spelling of its vowel chord's entry (the
+    /// file's `ascii` for that entry, such as `Ʊ` for `Ü`): the stroke and the chord, the
+    /// spelling, and whether a one-stroke outline gave it (those win). See
+    /// [`Notation::vowel_spellings_of`].
+    vowel_spellings: HashMap<(u32, u32), (String, bool)>,
 }
 
 /// A stable hash of an outline's strokes, to look it up in [`Table::agree`].
@@ -271,10 +276,95 @@ impl Notation {
         };
         let table = Arc::make_mut(table);
         table.outlines.reserve(count);
-        for (strokes, key) in found {
-            table.outlines.entry(strokes).or_insert(key);
+        for (strokes, key) in &found {
+            table
+                .outlines
+                .entry(strokes.clone())
+                .or_insert_with(|| key.clone());
         }
+        let spellings = self.vowel_spellings_of(&found);
+        self.keep_vowel_spellings(spellings);
         count
+    }
+
+    /// The strokes of `outlines` (strokes and how they are written) whose vowel chord is written
+    /// with another spelling of its entry (the file's `ascii` for a middle entry, such as `Ʊ` for
+    /// `Ü`): each stroke and chord, the spelling, and whether the outline is one stroke. A theory
+    /// writes one chord two ways when it stands for two sounds (lyk's `AO`, `KÜL` and `BƱK`), and
+    /// a stroke drawn from its groups ([`Self::pieces`]) keeps that spelling.
+    fn vowel_spellings_of(
+        &self,
+        outlines: &[(Vec<u32>, String)],
+    ) -> Vec<((u32, u32), String, bool)> {
+        let Some(table) = &self.table else {
+            return Vec::new();
+        };
+        let others: Vec<(&str, &str)> = table
+            .ascii
+            .iter()
+            .filter(|(symbol, _)| table.middle.iter().any(|(_, spelling)| spelling == symbol))
+            .map(|(symbol, other)| (symbol.as_str(), other.as_str()))
+            .collect();
+        let mut out = Vec::new();
+        if others.is_empty() {
+            return out;
+        }
+        for (strokes, written) in outlines {
+            if !others.iter().any(|(_, other)| written.contains(other)) {
+                continue;
+            }
+            let parts: Vec<&str> = written.split('/').collect();
+            if parts.len() != strokes.len() {
+                continue;
+            }
+            for (&bits, part) in strokes.iter().zip(parts) {
+                let Some(groups) = self.written_groups(part) else {
+                    continue;
+                };
+                let pieces = self.pieces(bits, Mode::Split(&groups));
+                for (symbol, other) in &others {
+                    let Some(chord) = pieces.iter().find(|p| p.text == *symbol).map(|p| p.keys)
+                    else {
+                        continue;
+                    };
+                    let respelled: String = pieces
+                        .iter()
+                        .map(|p| {
+                            if p.keys == chord {
+                                *other
+                            } else {
+                                p.text.as_str()
+                            }
+                        })
+                        .collect();
+                    if respelled == part {
+                        out.push(((bits, chord), (*other).to_string(), strokes.len() == 1));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Keep what [`Self::vowel_spellings_of`] found: the first for each stroke and chord, a
+    /// one-stroke outline's over a longer one's.
+    fn keep_vowel_spellings(&mut self, spellings: Vec<((u32, u32), String, bool)>) {
+        if spellings.is_empty() {
+            return;
+        }
+        let Some(table) = self.table.as_mut() else {
+            return;
+        };
+        let table = Arc::make_mut(table);
+        for (key, spelling, one_stroke) in spellings {
+            match table.vowel_spellings.get(&key) {
+                Some((_, true)) => {}
+                Some((_, false)) if !one_stroke => {}
+                _ => {
+                    table.vowel_spellings.insert(key, (spelling, one_stroke));
+                }
+            }
+        }
     }
 
     /// The notation in the file at `path`; plain when it cannot be read (logged).
@@ -385,11 +475,13 @@ impl Notation {
             kept.push((strokes, short.to_string()));
         }
         if let Some(table) = notation.table.as_mut().and_then(Arc::get_mut) {
-            for (strokes, short) in kept {
+            for (strokes, short) in &kept {
                 table.by_short.insert(short.clone(), strokes.clone());
-                table.outlines.insert(strokes, short);
+                table.outlines.insert(strokes.clone(), short.clone());
             }
         }
+        let spellings = notation.vowel_spellings_of(&kept);
+        notation.keep_vowel_spellings(spellings);
         notation.check_round_trips();
         Ok(notation)
     }
@@ -502,8 +594,12 @@ impl Notation {
         if let Some((keys, spelling)) =
             chord.and_then(|chord| table.middle.iter().find(|(keys, _)| *keys == chord))
         {
+            // Grouped as its outline is written: the spelling that outline gave the chord
+            let respelled = matches!(mode, Mode::Split(_))
+                .then(|| table.vowel_spellings.get(&(bits, *keys)))
+                .flatten();
             out.push(Piece {
-                text: spelling.clone(),
+                text: respelled.map_or_else(|| spelling.clone(), |(text, _)| text.clone()),
                 keys: *keys,
             });
             rest &= !keys;
@@ -1596,6 +1692,39 @@ mod tests {
             table.outlines.len()
         );
         assert!(took.as_secs_f64() < 2.0, "{took:?}");
+    }
+
+    #[test]
+    fn a_vowel_chord_spelled_another_way_by_a_key_is_drawn_so() {
+        let dir = crate::test_dir::TestDir::new("keymux-notation-vowel-spellings");
+        let theory = dir.join("lyk");
+        std::fs::create_dir_all(&theory).unwrap();
+        // `AO` is `Ü`, and `Ʊ` reads as it too: a key may write it either way
+        std::fs::write(
+            theory.join(FILE_NAME),
+            r#"{"number": "letters", "left": {"PW": "B"}, "right": {"-BG": "K"},
+                "middle": {"AO": "Ü"}, "ascii": {"Ü": "Ʊ"}, "spelled": "keys"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            theory.join("02-words.json"),
+            "{\"BƱK\": \"book\", \"KÜL\": \"cool\", \"BƱK/KAEUS\": \"bookcase\"}",
+        )
+        .unwrap();
+        let layout = Layout::plover_with(&['+']).unwrap();
+        let n = Notation::load(layout.clone(), &[dir.to_path_buf()], &dir.join("cache"));
+        let s = |text: &str| layout.parse_stroke(text).unwrap();
+        // Drawn from its groups (the tape, the preview, the diagram), not only as a whole
+        assert_eq!(n.render_stroke(s("PWAOBG")), "BƱK");
+        assert_eq!(n.render_stroke(s("KAOL")), "KÜL");
+        assert_eq!(
+            n.render_strokes_split(&[s("PWAOBG")], Some(&[vec![s("PW"), s("AO"), s("-BG")]])),
+            "BƱK"
+        );
+        // The overlay builds its notation from the shared text: the same there
+        let shared = Notation::from_json(layout.clone(), n.source().unwrap()).unwrap();
+        assert_eq!(shared.render_stroke(s("PWAOBG")), "BƱK");
+        assert_eq!(shared.render_stroke(s("KAOL")), "KÜL");
     }
 
     /// A theory whose keys are spelled in its notation (`"spelled": "keys"`): the dictionary
