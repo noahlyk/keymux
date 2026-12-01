@@ -519,6 +519,11 @@
     //
     per_keyboard_inherits_global_layout: true,
 
+    // With inheritance on, a layer an override names that the global config also has keeps the
+    // global layer's remaps and adds its own on top (kind, priority and disabled_in_game_mode
+    // come from the override). false: the override's layer replaces the global one whole.
+    per_keyboard_merges_layers: true,
+
     // ============================================================================
     // PER-KEYBOARD OVERRIDES
     // ============================================================================

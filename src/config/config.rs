@@ -778,6 +778,13 @@ pub struct Config {
     #[serde(default = "default_true_bool")]
     pub per_keyboard_inherits_global_layout: bool,
 
+    /// With inheritance on, a layer a keyboard override names that the global config also has
+    /// keeps the global layer's remaps and adds its own on top (default: true). Its kind,
+    /// priority and `disabled_in_game_mode` come from the override. Set false for the old
+    /// behavior: the override's layer replaces the global one whole.
+    #[serde(default = "default_true_bool")]
+    pub per_keyboard_merges_layers: bool,
+
     /// A layer that is already on when the daemon starts a keyboard, instead of only the base
     /// layer. Per-keyboard `default_layer` overrides this for that keyboard.
     #[serde(default)]
@@ -1433,7 +1440,18 @@ impl Config {
                 // MERGE layers: extend global layers with per-keyboard layers
                 // Per-keyboard layers override global ones for the same layer names
                 if let Some(layers) = &override_cfg.layers {
-                    config.layers.extend(layers.clone());
+                    for (name, layer) in layers {
+                        let merged = match config.layers.get(name) {
+                            Some(global) if self.per_keyboard_merges_layers => {
+                                let mut merged = layer.clone();
+                                merged.remaps.clone_from(&global.remaps);
+                                merged.remaps.extend(layer.remaps.clone());
+                                merged
+                            }
+                            _ => layer.clone(),
+                        };
+                        config.layers.insert(name.clone(), merged);
+                    }
                 }
 
                 // MERGE game_mode: extend global game_mode remaps with per-keyboard game_mode remaps
@@ -1443,6 +1461,12 @@ impl Config {
 
                 if let Some(layer) = &override_cfg.default_layer {
                     config.default_layer = Some(layer.clone());
+                }
+                if let Some(ms) = override_cfg.double_tap_window_ms {
+                    config.double_tap_window_ms = Some(ms);
+                }
+                if let Some(ms) = override_cfg.oneshot_timeout_ms {
+                    config.oneshot_timeout_ms = Some(ms);
                 }
 
                 config
@@ -1466,6 +1490,7 @@ impl Config {
                     oneshot_timeout_ms: override_cfg.oneshot_timeout_ms.or(self.oneshot_timeout_ms),
                     hot_config_reload: self.hot_config_reload, // Keep global hot reload setting
                     per_keyboard_inherits_global_layout: self.per_keyboard_inherits_global_layout, // Keep global setting
+                    per_keyboard_merges_layers: self.per_keyboard_merges_layers,
                     default_layer: override_cfg.default_layer.clone(),
                     overlay: self.overlay.clone(), // The overlay is one per screen, not per keyboard
                     commands: self.commands.clone(), // Named commands and trust are global
@@ -2456,6 +2481,44 @@ mod tests {
                 .default_layer,
             None
         );
+    }
+
+    const INHERIT_CFG: &str = r#"(
+        double_tap_window_ms: Some(250),
+        layers: { "nav": (remaps: { KC_CAPS: TO("base"), KC_H: Key(KC_LEFT) }, priority: 1) },
+        per_keyboard_overrides: {
+            "kb": (
+                double_tap_window_ms: Some(120),
+                oneshot_timeout_ms: Some(900),
+                layers: Some({ "nav": (remaps: { KC_H: Key(KC_UP) }) }),
+            ),
+        },
+        %EXTRA%
+    )"#;
+
+    fn inherit(extra: &str) -> Config {
+        let config: Config = ron::from_str(&INHERIT_CFG.replace("%EXTRA%", extra)).unwrap();
+        config.for_keyboard("kb")
+    }
+
+    #[test]
+    fn an_override_layer_keeps_the_global_layers_remaps_by_default() {
+        let nav = &inherit("").layers[&Layer::new("nav")];
+        assert!(nav.remaps.contains_key(&KeyCode::KC_CAPS));
+        assert_eq!(nav.remaps[&KeyCode::KC_H], KeyAction::Key(KeyCode::KC_UP));
+    }
+
+    #[test]
+    fn an_override_layer_replaces_the_global_one_when_merging_is_off() {
+        let nav = &inherit("per_keyboard_merges_layers: false").layers[&Layer::new("nav")];
+        assert!(!nav.remaps.contains_key(&KeyCode::KC_CAPS));
+    }
+
+    #[test]
+    fn timing_overrides_apply_when_inheriting() {
+        let config = inherit("");
+        assert_eq!(config.double_tap_window_ms, Some(120));
+        assert_eq!(config.oneshot_timeout_ms, Some(900));
     }
 
     #[test]
