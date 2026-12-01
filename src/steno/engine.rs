@@ -861,7 +861,12 @@ impl StenoEngine {
             return output;
         }
         let unmatched = self.translator.was_unmatched();
-        let description = tape::describe(output.as_ref(), unmatched);
+        let mut description = tape::describe(output.as_ref(), unmatched);
+        if !repeated && !unmatched {
+            if let Some(better) = self.suggestion_for(stroke) {
+                description = format!("{description}  could be {better}");
+            }
+        }
         // How the stroke is written (see `display_splits`): for a stroke an outline command took,
         // as the outline it typed in its place, so the line reads as the text; otherwise as the
         // translation it ends, or, ending none (undo, a retro command), as an outline of its own
@@ -900,6 +905,23 @@ impl StenoEngine {
         }
         self.hub.set_splits(&strokes, &splits);
         output
+    }
+
+    /// The outline that would have written what `stroke` just finished in fewer strokes, written
+    /// as the tape writes outlines, if the dictionary has one (see [`super::suggest`]). Nothing
+    /// for a stroke that ended no word, or that a plugin read.
+    fn suggestion_for(&self, stroke: u32) -> Option<String> {
+        if self.translator.plugin_read().is_some() {
+            return None;
+        }
+        let recent = self.translator.recent_words(super::suggest::MAX_WORDS);
+        // Only the stroke that ended the newest word: not an undo, not a stroke that took
+        // words back
+        if recent.last()?.0.last() != Some(&stroke) {
+            return None;
+        }
+        let better = super::suggest::shorter_outline(&self.translator, &recent)?;
+        Some(self.notation.render_strokes(&better))
     }
 
     /// Run the engine commands in an output, and return the rest of it.
@@ -2296,6 +2318,50 @@ mod tests {
         engine.close_lookup();
         engine.translate(stroke_of("KAT"), false);
         assert_eq!(engine.translator.text(), "cat cat");
+    }
+
+    #[test]
+    fn a_phrase_written_a_word_at_a_time_is_suggested_as_its_shorter_outline() {
+        let (mut engine, hub) = engine_with_hub(
+            r#"{"-T": "the", "EU": "I", "WAUPBT": "want", "TO": "to", "EUPB": "I want", "EUPBT": "I want to"}"#,
+        );
+        engine.translate(stroke_of("EU"), false);
+        let tape = hub.snapshot().tape;
+        assert!(
+            !tape[0].text.contains("could be"),
+            "one stroke is as short as it gets: {tape:?}"
+        );
+        engine.translate(stroke_of("WAUPBT"), false);
+        let tape = hub.snapshot().tape;
+        assert!(
+            tape[1].text.ends_with("could be EUPB"),
+            "the pair has a one-stroke phrase: {tape:?}"
+        );
+        engine.translate(stroke_of("TO"), false);
+        let tape = hub.snapshot().tape;
+        assert!(
+            tape[2].text.ends_with("could be EUPBT"),
+            "the longest phrase with a saving wins: {tape:?}"
+        );
+        // The hint is not output: what the line typed is what it typed
+        assert_eq!(
+            crate::steno::erasure::typed_len(&crate::steno::erasure::pieces(tape[2].output())),
+            " to".chars().count()
+        );
+    }
+
+    #[test]
+    fn a_word_already_written_the_shortest_way_is_not_suggested_and_an_undo_is_not_either() {
+        let (mut engine, hub) =
+            engine_with_hub(r#"{"-T": "the", "EUPB": "I want", "KAT": "cat", "*": "=undo"}"#);
+        engine.translate(stroke_of("EUPB"), false);
+        engine.translate(stroke_of("KAT"), false);
+        engine.translate(stroke_of("*"), false);
+        let tape = hub.snapshot().tape;
+        assert!(
+            tape.iter().all(|line| !line.text.contains("could be")),
+            "{tape:?}"
+        );
     }
 
     #[test]

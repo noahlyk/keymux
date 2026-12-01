@@ -201,7 +201,7 @@ impl Lookup {
                 LookupMode::Stroke,
             ),
             Query::Text(text) if text.contains(char::is_whitespace) => (
-                vec![phrase_row(self.layout(), base, &text)],
+                phrase_rows(self.layout(), base, &text, cancelled)?,
                 LookupMode::Phrase,
             ),
             Query::Text(text) => (
@@ -356,10 +356,102 @@ fn stroke_rows(layout: &Layout, base: &Translator, strokes: &[u32]) -> Vec<Looku
     rows
 }
 
+/// Most words the unfinished last word of a phrase is completed to.
+const MAX_COMPLETIONS: usize = 8;
+
+/// What a phrase query shows: the phrase as typed, and while its last word may still be
+/// unfinished (`I wan`), what it could become, so the rows are there before the last letter is.
+///
+/// - The phrase as typed, one row (see [`phrase_row_unless`]). When its last word is no word of the
+///   dictionary yet it comes after the rest, since fingerspelling a half-typed word is the least
+///   useful row there is.
+/// - The dictionary's own phrase entries that start with the query (`I want`, `I want to`), each
+///   with its outline.
+/// - The phrase with its last word completed to the words that start with it (`I want`,
+///   `I wand`), shortest first, each written as a phrase would be.
+///
+/// Rows that read the same are shown once.
+fn phrase_rows(
+    layout: &Layout,
+    base: &Translator,
+    phrase: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<LookupRow>> {
+    let dict = base.dictionary();
+    let last_start = phrase.rfind(char::is_whitespace).map_or(0, |at| {
+        at + phrase[at..].chars().next().map_or(1, char::len_utf8)
+    });
+    let (head, last) = phrase.split_at(last_start);
+    let finished = last.is_empty() || !proper_outlines_in(base, last).is_empty();
+    let as_typed = phrase_row_unless(layout, base, phrase, cancelled);
+    if cancelled() {
+        return None;
+    }
+    let mut rows: Vec<LookupRow> = Vec::new();
+    let add = |rows: &mut Vec<LookupRow>, row: LookupRow| {
+        if rows.len() < MAX_ROWS && !rows.iter().any(|seen| seen.text == row.text) {
+            rows.push(row);
+        }
+    };
+    if finished {
+        add(&mut rows, as_typed.clone());
+    }
+    // The dictionary's own phrase entries, the shortest outline first
+    let mut entries: Vec<(Vec<u32>, &str)> = dict
+        .phrase_completions(phrase, MAX_ROWS * 2)
+        .into_iter()
+        .filter_map(|text| {
+            proper_outlines_in(base, text)
+                .into_iter()
+                .next()
+                .map(|outline| (outline, text))
+        })
+        .collect();
+    entries.sort_by_key(|(outline, text)| (outline.len(), text.len()));
+    for (strokes, text) in entries {
+        add(
+            &mut rows,
+            LookupRow {
+                text: text.to_owned(),
+                outline: layout.render_strokes(&strokes),
+            },
+        );
+    }
+    if !last.is_empty()
+        && last
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '\'' || c == '-')
+    {
+        for word in dict.completions(last, MAX_COMPLETIONS * 2) {
+            if cancelled() {
+                return None;
+            }
+            if rows.len() >= MAX_ROWS || rows.len() > MAX_COMPLETIONS && !finished {
+                break;
+            }
+            if proper_outlines_in(base, word).is_empty() {
+                continue;
+            }
+            let row = phrase_row_unless(layout, base, &format!("{head}{word}"), cancelled);
+            add(&mut rows, row);
+        }
+    }
+    if !finished {
+        add(&mut rows, as_typed);
+    }
+    rows.truncate(MAX_ROWS);
+    Some(rows)
+}
+
 /// A whole phrase as a single row: the words (a fingerspelled one in quotes), and every stroke
-/// that types them in order.
-fn phrase_row(layout: &Layout, base: &Translator, phrase: &str) -> LookupRow {
-    let segments = reverse::reverse_phrase(base, base.dictionary(), phrase);
+/// that types them in order. A word with no entry is composed only until `cancelled`.
+fn phrase_row_unless(
+    layout: &Layout,
+    base: &Translator,
+    phrase: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> LookupRow {
+    let segments = reverse::reverse_phrase_cancellable(base, base.dictionary(), phrase, cancelled);
     let (words, strokes) = reverse::display_with(layout, &segments);
     LookupRow {
         text: words,
@@ -944,6 +1036,40 @@ mod tests {
         assert_eq!(view.rows[0].outline, "KAPB / -T / KAPBD");
         // A whole phrase: the overlay labels this "Translator", not "Lookup"
         assert_eq!(view.mode, LookupMode::Phrase);
+    }
+
+    #[test]
+    fn a_phrase_with_its_last_word_half_typed_already_shows_what_it_could_be() {
+        let mut dict = Dictionary::default();
+        dict.merge_json(
+            r#"{"-T": "the", "EU": "I", "WAUPBT": "want", "WAUPBTD": "wanted",
+                "WAPB": "wand", "EUPB": "I want", "TKAEUT": "date"}"#,
+            &Layout::plover(),
+        )
+        .unwrap();
+        let base = Translator::new(dict);
+        let view = typed("I wan").view(&base);
+        assert_eq!(view.mode, LookupMode::Phrase);
+        let texts: Vec<&str> = view.rows.iter().map(|row| row.text.as_str()).collect();
+        // The one-stroke phrase entry comes up before the word is finished
+        assert_eq!(view.rows[0].text, "I want", "{texts:?}");
+        assert_eq!(view.rows[0].outline, "EUPB");
+        assert!(
+            texts.contains(&"I wanted") && texts.contains(&"I wand"),
+            "{texts:?}"
+        );
+        // No row twice
+        let mut sorted = texts.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), texts.len(), "{texts:?}");
+        // A finished phrase still leads with itself
+        let view = typed("I want").view(&base);
+        assert_eq!(view.rows[0].text, "I want");
+        assert_eq!(view.rows[0].outline, "EUPB");
+        // Nothing after a trailing word that completes nothing breaks the single-row view
+        let view = typed("the date").view(&base);
+        assert_eq!(view.rows[0].text, "the date");
     }
 
     #[test]

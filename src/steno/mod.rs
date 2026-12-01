@@ -41,6 +41,7 @@ pub mod setup;
 pub mod shortest;
 pub mod source;
 pub mod strokes;
+pub mod suggest;
 pub mod tape;
 pub mod translate;
 pub mod typing;

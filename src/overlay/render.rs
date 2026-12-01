@@ -1141,6 +1141,11 @@ impl Renderer {
         } else {
             erasure::runs(&pieces, &alive, false)
         };
+        // What would have written it in fewer strokes (`could be EU/WAUPBT`), dim after the text
+        let (_, tail) = erasure::split(entry.output());
+        if tail.trim_start().starts_with("could be ") {
+            runs.push((tail.trim_end().to_owned(), Ink::Gone));
+        }
         // A stroke held down repeats: one line with a count, not a line for each
         if entry.repeats > 0 {
             runs.insert(0, (format!("x{} ", entry.repeats + 1), Ink::Normal));

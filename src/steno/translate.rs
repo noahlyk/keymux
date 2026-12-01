@@ -1016,6 +1016,33 @@ impl Translator {
             .unwrap_or_default()
     }
 
+    /// The last `max` translations that strokes made and that are plain words (no `{...}` meta,
+    /// no spaces to either side), oldest first, each as its strokes and text. It stops at the
+    /// first translation that is anything else (text typed by hand, a command, a stroke that
+    /// matched nothing), since a run of words is only worth suggesting a phrase for when nothing
+    /// came between them.
+    #[must_use]
+    pub fn recent_words(&self, max: usize) -> Vec<(Vec<u32>, String)> {
+        let mut found: Vec<(Vec<u32>, String)> = journal::lock(&self.shared)
+            .state
+            .translations
+            .iter()
+            .rev()
+            .map_while(|t| {
+                let text = t.english.as_deref()?;
+                let plain = !text.is_empty()
+                    && t.origin.is_stroke()
+                    && !t.strokes.is_empty()
+                    && text.trim() == text
+                    && !text.contains(['{', '}', '\n']);
+                plain.then(|| (t.strokes.clone(), text.to_owned()))
+            })
+            .take(max)
+            .collect();
+        found.reverse();
+        found
+    }
+
     /// Type `text` as a translation of its own, with no strokes: spaced and capitalised like a
     /// word, and taken back by undo like one. This is the notation `{:outline:...}` types.
     pub fn type_text(&mut self, text: &str) -> Option<StenoOutput> {

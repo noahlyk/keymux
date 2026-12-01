@@ -620,6 +620,19 @@ impl Dictionary {
     /// Scans every distinct translation, so keep `prefix` to a couple of characters or more.
     #[must_use]
     pub fn completions<'a>(&'a self, prefix: &str, limit: usize) -> Vec<&'a str> {
+        self.starting_with(prefix, limit, false)
+    }
+
+    /// [`Self::completions`] for a phrase: entries of plain words with single spaces between
+    /// them (`I want to`) that start with `prefix` (`I wan`) and are longer than it.
+    ///
+    /// Same cost as [`Self::completions`]: it scans every distinct translation.
+    #[must_use]
+    pub fn phrase_completions<'a>(&'a self, prefix: &str, limit: usize) -> Vec<&'a str> {
+        self.starting_with(prefix, limit, true)
+    }
+
+    fn starting_with<'a>(&'a self, prefix: &str, limit: usize, phrases: bool) -> Vec<&'a str> {
         let candidates: FxHashSet<&str> = self
             .tables
             .iter()
@@ -633,9 +646,12 @@ impl Dictionary {
             })
             .filter(|text| {
                 text.len() > prefix.len()
-                    && text
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || c == '\'' || c == '-')
+                    && text.chars().all(|c| {
+                        c.is_alphanumeric() || c == '\'' || c == '-' || (phrases && c == ' ')
+                    })
+                    && !text.contains("  ")
+                    && !text.starts_with(' ')
+                    && !text.ends_with(' ')
             })
             .collect();
         let mut found: Vec<&str> = candidates.into_iter().collect();
