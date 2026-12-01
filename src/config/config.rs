@@ -261,6 +261,7 @@ impl KeyAction {
 
 /// Layer configuration
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawLayerConfig")]
 pub struct LayerConfig {
     /// What the layer does. Defaults to ordinary remapping.
     #[serde(default)]
@@ -276,16 +277,108 @@ pub struct LayerConfig {
     /// above the lower one, whichever was turned on first; layers with the same priority stack
     /// in the order they were turned on, the newest on top. The base layer is 0 and a layer
     /// that doesn't say is 1, so by default every layer is above base and the newest wins.
-    #[serde(default = "default_layer_priority")]
     pub priority: u32,
+    /// Which of the fields above the config left out. A per-keyboard layer that shares a name
+    /// with a global one takes the global value for each of these instead of the default.
+    #[serde(skip)]
+    pub omitted: LayerOmitted,
+}
+
+/// The settings a layer's config did not write. See [`LayerConfig::omitted`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerOmitted {
+    pub kind: bool,
+    pub disabled_in_game_mode: bool,
+    pub priority: bool,
+}
+
+/// A struct field's name as written, for the deserializers that note which fields were given.
+struct FieldName(String);
+
+impl<'de> Deserialize<'de> for FieldName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Name;
+        impl serde::de::Visitor<'_> for Name {
+            type Value = FieldName;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a field name")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FieldName(v.to_string()))
+            }
+        }
+        deserializer.deserialize_identifier(Name)
+    }
+}
+
+/// A layer as written, before the left-out fields get their defaults.
+#[derive(Default)]
+struct RawLayerConfig {
+    kind: Option<LayerKind>,
+    remaps: HashMap<KeyCode, KeyAction>,
+    disabled_in_game_mode: Option<bool>,
+    priority: Option<u32>,
+}
+
+impl From<RawLayerConfig> for LayerConfig {
+    fn from(raw: RawLayerConfig) -> Self {
+        Self {
+            omitted: LayerOmitted {
+                kind: raw.kind.is_none(),
+                disabled_in_game_mode: raw.disabled_in_game_mode.is_none(),
+                priority: raw.priority.is_none(),
+            },
+            kind: raw.kind.unwrap_or_default(),
+            remaps: raw.remaps,
+            disabled_in_game_mode: raw.disabled_in_game_mode.unwrap_or(false),
+            priority: raw.priority.unwrap_or(DEFAULT_LAYER_PRIORITY),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RawLayerConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = RawLayerConfig;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a layer config")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut raw = RawLayerConfig::default();
+                while let Some(key) = map.next_key::<FieldName>()? {
+                    match key.0.as_str() {
+                        "kind" => {
+                            raw.kind = Some(map.next_value()?);
+                        }
+                        "remaps" => raw.remaps = map.next_value()?,
+                        "disabled_in_game_mode" => {
+                            raw.disabled_in_game_mode = Some(map.next_value()?);
+                        }
+                        "priority" => {
+                            raw.priority = Some(map.next_value()?);
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(raw)
+            }
+        }
+        deserializer.deserialize_struct(
+            "LayerConfig",
+            &["kind", "remaps", "disabled_in_game_mode", "priority"],
+            Fields,
+        )
+    }
 }
 
 /// The priority of a layer that doesn't set one: above the base layer (0).
 pub const DEFAULT_LAYER_PRIORITY: u32 = 1;
-
-const fn default_layer_priority() -> u32 {
-    DEFAULT_LAYER_PRIORITY
-}
 
 /// What a layer does with the keys pressed while it's active.
 #[allow(clippy::large_enum_variant)] // one config value per layer, built once at load; boxing would ripple through every match
@@ -452,7 +545,7 @@ pub struct GameMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PerKeyboardConfig {
     pub tapping_term_ms: Option<u32>,
-    pub mt_config: Option<MtConfig>,
+    pub mt_config: Option<MtOverride>,
     pub double_tap_window_ms: Option<u64>,
     pub oneshot_timeout_ms: Option<u64>,
     pub remaps: Option<HashMap<KeyCode, KeyAction>>,
@@ -461,6 +554,196 @@ pub struct PerKeyboardConfig {
     /// A layer that is already on when the keyboard starts, e.g. `"steno"` for a keyboard
     /// that should always be a steno machine
     pub default_layer: Option<Layer>,
+}
+
+/// The MT settings a per-keyboard override sets: only the ones it writes. The rest stay as the
+/// global config has them (or, without inheritance, at their defaults).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MtOverride {
+    pub permissive_hold: Option<bool>,
+    pub same_hand_roll_detection: Option<bool>,
+    pub opposite_hand_chord_detection: Option<bool>,
+    pub multi_mod_detection: Option<bool>,
+    pub multi_mod_threshold: Option<usize>,
+    pub adaptive_timing: Option<bool>,
+    pub predictive_scoring: Option<bool>,
+    pub roll_detection_window_ms: Option<u32>,
+    pub chord_detection_window_ms: Option<u32>,
+    pub double_tap_then_hold: Option<bool>,
+    pub double_tap_window_ms: Option<u32>,
+    pub cross_hand_unwrap: Option<bool>,
+    pub adaptive_target_margin_ms: Option<u32>,
+    pub pause_learning_in_game_mode: Option<bool>,
+    pub ema_alpha: Option<f32>,
+    pub auto_save_interval_secs: Option<u32>,
+    pub hold_do_nothing_emits_tap: Option<bool>,
+}
+
+impl MtOverride {
+    /// `base` with the settings this override writes.
+    #[must_use]
+    pub const fn onto(&self, mut base: MtConfig) -> MtConfig {
+        let mt = &mut base;
+        if let Some(v) = self.permissive_hold {
+            mt.permissive_hold = v;
+        }
+        if let Some(v) = self.same_hand_roll_detection {
+            mt.same_hand_roll_detection = v;
+        }
+        if let Some(v) = self.opposite_hand_chord_detection {
+            mt.opposite_hand_chord_detection = v;
+        }
+        if let Some(v) = self.multi_mod_detection {
+            mt.multi_mod_detection = v;
+        }
+        if let Some(v) = self.multi_mod_threshold {
+            mt.multi_mod_threshold = v;
+        }
+        if let Some(v) = self.adaptive_timing {
+            mt.adaptive_timing = v;
+        }
+        if let Some(v) = self.predictive_scoring {
+            mt.predictive_scoring = v;
+        }
+        if let Some(v) = self.roll_detection_window_ms {
+            mt.roll_detection_window_ms = v;
+        }
+        if let Some(v) = self.chord_detection_window_ms {
+            mt.chord_detection_window_ms = v;
+        }
+        if let Some(v) = self.double_tap_then_hold {
+            mt.double_tap_then_hold = v;
+        }
+        if let Some(v) = self.double_tap_window_ms {
+            mt.double_tap_window_ms = v;
+        }
+        if let Some(v) = self.cross_hand_unwrap {
+            mt.cross_hand_unwrap = v;
+        }
+        if let Some(v) = self.adaptive_target_margin_ms {
+            mt.adaptive_target_margin_ms = v;
+        }
+        if let Some(v) = self.pause_learning_in_game_mode {
+            mt.pause_learning_in_game_mode = v;
+        }
+        if let Some(v) = self.ema_alpha {
+            mt.ema_alpha = v;
+        }
+        if let Some(v) = self.auto_save_interval_secs {
+            mt.auto_save_interval_secs = v;
+        }
+        if let Some(v) = self.hold_do_nothing_emits_tap {
+            mt.hold_do_nothing_emits_tap = v;
+        }
+        base
+    }
+}
+
+impl Serialize for MtOverride {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The settings it writes, spelled as the config does
+        self.onto(MtConfig::default()).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MtOverride {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = MtOverride;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("mt_config settings")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut o = MtOverride::default();
+                while let Some(key) = map.next_key::<FieldName>()? {
+                    match key.0.as_str() {
+                        "permissive_hold" => {
+                            o.permissive_hold = Some(map.next_value()?);
+                        }
+                        "same_hand_roll_detection" | "enable_roll_detection" => {
+                            o.same_hand_roll_detection = Some(map.next_value()?);
+                        }
+                        "opposite_hand_chord_detection" | "enable_chord_detection" => {
+                            o.opposite_hand_chord_detection = Some(map.next_value()?);
+                        }
+                        "multi_mod_detection" | "enable_multi_mod_detection" => {
+                            o.multi_mod_detection = Some(map.next_value()?);
+                        }
+                        "multi_mod_threshold" => {
+                            o.multi_mod_threshold = Some(map.next_value()?);
+                        }
+                        "adaptive_timing" | "enable_adaptive_timing" => {
+                            o.adaptive_timing = Some(map.next_value()?);
+                        }
+                        "predictive_scoring" | "enable_predictive_scoring" => {
+                            o.predictive_scoring = Some(map.next_value()?);
+                        }
+                        "roll_detection_window_ms" | "roll_threshold_ms" => {
+                            o.roll_detection_window_ms = Some(map.next_value()?);
+                        }
+                        "chord_detection_window_ms" | "chord_threshold_ms" => {
+                            o.chord_detection_window_ms = Some(map.next_value()?);
+                        }
+                        "double_tap_then_hold" | "enable_double_tap_hold" => {
+                            o.double_tap_then_hold = Some(map.next_value()?);
+                        }
+                        "double_tap_window_ms" => {
+                            o.double_tap_window_ms = Some(map.next_value()?);
+                        }
+                        "cross_hand_unwrap" | "enable_cross_hand_unwrap" => {
+                            o.cross_hand_unwrap = Some(map.next_value()?);
+                        }
+                        "adaptive_target_margin_ms" | "target_margin_ms" => {
+                            o.adaptive_target_margin_ms = Some(map.next_value()?);
+                        }
+                        "pause_learning_in_game_mode" => {
+                            o.pause_learning_in_game_mode = Some(map.next_value()?);
+                        }
+                        "ema_alpha" => {
+                            o.ema_alpha = Some(map.next_value()?);
+                        }
+                        "auto_save_interval_secs" => {
+                            o.auto_save_interval_secs = Some(map.next_value()?);
+                        }
+                        "hold_do_nothing_emits_tap" => {
+                            o.hold_do_nothing_emits_tap = Some(map.next_value()?);
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(o)
+            }
+        }
+        deserializer.deserialize_struct(
+            "MtConfig",
+            &[
+                "permissive_hold",
+                "same_hand_roll_detection",
+                "opposite_hand_chord_detection",
+                "multi_mod_detection",
+                "multi_mod_threshold",
+                "adaptive_timing",
+                "predictive_scoring",
+                "roll_detection_window_ms",
+                "chord_detection_window_ms",
+                "double_tap_then_hold",
+                "double_tap_window_ms",
+                "cross_hand_unwrap",
+                "adaptive_target_margin_ms",
+                "pause_learning_in_game_mode",
+                "ema_alpha",
+                "auto_save_interval_secs",
+                "hold_do_nothing_emits_tap",
+            ],
+            Fields,
+        )
+    }
 }
 
 /// MT (Mod-Tap) configuration
@@ -731,6 +1014,41 @@ pub fn pattern_matches(
         || keyboard_id.starts_with(normalized_pattern)
         || keyboard_name.is_some_and(|name| name.contains(pattern));
     by_event || by_id_or_name
+}
+
+/// A per-keyboard layer laid over the global layer of the same name: the global remaps stay
+/// and the override's win key by key; what the override leaves out (`kind`, `priority`,
+/// `disabled_in_game_mode`) is the global layer's. Two steno layers merge their layout
+/// overrides the same way, and the override's key lists and dictionaries when it writes any.
+fn merge_layer(global: &LayerConfig, own: &LayerConfig) -> LayerConfig {
+    let mut merged = own.clone();
+    merged.remaps.clone_from(&global.remaps);
+    merged.remaps.extend(own.remaps.clone());
+    if own.omitted.kind {
+        merged.kind = global.kind.clone();
+    } else if let (LayerKind::Steno(base), LayerKind::Steno(top)) = (&global.kind, &own.kind) {
+        let mut steno = top.clone();
+        steno.layout_overrides.clone_from(&base.layout_overrides);
+        steno.layout_overrides.extend(top.layout_overrides.clone());
+        if top.extra_keys.is_empty() {
+            steno.extra_keys.clone_from(&base.extra_keys);
+        }
+        if top.join_keys.is_empty() {
+            steno.join_keys.clone_from(&base.join_keys);
+        }
+        if top.dictionaries.is_empty() {
+            steno.dictionaries.clone_from(&base.dictionaries);
+        }
+        merged.kind = LayerKind::Steno(steno);
+    }
+    if own.omitted.disabled_in_game_mode {
+        merged.disabled_in_game_mode = global.disabled_in_game_mode;
+    }
+    if own.omitted.priority {
+        merged.priority = global.priority;
+    }
+    merged.omitted = LayerOmitted::default();
+    merged
 }
 
 /// Main configuration structure
@@ -1259,10 +1577,16 @@ impl Config {
     pub fn behaves_like(&self, other: &Self) -> bool {
         let mut mine = self.clone();
         mine.overlay = other.overlay.clone();
-        if mine == *other {
+        // Leaving a setting out of a global layer is writing its default; only a keyboard's
+        // own layers inherit what they leave out
+        let mut other = other.clone();
+        for layer in mine.layers.values_mut().chain(other.layers.values_mut()) {
+            layer.omitted = LayerOmitted::default();
+        }
+        if mine == other {
             return true;
         }
-        renamed_layers_behave_alike(&mine, other)
+        renamed_layers_behave_alike(&mine, &other)
     }
 
     /// Check if a keyboard should be enabled based on the enabled_keyboards config
@@ -1428,7 +1752,7 @@ impl Config {
                     config.tapping_term_ms = term;
                 }
                 if let Some(mt) = &override_cfg.mt_config {
-                    config.mt_config = mt.clone();
+                    config.mt_config = mt.onto(config.mt_config.clone());
                 }
 
                 // MERGE remaps: extend global remaps with per-keyboard remaps
@@ -1443,10 +1767,7 @@ impl Config {
                     for (name, layer) in layers {
                         let merged = match config.layers.get(name) {
                             Some(global) if self.per_keyboard_merges_layers => {
-                                let mut merged = layer.clone();
-                                merged.remaps.clone_from(&global.remaps);
-                                merged.remaps.extend(layer.remaps.clone());
-                                merged
+                                merge_layer(global, layer)
                             }
                             _ => layer.clone(),
                         };
@@ -1477,7 +1798,10 @@ impl Config {
                     tapping_term_ms: override_cfg
                         .tapping_term_ms
                         .unwrap_or_else(default_tapping_term),
-                    mt_config: override_cfg.mt_config.clone().unwrap_or_default(),
+                    mt_config: override_cfg
+                        .mt_config
+                        .as_ref()
+                        .map_or_else(MtConfig::default, |mt| mt.onto(MtConfig::default())),
                     enabled_keyboards: self.enabled_keyboards.clone(), // Keep global enabled_keyboards
                     keyboard_groups: self.keyboard_groups.clone(),     // Groups are global
                     remaps: override_cfg.remaps.clone().unwrap_or_default(),
@@ -1745,7 +2069,10 @@ impl Config {
             if let Some(mt) = &keyboard.mt_config {
                 settings.push((
                     format!("keyboard \"{id}\": mt_config.double_tap_window_ms"),
-                    mt.double_tap_window_ms.into(),
+                    u64::from(
+                        mt.double_tap_window_ms
+                            .unwrap_or(self.mt_config.double_tap_window_ms),
+                    ),
                 ));
             }
         }
@@ -2519,6 +2846,63 @@ mod tests {
         let config = inherit("");
         assert_eq!(config.double_tap_window_ms, Some(120));
         assert_eq!(config.oneshot_timeout_ms, Some(900));
+    }
+
+    #[test]
+    fn an_override_layer_inherits_what_it_leaves_out() {
+        let config: Config = ron::from_str(
+            r#"(
+                layers: { "steno": (
+                    kind: Steno((extra_keys: ['+'], layout_overrides: { "*": Key(KC_Y) })),
+                    disabled_in_game_mode: true,
+                    priority: 5,
+                ) },
+                per_keyboard_overrides: { "kb": (layers: Some({
+                    "steno": (kind: Steno((layout_overrides: { "A-": Key(KC_SPC) }))),
+                })) },
+            )"#,
+        )
+        .unwrap();
+        let steno = &config.for_keyboard("kb").layers[&Layer::new("steno")];
+        assert!(steno.disabled_in_game_mode);
+        assert_eq!(steno.priority, 5);
+        let LayerKind::Steno(kind) = &steno.kind else {
+            panic!("still a steno layer")
+        };
+        assert_eq!(kind.extra_keys, vec!['+']);
+        assert!(kind.layout_overrides.contains_key("*"));
+        assert!(kind.layout_overrides.contains_key("A-"));
+    }
+
+    #[test]
+    fn an_override_layer_that_writes_a_setting_keeps_its_own() {
+        let config: Config = ron::from_str(
+            r#"(
+                layers: { "nav": (disabled_in_game_mode: true, priority: 5) },
+                per_keyboard_overrides: { "kb": (layers: Some({
+                    "nav": (disabled_in_game_mode: false, priority: 2),
+                })) },
+            )"#,
+        )
+        .unwrap();
+        let nav = &config.for_keyboard("kb").layers[&Layer::new("nav")];
+        assert!(!nav.disabled_in_game_mode);
+        assert_eq!(nav.priority, 2);
+    }
+
+    #[test]
+    fn an_override_changes_only_the_mt_settings_it_writes() {
+        let config: Config = ron::from_str(
+            r#"(
+                mt_config: (permissive_hold: false, roll_detection_window_ms: 200),
+                per_keyboard_overrides: { "kb": (mt_config: Some((enable_adaptive_timing: true))) },
+            )"#,
+        )
+        .unwrap();
+        let mt = config.for_keyboard("kb").mt_config;
+        assert!(mt.adaptive_timing);
+        assert!(!mt.permissive_hold);
+        assert_eq!(mt.roll_detection_window_ms, 200);
     }
 
     #[test]

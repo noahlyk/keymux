@@ -540,6 +540,11 @@
     //   - true: Merges with global config (override specific fields)
     //   - false: Replaces global config (build from scratch)
     //
+    // What an override leaves out is the global config's: remaps and game_mode remaps merge
+    // key by key, a layer it shares a name with keeps the global remaps (and the global
+    // kind, priority and disabled_in_game_mode unless it writes them), and mt_config changes
+    // only the settings it writes. See "Per-keyboard overrides and inheritance" in the README.
+    //
     // default_layer: Some("steno") in an override turns that layer on at startup for
     // this keyboard only. Top-level default_layer does the same for every keyboard.
     // ============================================================================

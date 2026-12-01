@@ -288,6 +288,22 @@ plus the daemon; `overlay --dump` and `overlay --demo` write no version file.
   - **ema_alpha** (default: 0.02): Exponential moving average smoothing factor (~100 sample window)
   - **auto_save_interval_secs** (default: 30): How often to save adaptive statistics to disk
 
+### Per-keyboard overrides and inheritance
+
+A `per_keyboard_overrides` entry (keyed by a keyboard's id, or a group's name) only has to say what differs. With `per_keyboard_inherits_global_layout: true` (the default), everything it leaves out is the global config's:
+
+| In the override | Result |
+|---|---|
+| `remaps`, `game_mode.remaps` | Merged key by key; the override wins on a key both set. |
+| A layer the global config also has | The global layer's remaps stay and the override's win key by key. `kind`, `priority` and `disabled_in_game_mode` are the global layer's unless the override writes them. Two steno layers also merge their `layout_overrides`, and the override's `extra_keys`, `join_keys` and `dictionaries` count only when it writes some. Other steno settings (`spaces_after`, `layout`...) are the override's. |
+| A layer only the override has | Used as written. |
+| `mt_config` | Only the settings it writes change; the rest stay the global values. |
+| `tapping_term_ms`, `double_tap_window_ms`, `oneshot_timeout_ms`, `default_layer` | Replace the global value when set. |
+
+`per_keyboard_merges_layers: false` makes a layer the override names replace the global one whole, as before. `per_keyboard_inherits_global_layout: false` builds each keyboard's config from scratch.
+
+An override can add or change things but cannot remove a global layer, remap or game-mode remap: map the key to `Transparent` to let it fall through.
+
 ### Available Key Codes
 
 **Letters:** `KC_A` through `KC_Z`
