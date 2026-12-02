@@ -154,6 +154,8 @@ pub enum Mode {
 pub struct Following {
     pub verb: Verb,
     pub style: Style,
+    /// The text on the shadow before the outline's first stroke, to say what it resolves to
+    pub base: String,
     /// A copy of the translator the strokes are struck on, to see how they group
     pub shadow: super::translate::Translator,
     /// The text typed for the outline so far

@@ -386,3 +386,51 @@ fn raw_mode_runs_a_theorys_own_undo_and_transparent_strokes() {
     assert_eq!(typed(&mut e, "-T"), "TPHAT");
     assert_eq!(typed(&mut e, "PHRO*RBGS KAT"), "TPHAT cat");
 }
+
+/// The tape file's lines after the strokes in `strokes`, each on its own line.
+fn tape_after(rig: &Rig, e: &mut StenoEngine, strokes: &str) -> Vec<String> {
+    let path = rig.dict_dir.join("tape.txt");
+    e.tape = Some(tape::Tape::with_layout(path.clone(), e.layout.clone()));
+    e.load_notation();
+    typed(e, strokes);
+    e.tape.as_ref().unwrap().flush();
+    fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn raw_mode_puts_what_each_stroke_resolves_to_on_the_tape() {
+    let (rig, mut e) = notation_engine("outline-raw-tape");
+    let lines = tape_after(&rig, &mut e, "PHRO*RBGS TPHAT KPA TKAOEU");
+    let text = lines.join("\n");
+    assert!(text.contains("=> national"), "{text}");
+    // A multi-stroke entry resolves on its last stroke, the first having made no word yet
+    assert!(text.contains("=> today"), "{text}");
+    // The typed notation is still what the line says it typed
+    assert!(text.contains("NAT"), "{text}");
+}
+
+#[test]
+fn undo_in_raw_mode_takes_back_what_the_shadow_resolved_too() {
+    let (rig, mut e) = notation_engine("outline-raw-undo-tape");
+    let lines = tape_after(&rig, &mut e, "PHRO*RBGS TPHAT * TPHAT");
+    let text = lines.join("\n");
+    assert_eq!(text.matches("=> national").count(), 2, "{text}");
+    assert!(!text.contains("national national"), "{text}");
+}
+
+#[test]
+fn next_mode_puts_the_resolved_word_on_the_tape_and_explain_does_not_repeat_it() {
+    let (rig, mut e) = notation_engine("outline-next-tape");
+    let text = tape_after(&rig, &mut e, "PHRO*PBT TPHAT").join("\n");
+    assert!(text.contains("=> national"), "{text}");
+    let (rig, mut e) = notation_engine("outline-explain-tape");
+    let text = tape_after(&rig, &mut e, "PHRO*EPBT TPHAT").join("\n");
+    assert!(
+        !text.contains("=>  ") && text.matches("=> ").count() == 0,
+        "{text}"
+    );
+}

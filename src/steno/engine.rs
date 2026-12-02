@@ -101,6 +101,12 @@ pub struct StenoEngine {
     /// Whether `{:outline:next}` or `{:outline:explain}` is armed or following an outline (see
     /// [`super::outline_control`])
     outline: super::outline_control::Mode,
+    /// A translator the strokes of raw mode are struck on silently, to say what they resolve to
+    /// on their tape lines (made when the mode starts, dropped when it ends)
+    raw_shadow: Option<super::translate::Translator>,
+    /// What the stroke being translated resolves to, for its tape line (`=> national`), when an
+    /// outline mode took it
+    resolution: Option<String>,
     /// How the stroke being translated is written, when an outline command typed the notation
     /// in its place: the outline it typed and each stroke's split (see [`Self::display_splits`]),
     /// so its tape line reads as the text it typed. Taken by [`Self::translate`].
@@ -278,6 +284,8 @@ impl StenoEngine {
             notation: Notation::plain(layout.clone()),
             layout,
             outline: super::outline_control::Mode::Off,
+            raw_shadow: None,
+            resolution: None,
             captured: None,
             last_display: None,
             leave_requested: false,
@@ -299,6 +307,7 @@ impl StenoEngine {
         // A lookup left open before leaving the layer isn't carried over
         self.lookup = None;
         self.outline = super::outline_control::Mode::Off;
+        self.raw_shadow = None;
         if self.fresh_on_enter {
             self.start_fresh();
         }
@@ -865,6 +874,9 @@ impl StenoEngine {
         }
         let unmatched = self.translator.was_unmatched();
         let mut description = tape::describe(output.as_ref(), unmatched);
+        if let Some(resolved) = self.resolution.take() {
+            description = format!("{description}  {} {resolved}", super::erasure::RESOLVES);
+        }
         if !repeated && !unmatched {
             if let Some(better) = self.suggestion_for(stroke) {
                 description = format!("{description}  {better}");
@@ -970,14 +982,19 @@ impl StenoEngine {
     ) -> Option<StenoOutput> {
         use super::outline_control::{explanation, Following, Mode, Verb};
         let mut shadow = self.translator.shadow();
+        let base = shadow.text();
         if let Some(followed) = shadow.follow_stroke(stroke) {
             let groups: Vec<_> = shadow.plugin_groups().cloned().into_iter().collect();
             let (text, display) = self.outline_text(verb, style, &followed, &groups);
             let output = self.translator.type_text(&text);
             self.captured = Some(display);
+            if verb == Verb::Next {
+                self.resolution = Some(resolved_text(&base, &shadow.text()));
+            }
             self.outline = Mode::Following(Box::new(Following {
                 verb,
                 style,
+                base,
                 shadow,
                 typed: text,
                 groups,
@@ -1021,6 +1038,10 @@ impl StenoEngine {
                 );
                 let output = self.translator.retype_text(&text);
                 self.captured = Some(display);
+                if following.verb == super::outline_control::Verb::Next {
+                    self.resolution =
+                        Some(resolved_text(&following.base, &following.shadow.text()));
+                }
                 following.typed = text;
                 self.outline = super::outline_control::Mode::Following(following);
                 output
@@ -1105,8 +1126,16 @@ impl StenoEngine {
         // A stroke with no translation of its own (a macro such as undo, however the theory
         // spells it, or a transparent control) runs as ever: no stroke of it is steno to type
         if self.translator.shadow().follow_stroke(stroke).is_none() {
+            // The shadow takes it too, so an undo takes back what the last stroke resolved to
+            if let Some(shadow) = &mut self.raw_shadow {
+                let _ = shadow.stroke(stroke);
+            }
             return self.translator.stroke(stroke);
         }
+        self.resolution = self
+            .raw_shadow
+            .as_mut()
+            .map(|shadow| resolve(shadow, stroke));
         let splits = self.display_splits(&[stroke], &[], &[]);
         let text = self.render_styled(style, &[stroke], &splits);
         self.captured = Some((vec![stroke], splits));
@@ -1181,6 +1210,13 @@ impl StenoEngine {
                 self.outline = match self.outline {
                     Mode::Raw(on) if on == style => Mode::Off,
                     _ => Mode::Raw(style),
+                };
+                self.raw_shadow = match self.outline {
+                    Mode::Raw(_) => self
+                        .raw_shadow
+                        .take()
+                        .or_else(|| Some(self.translator.shadow())),
+                    _ => None,
                 };
             }
             Some((Verb::Last, style)) => {
@@ -1349,6 +1385,8 @@ impl StenoEngine {
             notation: Notation::plain(Layout::plover()),
             layout: Layout::plover(),
             outline: super::outline_control::Mode::Off,
+            raw_shadow: None,
+            resolution: None,
             captured: None,
             last_display: None,
             leave_requested: false,
@@ -1458,6 +1496,24 @@ pub fn resolve_dictionary_path(raw: &str, config_dir: &Path, home: Option<&Path>
         path.to_path_buf()
     } else {
         config_dir.join(path)
+    }
+}
+
+/// What `stroke` resolves to on `shadow`, struck there: the text it adds (or, where it takes
+/// earlier text back and types over it, the text now there), `(none)` for nothing.
+fn resolve(shadow: &mut super::translate::Translator, stroke: u32) -> String {
+    let before = shadow.text();
+    let _ = shadow.stroke(stroke);
+    resolved_text(&before, &shadow.text())
+}
+
+/// The text `after` has beyond `before`, or all of `after` where it does not carry on from it.
+fn resolved_text(before: &str, after: &str) -> String {
+    let added = after.strip_prefix(before).unwrap_or(after).trim();
+    if added.is_empty() {
+        "(none)".to_owned()
+    } else {
+        added.to_owned()
     }
 }
 

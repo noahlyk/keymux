@@ -611,7 +611,7 @@ impl<'a> Read<'a> {
             match ink {
                 Ink::Normal => out.push_str(&text),
                 Ink::Gone => out.push_str(&dim(&text)),
-                Ink::Hint => out.push_str(&text),
+                Ink::Hint | Ink::Resolved => out.push_str(&text),
             }
         }
         out.push_str(self.tail);

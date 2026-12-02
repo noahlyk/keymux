@@ -103,7 +103,7 @@ fn next_piece(text: &str) -> Option<(Piece, &str)> {
         }
     }
     // A mark or a suggestion, not output
-    if word.starts_with("plugin:") || is_suggestion(word) {
+    if word.starts_with("plugin:") || word == RESOLVES || is_suggestion(word) {
         return None;
     }
     Some((Piece::Keys(word.to_owned()), after))
@@ -114,6 +114,20 @@ fn next_piece(text: &str) -> Option<(Piece, &str)> {
 fn is_suggestion(word: &str) -> bool {
     let after_count = word.trim_start_matches(|c: char| c.is_ascii_digit());
     after_count.starts_with('>') && after_count.len() > 1
+}
+
+/// The word that starts a note of what a stroke resolves to (`"NAT"  => national`), written on
+/// the tape for a stroke an outline mode took, so the notation it typed can be checked.
+pub const RESOLVES: &str = "=>";
+
+/// What a tape line's tail (see [`split`]) says the stroke resolves to, `=> text` as written
+/// (with the arrow), or `None` for any other tail.
+#[must_use]
+pub fn resolution(tail: &str) -> Option<&str> {
+    let tail = tail.trim();
+    tail.strip_prefix(RESOLVES)
+        .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+        .map(|_| tail)
 }
 
 /// Whether a tape line's tail (see [`split`]) is a suggestion.
@@ -157,6 +171,8 @@ pub enum Ink {
     Gone,
     /// A note beside the text, not output: a suggestion's `>OUTLINE`
     Hint,
+    /// What an outline mode's stroke resolves to: `=> text`
+    Resolved,
 }
 
 /// A tape description as runs of text to draw, each in its ink.
@@ -412,6 +428,7 @@ mod tests {
                 Ink::Normal => text,
                 Ink::Gone => format!("[{text}]"),
                 Ink::Hint => format!("<{text}>"),
+                Ink::Resolved => format!("({text})"),
             })
             .collect()
     }

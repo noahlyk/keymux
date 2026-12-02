@@ -102,6 +102,9 @@ pub(crate) struct Theme {
     /// A note beside the text, such as a suggested outline: its own colour, so it does not read
     /// as something taken back
     pub hint: [u8; 4],
+    /// What a stroke taken by an outline mode resolves to (`=> national`): a muted purple, apart
+    /// from the text it is not, the taken-back grey and the suggestions' teal
+    pub resolved: [u8; 4],
 }
 
 impl Default for Theme {
@@ -121,6 +124,7 @@ impl Default for Theme {
             unmatched: [255, 120, 120, 255],
             gone: [128, 136, 150, 255],
             hint: [98, 186, 176, 255],
+            resolved: [168, 146, 214, 255],
         }
     }
 }
@@ -135,6 +139,7 @@ impl Theme {
             &mut self.unmatched,
             &mut self.gone,
             &mut self.hint,
+            &mut self.resolved,
         ] {
             color[3] = (f32::from(color[3]) * opacity).round() as u8;
         }
@@ -1150,6 +1155,9 @@ impl Renderer {
         let (_, tail) = erasure::split(entry.output());
         if erasure::is_hint(tail) {
             runs.push((tail.trim_end().to_owned(), Ink::Hint));
+        } else if let Some(resolved) = erasure::resolution(tail) {
+            runs.push(("  ".to_owned(), Ink::Normal));
+            runs.push((resolved.to_owned(), Ink::Resolved));
         }
         // A stroke held down repeats: one line with a count, not a line for each
         if entry.repeats > 0 {
@@ -1711,10 +1719,11 @@ impl Renderer {
         } else {
             fade
         };
-        let (normal, gone, hint) = (
+        let (normal, gone, hint, resolved) = (
             fade_color(color, fade),
             fade_color(self.theme.gone, fade),
             fade_color(self.theme.hint, fade),
+            fade_color(self.theme.resolved, fade),
         );
         let mut text = String::new();
         let mut colors = Vec::new();
@@ -1723,6 +1732,7 @@ impl Renderer {
                 Ink::Normal => normal,
                 Ink::Gone => gone,
                 Ink::Hint => hint,
+                Ink::Resolved => resolved,
             };
             colors.extend(run.chars().map(|_| color));
             text.push_str(&run);
@@ -4668,6 +4678,24 @@ mod tests {
         // The miss was undone whole: its `?` is grey
         assert_eq!(runs(2), [("?".to_owned(), g)]);
         assert_eq!(runs(3), [("-4".to_owned(), g), (" ".to_owned(), n)]);
+    }
+
+    #[test]
+    fn what_an_outline_mode_stroke_resolves_to_is_its_own_colour() {
+        let hub = crate::steno::overlay::OverlayHub::default();
+        hub.push_stroke(1, "\"NAT\"  => national".into(), false);
+        let tape = hub.snapshot().tape;
+        let runs = Renderer::tape_entry_runs(&tape[0], "~");
+        assert_eq!(
+            runs,
+            [
+                ("NAT".to_owned(), Ink::Normal),
+                ("  ".to_owned(), Ink::Normal),
+                ("=> national".to_owned(), Ink::Resolved)
+            ]
+        );
+        let theme = Theme::default();
+        assert!(theme.resolved != theme.hint && theme.resolved != theme.gone);
     }
 
     #[test]
