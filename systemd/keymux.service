@@ -11,7 +11,9 @@ RestartSec=5
 Environment="RUST_LOG=info"
 
 # Capabilities needed for input device access
-CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SYS_RAWIO CAP_SETUID CAP_SETGID
+# CAP_SYS_NICE lets the keyboard threads run realtime, CAP_IPC_LOCK lets the daemon keep its
+# memory in RAM; both are best effort, and without them keymux runs as before
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SYS_RAWIO CAP_SETUID CAP_SETGID CAP_SYS_NICE CAP_IPC_LOCK
 
 # Filesystem access
 # Note: Need to access /sys/class/input for device enumeration
@@ -22,7 +24,12 @@ ReadWritePaths=/run
 # Additional sandboxing
 NoNewPrivileges=true
 PrivateTmp=true
-RestrictRealtime=true
+# Latency: keys come before everything else on the machine
+RestrictRealtime=false
+LimitRTPRIO=50
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-900
+Nice=-10
 
 [Install]
 WantedBy=multi-user.target

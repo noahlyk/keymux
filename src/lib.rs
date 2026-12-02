@@ -36,9 +36,11 @@ pub mod hyprland;
 pub mod ipc;
 pub mod keyboard_id;
 pub mod keycode;
+pub mod latency;
 pub mod niri;
 #[cfg(feature = "overlay")]
 pub mod overlay;
+pub mod realtime;
 pub mod running;
 pub mod session_manager;
 pub mod steno;

@@ -1794,6 +1794,8 @@ impl Daemon {
             IpcRequest::SubscribeOverlay => {
                 IpcResponse::Error("overlay subscriptions are streamed, not answered".into())
             }
+            // The IPC thread answers this itself; here only so the match stays complete
+            IpcRequest::Latency => IpcResponse::Text(crate::latency::report()),
             // The IPC thread keeps helper connections before they get here
             IpcRequest::ServeUnicode => {
                 IpcResponse::Error("a unicode helper is kept, not answered".into())

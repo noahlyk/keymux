@@ -135,6 +135,8 @@ impl Worker {
         let spawned = std::thread::Builder::new()
             .name(format!("steno-plugin-{name}"))
             .spawn(move || {
+                // A keyboard thread waits on this one for up to the plugin deadline
+                crate::realtime::tune_helper_thread();
                 let (queue, rung) = &*theirs;
                 let mut read = setup();
                 lock(queue).ready = true;

@@ -187,6 +187,7 @@ impl Pump {
                     let at = moment_of(anchor, ev);
                     let result = keymap.process_key_at(key, pressed, at);
                     output::emit_result(sink, &mut self.pacer, unicode, result)?;
+                    crate::latency::record(at.elapsed());
                     continue;
                 }
             }

@@ -70,6 +70,8 @@ pub enum IpcRequest {
     /// [`TypeJob`](crate::unicode::TypeJob)s on it and the helper answers each with
     /// [`Typed`](crate::unicode::Typed). Handled by the IPC thread itself. See [`crate::unicode`].
     ServeUnicode,
+    /// How long the daemon takes for a key, as text. Answered by the IPC thread itself.
+    Latency,
 }
 
 /// IPC response from daemon to client
@@ -91,6 +93,8 @@ pub enum IpcResponse {
     GlobalOverrideStatus(GlobalOverride),
     /// The daemon's version string, the same one its `keymux --version` prints
     Version(String),
+    /// A report to print as it is
+    Text(String),
 }
 
 /// Information about a detected keyboard
@@ -205,6 +209,7 @@ pub fn request_with_timeout(
 pub fn local_reply(request: &IpcRequest) -> Option<IpcResponse> {
     match request {
         IpcRequest::Version => Some(IpcResponse::Version(crate::running::VERSION.to_string())),
+        IpcRequest::Latency => Some(IpcResponse::Text(crate::latency::report())),
         _ => None,
     }
 }

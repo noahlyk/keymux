@@ -65,6 +65,7 @@ fn main() -> Result<()> {
                 .with_file(false)
                 .init();
 
+            keymux::realtime::lock_memory();
             let mut daemon = Daemon::new(config.clone(), user.clone())?;
             daemon.run()?;
         }
@@ -176,6 +177,13 @@ fn main() -> Result<()> {
         }
         Some(cli::Commands::Gamemode { action }) => {
             gamemode::handle_gamemode_action(action);
+        }
+        Some(cli::Commands::Latency) => {
+            match keymux::ipc::send_request(&keymux::ipc::IpcRequest::Latency) {
+                Ok(keymux::ipc::IpcResponse::Text(text)) => print!("{text}"),
+                Ok(other) => anyhow::bail!("unexpected answer: {other:?}"),
+                Err(e) => anyhow::bail!("the daemon did not answer ({e}); is keymux running?"),
+            }
         }
         Some(cli::Commands::Reload) => {
             run_reload()?;

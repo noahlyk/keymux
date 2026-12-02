@@ -235,6 +235,10 @@ pub enum Commands {
         action: GamemodeAction,
     },
 
+    /// Show how long the daemon takes for a key: from the kernel's stamp on the key to the
+    /// moment what it became was sent
+    Latency,
+
     /// Reload configuration from disk
     Reload,
 

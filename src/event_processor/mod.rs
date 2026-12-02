@@ -46,6 +46,7 @@ pub fn run_processor(
     user_id: u32,
     control: Controlled,
 ) {
+    crate::realtime::tune_key_thread();
     if let Err(e) = run_event_processor(
         &keyboard_id,
         &mut device,
@@ -130,6 +131,7 @@ pub fn run_group(
     user_id: u32,
     control: Controlled,
 ) {
+    crate::realtime::tune_key_thread();
     if let Err(e) = run_group_loop(group, members, arrivals, roster, keymap, user_id, control) {
         error!("Event processor for group {} failed: {}", group, e);
     }

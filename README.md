@@ -1556,6 +1556,15 @@ keymux completion zsh | sudo tee /usr/share/zsh/site-functions/_keymux
 keymux completion fish > ~/.config/fish/completions/keymux.fish
 ```
 
+## ⚡ Latency
+
+keymux keeps its share of the delay between a key and the text small, and under load:
+
+- **Realtime keyboard threads.** The thread that carries a keyboard runs `SCHED_FIFO` (priority 20) with a 1 ns timer slack, so a game, a compile or a browser cannot make a key wait for a time slice. A thread a keyboard waits on (a steno plugin's reader) runs at niceness -10.
+- **Memory locked in RAM.** The daemon `mlockall`s, so a key never waits for a page to come back from swap.
+- **Needs rights, and says so if it has none.** The packaged `keymux.service` grants `CAP_SYS_NICE` and `CAP_IPC_LOCK`, sets `RestrictRealtime=false`, `LimitRTPRIO=50`, `LimitMEMLOCK=infinity`, `OOMScoreAdjust=-900` and `Nice=-10`. Without them keymux logs one warning and runs at normal priority. `KEYMUX_NO_REALTIME=1` in the service's environment turns all of this off.
+- **See it.** `keymux latency` prints how long the daemon took for each key since it started, from the kernel's own stamp on the key to the moment what it became was sent (keymap, steno translation and any output pacing included): count, average, worst, the 50th, 99th and 99.9th percentile and a histogram.
+
 ## 🚪 Releasing a keyboard from keymux
 
 Press **Alt+F12** as the very first key after a keyboard attaches to release it (for a keyboard group, on any member: every member is released). keymux stops handling that keyboard, and you get a notification. Replug the keyboard to use keymux with it again.
