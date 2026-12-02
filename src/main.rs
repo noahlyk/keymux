@@ -65,6 +65,7 @@ fn main() -> Result<()> {
                 .with_file(false)
                 .init();
 
+            keymux::realtime::protect_process();
             keymux::realtime::lock_memory();
             let mut daemon = Daemon::new(config.clone(), user.clone())?;
             daemon.run()?;

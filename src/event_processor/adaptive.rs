@@ -4,7 +4,41 @@ use crate::event_processor::actions::mt::RollingStats;
 use crate::keycode::KeyCode;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::OnceLock;
 use std::time::Instant;
+
+/// The number of the newest save asked for, so the writer never puts an older one over it.
+static NEWEST: AtomicU64 = AtomicU64::new(0);
+
+/// A save for the writer: its number, the file and what goes in it.
+type Save = (u64, PathBuf, String);
+
+/// The thread that writes stats files, started when the first save is asked for. `None` when
+/// it could not be started.
+fn writer() -> Option<&'static Sender<Save>> {
+    static WRITER: OnceLock<Option<Sender<Save>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (send, jobs) = mpsc::channel::<Save>();
+            std::thread::Builder::new()
+                .name("stats-writer".to_string())
+                .spawn(move || {
+                    for (number, path, json) in jobs {
+                        // Skipped when a newer save was asked for or written meanwhile
+                        if NEWEST.load(Ordering::Relaxed) == number {
+                            if let Err(e) = std::fs::write(&path, json) {
+                                tracing::warn!("Could not save {}: {e}", path.display());
+                            }
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| send)
+        })
+        .as_ref()
+}
 
 /// Taps shorter than this count as taps worth learning from
 const TAP_THRESHOLD_MS: f32 = 130.0;
@@ -51,10 +85,10 @@ impl AdaptiveProcessor {
         }
     }
 
-    /// Write the stats to disk, if anything was learned since they were last written.
-    pub fn save_adaptive_stats(&mut self, user_id: u32) -> Result<(), std::io::Error> {
+    /// The stats as the file holds them, if anything was learned since they were last taken.
+    fn take_unsaved(&mut self) -> Option<String> {
         if !self.unsaved {
-            return Ok(());
+            return None;
         }
         self.unsaved = false;
         let stats_map: HashMap<String, &RollingStats> = self
@@ -62,10 +96,38 @@ impl AdaptiveProcessor {
             .iter()
             .map(|(keycode, stats)| (format!("{keycode:?}").replace("KC_", ""), stats))
             .collect();
-        let json = serde_json::to_string_pretty(&stats_map)?;
+        serde_json::to_string_pretty(&stats_map).ok()
+    }
+
+    /// Write the stats to disk now, if anything was learned since they were last written.
+    /// For a keyboard that is about to be given back; while it types, see
+    /// [`Self::save_adaptive_stats_later`].
+    pub fn save_adaptive_stats(&mut self, user_id: u32) -> Result<(), std::io::Error> {
+        let Some(json) = self.take_unsaved() else {
+            return Ok(());
+        };
+        // Anything still queued for the writer is older than this
+        NEWEST.fetch_add(1, Ordering::Relaxed);
         std::fs::write(Self::stats_path(user_id), json)?;
-        tracing::info!("ALL KEYS: Saved {} key stats", self.all_key_stats.len());
+        tracing::debug!("ALL KEYS: Saved {} key stats", self.all_key_stats.len());
         Ok(())
+    }
+
+    /// Have the stats written to disk, if anything was learned since they were last written,
+    /// by a thread of its own: the caller is a keyboard thread, and no key waits for a file.
+    pub fn save_adaptive_stats_later(&mut self, user_id: u32) {
+        let Some(json) = self.take_unsaved() else {
+            return;
+        };
+        let job = (
+            NEWEST.fetch_add(1, Ordering::Relaxed) + 1,
+            Self::stats_path(user_id),
+            json,
+        );
+        if let Some(job) = writer().and_then(|writer| writer.send(job).err()) {
+            // No writer thread: written here after all
+            let _ = std::fs::write(&job.0 .1, &job.0 .2);
+        }
     }
 
     pub fn load_adaptive_stats(&mut self, user_id: u32) -> Result<(), std::io::Error> {

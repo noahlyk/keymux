@@ -30,10 +30,14 @@ impl Source for Device {
     }
 
     fn wait(&mut self, deadline: Option<Instant>, bell: &Doorbell) {
-        let timeout = deadline.map(|at| at.saturating_duration_since(Instant::now()));
-        // poll counts whole milliseconds; round up so a deadline is never woken for early
-        let millis = timeout.map_or(-1, |wait| {
-            i32::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+        // To the nanosecond (`poll` counts whole milliseconds, and a timeout would run up to
+        // one late): with the thread's timer slack at 1 ns, a deadline is met on time
+        let timeout = deadline.map(|at| {
+            let wait = at.saturating_duration_since(Instant::now());
+            libc::timespec {
+                tv_sec: libc::time_t::try_from(wait.as_secs()).unwrap_or(libc::time_t::MAX),
+                tv_nsec: libc::c_long::from(wait.subsec_nanos()),
+            }
         });
         let mut fds = [
             libc::pollfd {
@@ -47,8 +51,18 @@ impl Source for Device {
                 revents: 0,
             },
         ];
-        // SAFETY: `fds` is two valid, initialized entries, and 2 says so
-        unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
+        // SAFETY: `fds` is two valid, initialized entries, and 2 says so; the timeout is a
+        // valid timespec or null (no deadline), and no signal mask is changed
+        unsafe {
+            libc::ppoll(
+                fds.as_mut_ptr(),
+                2,
+                timeout
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+                std::ptr::null(),
+            )
+        };
         if fds[1].revents & libc::POLLIN != 0 {
             // Silenced before the signal is taken, so a ring after the take is never lost
             bell.silence();
@@ -94,6 +108,14 @@ impl Pump {
             last_stats_save: Instant::now(),
             events: Vec::new(),
         }
+    }
+
+    /// Allow `budget` events unread at once on the virtual keyboard, in place of what a plain
+    /// one can queue.
+    #[must_use]
+    pub fn with_output_budget(mut self, budget: usize) -> Self {
+        self.pacer = Pacer::with_budget(budget);
+        self
     }
 
     /// One pass. The keymap is locked for the pass, so the device threads of one keyboard
@@ -185,6 +207,7 @@ impl Pump {
                     }
                     let pressed = ev.value() == 1;
                     let at = moment_of(anchor, ev);
+                    crate::latency::begin();
                     let result = keymap.process_key_at(key, pressed, at);
                     output::emit_result(sink, &mut self.pacer, unicode, result)?;
                     crate::latency::record(at.elapsed());
@@ -197,8 +220,9 @@ impl Pump {
         Ok(Step::Read)
     }
 
+    /// Learned timings go to disk on another thread: a key never waits for a file.
     fn save_stats(&mut self, keymap: &mut KeymapProcessor) {
-        let _ = keymap.save_adaptive_stats(self.user_id);
+        keymap.save_adaptive_stats_later(self.user_id);
         self.last_stats_save = Instant::now();
     }
 }

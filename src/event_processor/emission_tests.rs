@@ -163,6 +163,22 @@ fn the_pacer_keeps_in_flight_events_under_the_kernel_queue_and_never_splits_a_ke
     assert_eq!(parts[1].1, 1..2);
 }
 
+#[test]
+fn a_keyboard_with_the_longer_queue_sends_fifty_six_keystrokes_at_once() {
+    use super::output::WIDE_SAFE_EVENTS;
+    let t0 = Instant::now();
+    // 60 plain keystrokes: 12 at once on a plain keyboard, 56 on one with the longer queue
+    let sizes = [4; 60];
+    let plain = Pacer::default().schedule(t0, &sizes);
+    assert_eq!(plain[0], (t0, 0..12));
+    assert_eq!(plain.len(), 5);
+    let wide = Pacer::with_budget(WIDE_SAFE_EVENTS).schedule(t0, &sizes);
+    assert_eq!(wide, vec![(t0, 0..56), (t0 + UNREAD_WINDOW, 56..60)]);
+    // The budget leaves room in the kernel's 255 for keys sent elsewhere, as the plain one
+    // does in 63
+    const { assert!(WIDE_SAFE_EVENTS < 255 && SAFE_EVENTS < 63) };
+}
+
 /// A keyboard that starts on a steno layer whose dictionary knows one word, `KAT` = cat, in a
 /// temp directory of its own.
 pub(super) struct Fixture {

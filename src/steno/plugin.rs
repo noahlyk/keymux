@@ -217,7 +217,10 @@ fn compiled(source: &Path, cache_dir: &Path) -> Result<PathBuf> {
         std::process::id(),
         std::thread::current().id()
     ));
-    let output = Command::new("rustc")
+    let mut rustc = Command::new("rustc");
+    // A compiler started by the daemon runs as an ordinary process, not at the daemon's priority
+    crate::realtime::ordinary(&mut rustc);
+    let output = rustc
         .arg("--edition")
         .arg("2021")
         .arg("--target")

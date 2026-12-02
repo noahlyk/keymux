@@ -206,6 +206,11 @@ impl KeymapProcessor {
         self.remap.adaptive.save_adaptive_stats(user_id)
     }
 
+    /// [`Self::save_adaptive_stats`] off the calling thread, for a keyboard that is typing.
+    pub fn save_adaptive_stats_later(&mut self, user_id: u32) {
+        self.remap.adaptive.save_adaptive_stats_later(user_id);
+    }
+
     #[must_use]
     pub const fn has_unsaved_adaptive_stats(&self) -> bool {
         self.remap.adaptive.has_unsaved_stats()

@@ -4,6 +4,7 @@
 use super::{KeymapProcessor, ProcessResult};
 use crate::config::UnicodeOutput;
 use crate::keycode::KeyCode;
+use crate::latency::{self, Wait};
 use crate::steno::translate::OutputOp;
 use crate::unicode::{self, Failure, Helper};
 use evdev::uinput::VirtualDevice;
@@ -79,7 +80,10 @@ fn retype<S: Sink + ?Sized>(
                     // The helper's keys reach the compositor by another road than ours, so
                     // ours go first: wait until what was sent can have been read
                     pacer.wait_until_read();
-                    match helper.type_text(backspaces, text) {
+                    let asked = Instant::now();
+                    let typed = helper.type_text(backspaces, text);
+                    latency::waited(Wait::Helper, asked.elapsed());
+                    match typed {
                         Ok(()) => return Ok(()),
                         Err(Failure::NoHelper) => "no helper is connected",
                         Err(Failure::NothingTyped) => "the helper could not type it",
@@ -113,9 +117,7 @@ fn retype<S: Sink + ?Sized>(
 /// Send taps as the pacer allows.
 fn type_taps<S: Sink + ?Sized>(sink: &mut S, pacer: &mut Pacer, taps: &[Tap]) -> io::Result<()> {
     for (at, range) in pacer.schedule_taps(Instant::now(), taps) {
-        if let Some(wait) = at.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
-        }
+        latency::sleep_until(Wait::Output, at);
         sink.emit(&tap_events(&taps[range]))?;
     }
     Ok(())
@@ -260,9 +262,7 @@ fn emit_keystrokes<S: Sink + ?Sized>(
 ) -> io::Result<()> {
     let sizes: Vec<usize> = keystrokes.iter().map(Vec::len).collect();
     for (at, range) in pacer.schedule(Instant::now(), &sizes) {
-        if let Some(wait) = at.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
-        }
+        latency::sleep_until(Wait::Output, at);
         sink.emit(&keystrokes[range].concat())?;
     }
     Ok(())
@@ -334,12 +334,26 @@ fn syn_report() -> InputEvent {
     InputEvent::new_now(EventType::SYNCHRONIZATION, SYN_CODE, SYN_REPORT)
 }
 
-/// The most input events allowed unread at once. The kernel keeps 63 per reader of a
-/// keyboard (measured with a test device), and when one more arrives it throws away
-/// everything queued for that reader, so letters vanish from the middle of a word. A keystroke
-/// is 4 events, so this is 12 of them (a run of capitals shares one press of shift: 11 of
-/// them), with room left for keys sent elsewhere (modifiers).
+/// The most input events allowed unread at once on a plain virtual keyboard. The kernel keeps
+/// 63 per reader of a keyboard (measured with a test device), and when one more arrives it
+/// throws away everything queued for that reader, so letters vanish from the middle of a word.
+/// A keystroke is 4 events, so this is 12 of them (a run of capitals shares one press of
+/// shift: 11 of them), with room left for keys sent elsewhere (modifiers).
 pub const SAFE_EVENTS: usize = 48;
+
+/// [`SAFE_EVENTS`] for a virtual keyboard made with [`QUEUE_AXES`]: the kernel keeps 255 events
+/// per reader of it (measured the same way), so 56 keystrokes go out at once.
+pub const WIDE_SAFE_EVENTS: usize = 224;
+
+/// Relative axes the virtual keyboard says it has and never moves, only so that the kernel
+/// gives each of its readers a longer queue.
+///
+/// The kernel sizes a reader's queue from how many events one report of the device could
+/// hold: 8 for a keyboard, one more for each axis, times 8 reports, rounded up to a power of
+/// two. With none that is 64 (63 usable), with these nine 256 (255 usable). None of them is a
+/// pointer's (X, Y) or a wheel, so the device is still a keyboard and nothing else to udev,
+/// libinput and whoever reads it: Z, RX, RY, RZ, DIAL, MISC and three codes with no name.
+pub const QUEUE_AXES: [u16; 9] = [2, 3, 4, 5, 7, 9, 10, 13, 14];
 
 /// How long an event counts as possibly unread. An app or compositor busy for longer than
 /// this can still lose events, but nothing sent at once ever can: up to `SAFE_EVENTS` go out
@@ -349,13 +363,29 @@ pub const UNREAD_WINDOW: Duration = Duration::from_millis(15);
 /// Keeps what is sent to one virtual keyboard from outrunning whoever reads it. Output that fits
 /// goes out at once. Only what doesn't fit waits, just until earlier events are old enough
 /// to have been read.
-#[derive(Default)]
 pub struct Pacer {
     /// When events were sent, and how many, for the last `UNREAD_WINDOW`
     sent: std::collections::VecDeque<(Instant, usize)>,
+    /// The most events allowed unread at once: what the virtual keyboard's readers can queue
+    budget: usize,
+}
+
+impl Default for Pacer {
+    /// For a plain virtual keyboard.
+    fn default() -> Self {
+        Self::with_budget(SAFE_EVENTS)
+    }
 }
 
 impl Pacer {
+    /// A pacer that allows `budget` events unread at once.
+    pub const fn with_budget(budget: usize) -> Self {
+        Self {
+            sent: std::collections::VecDeque::new(),
+            budget,
+        }
+    }
+
     /// Plan when to send keystrokes of `sizes` events each, starting at `now`. Each part is
     /// the time to send and the keystrokes to send together. A keystroke is never split
     /// across two parts.
@@ -397,9 +427,7 @@ impl Pacer {
         let Some(&(last, _)) = self.sent.back() else {
             return;
         };
-        if let Some(wait) = (last + UNREAD_WINDOW).checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
-        }
+        latency::sleep_until(Wait::Output, last + UNREAD_WINDOW);
     }
 
     /// [`Self::schedule`], where a part starting at keystroke `i` costs `opening(i)` events
@@ -424,7 +452,7 @@ impl Pacer {
             }
             let in_flight: usize = self.sent.iter().map(|&(_, events)| events).sum();
             let (mut end, mut used) = (next, opening(next));
-            while end < sizes.len() && in_flight + used + sizes[end] <= SAFE_EVENTS {
+            while end < sizes.len() && in_flight + used + sizes[end] <= self.budget {
                 used += sizes[end];
                 end += 1;
             }

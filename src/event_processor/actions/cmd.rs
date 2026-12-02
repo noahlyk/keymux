@@ -42,6 +42,8 @@ pub(crate) fn command(cmd: &str, config_dir: &Path, user: Option<&str>) -> Comma
         .current_dir(config_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
+    // The user's command is not the keyboard: it does not inherit the daemon's priority
+    crate::realtime::ordinary(&mut command);
     command
 }
 

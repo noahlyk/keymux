@@ -230,8 +230,11 @@ impl Worker {
                 .push_back((outline.to_owned(), before.to_owned(), window.cloned()));
             rung.notify_all();
         }
+        // From here the caller waits on the plugin's thread: counted as such for a key
+        let asked = Instant::now();
         loop {
             if let Some(answer) = queue.take(outline, before, window) {
+                crate::latency::waited(crate::latency::Wait::Plugin, asked.elapsed());
                 return Asked::Answered(answer);
             }
             queue = match until {
@@ -239,6 +242,7 @@ impl Worker {
                 Some(until) => {
                     let left = until.saturating_duration_since(Instant::now());
                     if left.is_zero() {
+                        crate::latency::waited(crate::latency::Wait::Plugin, asked.elapsed());
                         return Asked::Late;
                     }
                     rung.wait_timeout(queue, left)
