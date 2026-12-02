@@ -25,7 +25,11 @@ use crate::steno::overlay::{
 };
 use crate::steno::preview::Kind as PreviewKind;
 use anyhow::Result;
-use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, PixmapMut, Stroke, Transform};
+use rustc_hash::{FxHashMap, FxHasher};
+use std::hash::{Hash, Hasher};
+use tiny_skia::{
+    Color, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform,
+};
 
 /// Space between the content and the left/right edge of the overlay, logical px
 const PAD_X: f32 = 10.0;
@@ -239,6 +243,154 @@ pub struct Renderer {
     /// The fused shape of each key group the notation has drawn so far, by its keys, made the
     /// first time it is needed
     note_shapes: std::collections::HashMap<(u32, String), MergeShape>,
+    /// What is drawn once and kept, so a frame redraws only what changed (see [`Layers`])
+    layers: Layers,
+}
+
+/// A picture drawn once and laid onto frames: where its top left goes, and its pixels.
+struct Sprite {
+    x: i32,
+    y: i32,
+    pixmap: Pixmap,
+}
+
+/// Which sprite: a resting key or the glow of a lit one (at a strength, as its bits), by slot,
+/// or the same of an extra key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SpriteId {
+    Key(usize),
+    Extra(usize),
+    Glow(usize, u32),
+    GlowExtra(usize, u32),
+}
+
+/// What a frame is made of that rarely changes, drawn when it does.
+///
+/// Drawing the panel, every finished tape line and every resting key again for each key press
+/// is most of a redraw (3 ms of it at 1x on a full tape), so they are kept as pictures and
+/// laid down: the background (panel and finished tape lines) as one copy, each key and each
+/// glow as a sprite. A pixel is the same as when it was drawn live, give or take a rounding
+/// in the last bit.
+#[derive(Default)]
+struct Layers {
+    /// The panel and the finished tape lines, with what they were made from
+    background: Option<(u64, Pixmap)>,
+    /// Bumped when something every picture depends on changes (the theory notation)
+    epoch: u64,
+    sprites: FxHashMap<SpriteId, Option<Sprite>>,
+}
+
+impl Layers {
+    /// The sprite `id`, made by `make` the first time.
+    fn sprite(&mut self, id: SpriteId, make: impl FnOnce() -> Option<Sprite>) -> Option<&Sprite> {
+        self.sprites.entry(id).or_insert_with(make).as_ref()
+    }
+}
+
+/// A sprite of everything `draw` paints around `bounds` (up to `margin` px past it): `draw` is
+/// given the sprite's canvas and the whole-pixel offset to add to every coordinate.
+fn make_sprite(
+    bounds: tiny_skia::Rect,
+    margin: f32,
+    draw: impl FnOnce(&mut PixmapMut, f32, f32),
+) -> Option<Sprite> {
+    let x = (bounds.left() - margin).floor() as i32;
+    let y = (bounds.top() - margin).floor() as i32;
+    let width = ((bounds.right() + margin).ceil() as i32 - x).max(1) as u32;
+    let height = ((bounds.bottom() + margin).ceil() as i32 - y).max(1) as u32;
+    let mut pixmap = Pixmap::new(width, height)?;
+    // Whole pixels, so edges land on the same pixel rows and columns as when drawn in place
+    draw(&mut pixmap.as_mut(), -x as f32, -y as f32);
+    Some(Sprite { x, y, pixmap })
+}
+
+/// Lay `sprite` over `pixmap`, source-over, straight into the pixels. Both are premultiplied
+/// RGBA, so a covered pixel is the sprite's plus what shows through it of what is under.
+/// (tiny-skia's own `draw_pixmap` runs a general pipeline per pixel and takes several times
+/// as long for these small pictures.)
+fn blit(pixmap: &mut PixmapMut, sprite: &Sprite) {
+    let (width, height) = (pixmap.width() as i32, pixmap.height() as i32);
+    let (sprite_width, sprite_height) =
+        (sprite.pixmap.width() as i32, sprite.pixmap.height() as i32);
+    let (left, right) = (sprite.x.max(0), (sprite.x + sprite_width).min(width));
+    let (top, bottom) = (sprite.y.max(0), (sprite.y + sprite_height).min(height));
+    if left >= right || top >= bottom {
+        return;
+    }
+    let count = (right - left) as usize * 4;
+    let source = sprite.pixmap.data();
+    let target = pixmap.data_mut();
+    for y in top..bottom {
+        let from = (((y - sprite.y) * sprite_width + (left - sprite.x)) * 4) as usize;
+        let to = ((y * width + left) * 4) as usize;
+        for (over, under) in source[from..from + count]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(target[to..to + count].as_chunks_mut::<4>().0.iter_mut())
+        {
+            match over[3] {
+                0 => {}
+                255 => *under = *over,
+                alpha => {
+                    let through = 255 - u32::from(alpha);
+                    for (under, &over) in under.iter_mut().zip(over) {
+                        let scaled = u32::from(*under) * through + 128;
+                        // x / 255, rounded
+                        let shown = (scaled + (scaled >> 8)) >> 8;
+                        *under = (u32::from(over) + shown).min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A key at rest: its pad, outline and letter.
+fn rest_sprite(
+    shape: &Path,
+    rect: Rect,
+    label: char,
+    labels: &mut GlyphCache,
+    theme: &Theme,
+    scale: f32,
+) -> Option<Sprite> {
+    let outline = Stroke {
+        width: OUTLINE * scale,
+        ..Stroke::default()
+    };
+    let margin = OUTLINE.mul_add(scale, glyphs::HALO_PAD as f32 + 3.0);
+    make_sprite(shape.bounds(), margin, |pixmap, dx, dy| {
+        let Some(moved) = shape.clone().transform(Transform::from_translate(dx, dy)) else {
+            return;
+        };
+        fill(pixmap, &moved, theme.key);
+        stroke(pixmap, &moved, theme.outline, &outline);
+        let glyph_width = labels.get(label).advance;
+        let baseline = rect.y + labels.ascent().mul_add(0.72, rect.h) / 2.0;
+        draw_char(
+            pixmap,
+            labels,
+            label,
+            rect.x + (rect.w - glyph_width) / 2.0 + dx,
+            baseline + dy,
+            theme.label,
+            scale,
+        );
+    })
+}
+
+/// The glow of a lit key at `strength`.
+fn glow_sprite(shape: &Path, accent: [u8; 4], strength: f32, scale: f32) -> Option<Sprite> {
+    make_sprite(
+        shape.bounds(),
+        GLOW_REACH.mul_add(scale, 2.0),
+        |pixmap, dx, dy| {
+            if let Some(moved) = shape.clone().transform(Transform::from_translate(dx, dy)) {
+                glow(pixmap, &moved, accent, strength, scale);
+            }
+        },
+    )
 }
 
 /// A lookup row laid out: its outline in lines of units (empty when the outline is not steno and
@@ -507,6 +659,7 @@ impl Renderer {
             words,
             notation: None,
             note_shapes: std::collections::HashMap::new(),
+            layers: Layers::default(),
         })
     }
 
@@ -521,6 +674,8 @@ impl Renderer {
                 .filter(|notation| !notation.is_plain())
         });
         self.note_shapes.clear();
+        // Tape lines are written in the notation: they are drawn again
+        self.layers.epoch += 1;
     }
 
     /// How the lookup's lit stroke splits: the best row's outline is an entry, so its own way of
@@ -570,17 +725,60 @@ impl Renderer {
         view: ViewState,
         pixmap: &mut PixmapMut,
     ) {
-        pixmap.fill(Color::TRANSPARENT);
-        if let Some(panel) = &self.panel {
-            let [r, g, b] = self.theme.panel;
-            let alpha = (self.config.background.clamp(0.0, 1.0) * 255.0) as u8;
-            fill(pixmap, panel, [r, g, b, alpha]);
+        let tape_shown = self.tape_lines > 0 && snapshot.lookup.is_none() && !view.tape_hidden;
+        // A stroke still being pressed is the newest line, drawn live; the lines above it are
+        // the background, redrawn only when they, or where the live line pushes them, change
+        let live = if tape_shown {
+            self.live_entry(snapshot)
+        } else {
+            None
+        };
+        let live_lines = live.as_ref().map_or(0, |entry| self.entry_lines(entry));
+        let fingerprint = self.background_fingerprint(snapshot, tape_shown, live_lines);
+        let mut background = self.layers.background.take();
+        if background.as_ref().map(|(print, _)| *print) != Some(fingerprint) {
+            let (width, height) = self.size;
+            let mut layer = background
+                .map(|(_, layer)| layer)
+                .filter(|layer| layer.width() == width && layer.height() == height)
+                .or_else(|| Pixmap::new(width, height));
+            if let Some(layer) = &mut layer {
+                layer.fill(Color::TRANSPARENT);
+                let mut canvas = layer.as_mut();
+                if let Some(panel) = &self.panel {
+                    let [r, g, b] = self.theme.panel;
+                    let alpha = (self.config.background.clamp(0.0, 1.0) * 255.0) as u8;
+                    fill(&mut canvas, panel, [r, g, b, alpha]);
+                }
+                if tape_shown {
+                    self.draw_finished_tape(snapshot, live_lines, &mut canvas);
+                }
+            }
+            background = layer.map(|layer| (fingerprint, layer));
         }
+        if let Some((_, layer)) = &background {
+            if layer.data().len() == pixmap.data_mut().len() {
+                pixmap.data_mut().copy_from_slice(layer.data());
+            } else {
+                pixmap.fill(Color::TRANSPARENT);
+                pixmap.draw_pixmap(
+                    0,
+                    0,
+                    layer.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+        self.layers.background = background;
         // An open lookup takes the place of the tape
         match &snapshot.lookup {
             Some(lookup) if self.tape_lines > 0 => self.draw_lookup(lookup, pixmap),
-            None if self.tape_lines > 0 && !view.tape_hidden => self.draw_tape(snapshot, pixmap),
             _ => {}
+        }
+        if let Some(live) = &live {
+            self.draw_live_line(live, live_lines, pixmap);
         }
         if self.keyboard.is_some() && !view.keyboard_hidden {
             self.draw_keyboard(snapshot, pixmap);
@@ -805,10 +1003,6 @@ impl Renderer {
         let Some(keyboard) = &self.keyboard else {
             return;
         };
-        let outline = Stroke {
-            width: OUTLINE * self.scale,
-            ..Stroke::default()
-        };
         // A lookup lights a stroke of its best result, dimly, like a stroke in progress: the first
         // for a single stroke, and for several the one whose turn it is (see `anim`)
         let hint = snapshot.lookup.as_ref().map_or(0, |lookup| {
@@ -928,13 +1122,27 @@ impl Renderer {
             }
             if let Some(strength) = lit_strength(1u32 << slot) {
                 let accent = self.theme.accent(Keyboard::group(slot));
-                glow(pixmap, shape, accent, strength, self.scale);
+                let scale = self.scale;
+                let id = SpriteId::Glow(slot, strength.to_bits());
+                if let Some(sprite) = self
+                    .layers
+                    .sprite(id, || glow_sprite(shape, accent, strength, scale))
+                {
+                    blit(pixmap, sprite);
+                }
             }
         }
         for (i, shape) in self.extra_shapes.iter().enumerate() {
             if let Some(strength) = lit_strength(Keyboard::extra_bit(&self.layout, i)) {
                 let accent = self.theme.accent(self.extra_group(i));
-                glow(pixmap, shape, accent, strength, self.scale);
+                let scale = self.scale;
+                let id = SpriteId::GlowExtra(i, strength.to_bits());
+                if let Some(sprite) = self
+                    .layers
+                    .sprite(id, || glow_sprite(shape, accent, strength, scale))
+                {
+                    blit(pixmap, sprite);
+                }
             }
         }
         for shape in &fused {
@@ -966,9 +1174,15 @@ impl Renderer {
                 fill(pixmap, shape, with_alpha(accent, 150));
                 self.theme.label_lit
             } else {
-                fill(pixmap, shape, self.theme.key);
-                stroke(pixmap, shape, self.theme.outline, &outline);
-                self.theme.label
+                // At rest: laid down as it was drawn the first time, letter and all
+                let (labels, theme, scale) = (&mut self.labels, &self.theme, self.scale);
+                let (rect, label) = (keyboard.keys[slot], Keyboard::label(&self.layout, slot));
+                if let Some(sprite) = self.layers.sprite(SpriteId::Key(slot), || {
+                    rest_sprite(shape, rect, label, labels, theme, scale)
+                }) {
+                    blit(pixmap, sprite);
+                }
+                continue;
             };
 
             let rect = keyboard.keys[slot];
@@ -1022,9 +1236,14 @@ impl Renderer {
                 fill(pixmap, shape, with_alpha(accent, 150));
                 self.theme.label_lit
             } else {
-                fill(pixmap, shape, self.theme.key);
-                stroke(pixmap, shape, self.theme.outline, &outline);
-                self.theme.label
+                let (labels, theme, scale) = (&mut self.labels, &self.theme, self.scale);
+                let (rect, label) = (keyboard.extra[i], Keyboard::extra_label(&self.layout, i));
+                if let Some(sprite) = self.layers.sprite(SpriteId::Extra(i), || {
+                    rest_sprite(shape, rect, label, labels, theme, scale)
+                }) {
+                    blit(pixmap, sprite);
+                }
+                continue;
             };
 
             let rect = keyboard.extra[i];
@@ -1043,21 +1262,16 @@ impl Renderer {
         }
     }
 
-    fn draw_tape(&mut self, snapshot: &OverlaySnapshot, pixmap: &mut PixmapMut) {
-        let budget = self.tape_lines;
-        // Centre the smaller stroke letters and the words on one baseline within the line
-        let baseline_in_line =
-            (self.line_height - self.words.line_height()) / 2.0 + self.words.ascent();
-
-        // A stroke still being pressed draws as its own newest line, ahead of the finished ones,
-        // so the keys appear on the tape as they go down instead of waiting for the stroke to
-        // complete. Its text, dimmed, is the daemon's preview of what letting go would type
-        // (`preview`), once it has one for exactly these keys.
+    /// A stroke still being pressed, as the tape's newest line, ahead of the finished ones, so
+    /// the keys appear on the tape as they go down instead of waiting for the stroke to
+    /// complete. Its text, dimmed, is the daemon's preview of what letting go would type
+    /// (`preview`), once it has one for exactly these keys.
+    fn live_entry(&self, snapshot: &OverlaySnapshot) -> Option<TapeEntry> {
         let preview = snapshot
             .preview
             .as_ref()
             .filter(|preview| self.config.preview && preview.chord == snapshot.chord);
-        let live = (snapshot.chord != 0).then(|| TapeEntry {
+        (snapshot.chord != 0).then(|| TapeEntry {
             seq: 0,
             stroke: snapshot.chord,
             text: preview
@@ -1076,23 +1290,77 @@ impl Renderer {
             read: preview.is_some_and(|p| p.read),
             split: preview.and_then(|p| p.split.clone()),
             outline: snapshot.outline,
-        });
+        })
+    }
 
+    /// How many lines a tape entry's text wraps to (at least one).
+    fn entry_lines(&mut self, entry: &TapeEntry) -> usize {
         let room = self.words_right - self.words_left;
+        let text = Self::tape_entry_text(entry, &self.config.tape_read_marker);
+        wrap_text(&mut self.words, &text, room).len().max(1)
+    }
+
+    /// What the background is made of, as one number: when it is the same, the same picture
+    /// comes out. The finished lines that can show (the newest `tape_lines`, every one takes
+    /// at least a line), where the live line's height puts them, and the notation.
+    fn background_fingerprint(
+        &self,
+        snapshot: &OverlaySnapshot,
+        tape_shown: bool,
+        live_lines: usize,
+    ) -> u64 {
+        let mut hasher = FxHasher::default();
+        self.layers.epoch.hash(&mut hasher);
+        tape_shown.hash(&mut hasher);
+        if tape_shown {
+            live_lines.hash(&mut hasher);
+            for entry in snapshot
+                .tape
+                .iter()
+                .rev()
+                .filter(|entry| self.config.tape_transparent || !entry.transparent)
+                .take(self.tape_lines)
+            {
+                entry.seq.hash(&mut hasher);
+                entry.stroke.hash(&mut hasher);
+                entry.text.hash(&mut hasher);
+                entry.unmatched.hash(&mut hasher);
+                entry.repeats.hash(&mut hasher);
+                entry.transparent.hash(&mut hasher);
+                entry.gone.hash(&mut hasher);
+                entry.read.hash(&mut hasher);
+                entry.split.hash(&mut hasher);
+                entry.outline.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// The finished tape lines, bottom-up, leaving room for a live line of `live_lines`. A line
+    /// that would only partly fit is left off entirely, so the ones shown get their full text.
+    fn draw_finished_tape(
+        &mut self,
+        snapshot: &OverlaySnapshot,
+        live_lines: usize,
+        pixmap: &mut PixmapMut,
+    ) {
+        let budget = self.tape_lines;
+        // Centre the smaller stroke letters and the words on one baseline within the line
+        let baseline_in_line =
+            (self.line_height - self.words.line_height()) / 2.0 + self.words.ascent();
         // Newest first, bottom of the tape up: how many wrapped lines each entry's own text
         // needs, stopping once the panel's line budget is used up rather than ever truncating
-        // a long entry's text with an ellipsis. An entry that would only partly fit is left off
-        // entirely, so the ones that are shown always get their full text.
+        // a long entry's text with an ellipsis.
         let mut planned = Vec::new();
-        let mut used = 0usize;
+        let mut used = live_lines;
+        let transparent_shown = self.config.tape_transparent;
         let shown = snapshot
             .tape
             .iter()
             .rev()
-            .filter(|entry| self.config.tape_transparent || !entry.transparent);
-        for entry in live.iter().chain(shown) {
-            let text = Self::tape_entry_text(entry, &self.config.tape_read_marker);
-            let text_lines = wrap_text(&mut self.words, &text, room).len().max(1);
+            .filter(|entry| transparent_shown || !entry.transparent);
+        for entry in shown {
+            let text_lines = self.entry_lines(entry);
             if used + text_lines > budget {
                 break;
             }
@@ -1125,6 +1393,25 @@ impl Renderer {
             row_top = (*text_lines as f32).mul_add(self.line_height, row_top);
             lines_above += text_lines;
         }
+    }
+
+    /// The stroke being pressed, on the bottom lines of the tape. Nothing at all when even it
+    /// alone would not fit.
+    fn draw_live_line(&mut self, live: &TapeEntry, lines: usize, pixmap: &mut PixmapMut) {
+        let budget = self.tape_lines;
+        if lines > budget {
+            return;
+        }
+        let baseline_in_line =
+            (self.line_height - self.words.line_height()) / 2.0 + self.words.ascent();
+        let row_top = (lines as f32).mul_add(-self.line_height, self.tape_bottom);
+        let fade = line_fade(
+            0,
+            budget,
+            self.config.tape_fade,
+            self.config.tape_fade_lines,
+        );
+        self.draw_tape_line(pixmap, live, row_top + baseline_in_line, fade);
     }
 
     /// The text a tape entry's own line shows: "?" for a stroke that matched nothing, its
@@ -5230,5 +5517,123 @@ mod tests {
             }
             std::fs::write(format!("{dir}/{stroke}.ppm"), out).unwrap();
         }
+    }
+
+    /// How long one redraw takes, by frame. Not a test of anything:
+    /// `cargo test --release --lib redraw_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn redraw_time() {
+        for scale in [1, 2] {
+            let mut renderer = Renderer::new(&OverlayConfig::default(), scale, 1440).unwrap();
+            let (w, h) = renderer.size();
+            let mut pixmap = Pixmap::new(w, h).unwrap();
+            let mut tape = std::collections::VecDeque::new();
+            for n in 0..40 {
+                tape.push_back(tape_entry(n + 1, "KAT", "category "));
+            }
+            let frame = |chord: u32, held: u32, with_tape: bool| OverlaySnapshot {
+                chord,
+                held,
+                tape: if with_tape {
+                    tape.clone()
+                } else {
+                    std::collections::VecDeque::default()
+                },
+                ..OverlaySnapshot::default()
+            };
+            let frames = [
+                ("idle, empty tape", frame(0, 0, false)),
+                ("idle, full tape", frame(0, 0, true)),
+                ("one key held", frame(0b1, 0b1, true)),
+                ("three keys held", frame(0b1011, 0b1011, true)),
+                ("six keys, two let go", frame(0b11_1111, 0b11_0011, true)),
+            ];
+            for (name, snapshot) in frames {
+                renderer.draw(&snapshot, &mut pixmap.as_mut());
+                let runs = 300;
+                let started = std::time::Instant::now();
+                for _ in 0..runs {
+                    renderer.draw(&snapshot, &mut pixmap.as_mut());
+                }
+                println!("{w}x{h} @{scale}x {name}: {:?}", started.elapsed() / runs);
+            }
+        }
+    }
+    /// The pictures kept between frames never show a frame that was already replaced: whatever
+    /// was drawn before, a frame comes out exactly as from a renderer that has drawn nothing.
+    #[test]
+    fn a_frame_is_the_same_whatever_was_drawn_before_it() {
+        let tape = |texts: &[&str]| -> std::collections::VecDeque<TapeEntry> {
+            texts
+                .iter()
+                .enumerate()
+                .map(|(n, text)| tape_entry(n as u64 + 1, "KAT", text))
+                .collect()
+        };
+        let mut changed = tape(&["one ", "two ", "three "]);
+        changed[1].repeats = 3;
+        changed[0].gone = vec![[0, 2]];
+        let frames = [
+            OverlaySnapshot {
+                tape: tape(&["one ", "two ", "three "]),
+                ..OverlaySnapshot::default()
+            },
+            // An entry that changed in place (a repeat count, what a later stroke took back)
+            OverlaySnapshot {
+                tape: changed,
+                ..OverlaySnapshot::default()
+            },
+            // A stroke being pressed pushes the lines up
+            OverlaySnapshot {
+                tape: tape(&["one ", "two ", "three "]),
+                chord: 0b1011,
+                held: 0b11,
+                ..OverlaySnapshot::default()
+            },
+            OverlaySnapshot {
+                tape: tape(&["one ", "two ", "three ", "four "]),
+                chord: 0b1_0000_1000,
+                held: 0b1000,
+                ..OverlaySnapshot::default()
+            },
+            OverlaySnapshot::default(),
+        ];
+        let draw = |renderer: &mut Renderer, frame: &OverlaySnapshot| {
+            let (w, h) = renderer.size();
+            let mut pixmap = Pixmap::new(w, h).unwrap();
+            renderer.draw(frame, &mut pixmap.as_mut());
+            pixmap.data().to_vec()
+        };
+        let mut worn = Renderer::new(&OverlayConfig::default(), 1, 900).unwrap();
+        for _round in 0..2 {
+            for (n, frame) in frames.iter().enumerate() {
+                let fresh = draw(
+                    &mut Renderer::new(&OverlayConfig::default(), 1, 900).unwrap(),
+                    frame,
+                );
+                assert!(
+                    draw(&mut worn, frame) == fresh,
+                    "frame {n} differs from a fresh draw"
+                );
+            }
+        }
+    }
+
+    /// Lines are written in the theory's notation once it is set: the picture of them kept
+    /// from before is not laid down again.
+    #[test]
+    fn setting_the_notation_draws_the_tape_again() {
+        let mut renderer = Renderer::new(&OverlayConfig::default(), 1, 900).unwrap();
+        let frame = OverlaySnapshot {
+            tape: std::iter::once(tape_entry(1, "KAT", "cat ")).collect(),
+            ..OverlaySnapshot::default()
+        };
+        let (w, h) = renderer.size();
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        renderer.draw(&frame, &mut pixmap.as_mut());
+        let before = renderer.layers.epoch;
+        renderer.set_notation(None);
+        assert!(renderer.layers.epoch > before);
     }
 }

@@ -128,6 +128,24 @@ pub fn protect_process() {
     }
 }
 
+/// Run the overlay ahead of ordinary work, so the diagram keeps up with the keys under load.
+///
+/// The overlay is a user's own process: it asks for a lower niceness than the daemon's threads
+/// (a user may go as far as their limits allow) and does without when refused. Called before
+/// any thread of the overlay is started.
+pub fn tune_overlay_process() {
+    if disabled() {
+        return;
+    }
+    // SAFETY: plain system call; `who` 0 means the calling process
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, OVERLAY_NICE);
+    }
+}
+
+/// Niceness of the overlay: ahead of ordinary work, in step with the compositor it draws for.
+const OVERLAY_NICE: libc::c_int = -10;
+
 /// Make `command` an ordinary process, in place of one with the daemon's own priority.
 ///
 /// Normal niceness and normal standing with the out-of-memory killer, for anything the

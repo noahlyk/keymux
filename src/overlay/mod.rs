@@ -60,6 +60,8 @@ impl std::error::Error for CannotDraw {}
 
 pub fn run(dump: bool, demo: bool, always: bool) -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
+    // Before any thread of its own is started, so all of them run ahead of ordinary work
+    crate::realtime::tune_overlay_process();
     if dump {
         return dump_frames();
     }

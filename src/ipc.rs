@@ -227,9 +227,12 @@ pub fn read_request(stream: &mut impl Read) -> Option<IpcRequest> {
 
 /// Write one length-prefixed bincode frame, the same framing as requests and responses.
 pub(crate) fn write_frame(stream: &mut impl Write, value: &impl Serialize) -> Result<()> {
-    let encoded = bincode::serialize(value)?;
-    stream.write_all(&(encoded.len() as u32).to_le_bytes())?;
-    stream.write_all(&encoded)?;
+    // The length and the frame in one write: one system call a key press, not two
+    let mut frame = vec![0u8; 4];
+    bincode::serialize_into(&mut frame, value)?;
+    let length = (frame.len() - 4) as u32;
+    frame[..4].copy_from_slice(&length.to_le_bytes());
+    stream.write_all(&frame)?;
     stream.flush()?;
     Ok(())
 }
