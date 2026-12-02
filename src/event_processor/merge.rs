@@ -7,7 +7,6 @@
 //!   keep their order). Order is settled per read: every ready member is read, then the batch is
 //!   sorted, so a member's event can only come out of order against another's if the kernel
 //!   delivered it to us in a later read than the other's, a few milliseconds at most.
-//! - Switch-bounce filtering ([`Debounce`]) happens per physical key, before merging.
 //! - The state of a key code is the OR over members. Each (member, code) pair that is down is a
 //!   holder; a press goes on only when the code had no holder, a release only when it has none
 //!   left. Two spacebars: down A (goes on), down B (swallowed), up A (swallowed, B still holds),
@@ -17,8 +16,7 @@
 //!   a key another member also holds stays down.
 
 use super::control::Doorbell;
-use super::debounce::Debounce;
-use super::pump::{moment_of, Source};
+use super::pump::Source;
 use crossbeam_channel::{Receiver, TryRecvError};
 use evdev::{Device, EventType, InputEvent};
 use std::collections::{HashMap, HashSet};
@@ -68,7 +66,6 @@ pub enum Arrival<M> {
 struct Slot<M> {
     path: PathBuf,
     member: M,
-    debounce: Debounce,
 }
 
 /// The members of a group, read as one stream.
@@ -124,11 +121,7 @@ impl<M: Member> Merge<M> {
             return Ok(());
         }
         crate::lock(&self.roster).insert(path.clone());
-        let slot = Slot {
-            path,
-            member,
-            debounce: Debounce::default(),
-        };
+        let slot = Slot { path, member };
         if let Some(free) = self.slots.iter_mut().find(|slot| slot.is_none()) {
             *free = Some(slot);
         } else if self.slots.len() < MAX_MEMBERS {
@@ -245,8 +238,7 @@ fn key_event(code: u16, value: i32, at: SystemTime) -> InputEvent {
 impl<M: Member> Source for Merge<M> {
     fn read(&mut self, into: &mut Vec<InputEvent>) -> io::Result<()> {
         self.take_arrivals(into);
-        let anchor = (Instant::now(), SystemTime::now());
-        // 1. Every member's batch, bounce filtered by its own key history
+        // 1. Every member's batch
         let mut pending = std::mem::take(&mut self.pending);
         pending.clear();
         let mut batch = std::mem::take(&mut self.batch);
@@ -260,18 +252,7 @@ impl<M: Member> Source for Merge<M> {
             match slot.member.read(&mut batch) {
                 Ok(()) => {
                     let before = pending.len();
-                    for event in &batch {
-                        let chatter = event.event_type() == EventType::KEY
-                            && event.value() != 2
-                            && slot.debounce.is_chatter(
-                                event.code(),
-                                event.value() == 1,
-                                moment_of(anchor, event),
-                            );
-                        if !chatter {
-                            pending.push((index, *event));
-                        }
-                    }
+                    pending.extend(batch.iter().map(|event| (index, *event)));
                     contributing += usize::from(pending.len() > before);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -342,9 +323,5 @@ impl<M: Member> Source for Merge<M> {
             // Silenced before the signal is taken, so a ring after the take is never lost
             bell.silence();
         }
-    }
-
-    fn debounced(&self) -> bool {
-        true
     }
 }

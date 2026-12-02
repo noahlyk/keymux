@@ -246,44 +246,6 @@ fn auto_repeat_and_events_that_are_not_keys_go_on_untouched() {
 }
 
 #[test]
-fn bounce_is_filtered_per_physical_key_not_across_members() {
-    let clock = Clock::new();
-    // On one member, a press 10 ms after that key's own release is chatter...
-    let bouncing = Script::of(vec![vec![
-        key_at(Key::KEY_A, 1, clock.at(0)),
-        key_at(Key::KEY_A, 0, clock.at(100)),
-        key_at(Key::KEY_A, 1, clock.at(110)),
-        key_at(Key::KEY_A, 0, clock.at(120)),
-    ]]);
-    let (mut merge, _tx) = merge_of(vec![bouncing]);
-    let a_key = Key::KEY_A.code();
-    assert_eq!(
-        keys(&read(&mut merge, &clock)),
-        vec![(a_key, 1, 0), (a_key, 0, 100)]
-    );
-    // ...but the same pair across two members is a real second press
-    let first = Script::of(vec![vec![
-        key_at(SPACE, 1, clock.at(0)),
-        key_at(SPACE, 0, clock.at(100)),
-    ]]);
-    let second = Script::of(vec![vec![
-        key_at(SPACE, 1, clock.at(110)),
-        key_at(SPACE, 0, clock.at(200)),
-    ]]);
-    let (mut merge, _tx) = merge_of(vec![first, second]);
-    let space = SPACE.code();
-    assert_eq!(
-        keys(&read(&mut merge, &clock)),
-        vec![
-            (space, 1, 0),
-            (space, 0, 100),
-            (space, 1, 110),
-            (space, 0, 200)
-        ]
-    );
-}
-
-#[test]
 fn a_member_that_leaves_holding_a_key_releases_it_unless_another_member_holds_it_too() {
     let clock = Clock::new();
     let a = Script::of(vec![vec![

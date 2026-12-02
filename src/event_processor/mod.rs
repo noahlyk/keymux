@@ -16,7 +16,6 @@ use tracing::{error, info};
 pub mod actions;
 pub mod adaptive;
 pub mod control;
-mod debounce;
 #[cfg(test)]
 mod emission_tests;
 pub mod keymap;

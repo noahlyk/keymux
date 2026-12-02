@@ -576,11 +576,11 @@ A `keyboard_groups` entry makes several physical keyboards ONE logical keyboard,
 ```
 group "desk"  ── ONE thread ── Pump ── KeymapProcessor ── virtual keyboard
   Merge (src/event_processor/merge.rs): polls every member fd + the doorbell
-    ├─ Glove80   event5, event6   (per-device debounce)
-    └─ Keyboard2 event12          (per-device debounce)
+    ├─ Glove80   event5, event6
+    └─ Keyboard2 event12
 ```
 
-`Merge` is a `Source` for the same `Pump` a single keyboard uses: it reads every ready device, filters switch bounce per physical device, sorts the batch by the kernel's timestamps, then applies the key state rule (a code is held while ANY member holds it: press on 0 to 1, release on 1 to 0) and hands the pump one ordered stream. Members join and leave through an `Arrival` channel plus the doorbell; a leaving member releases its keys by the same rule. A keyboard in no group still gets one thread per event file, unchanged. In the daemon, `sync_groups` (daemon.rs) reconciles each group's devices with what is connected on every resync; a group's thread ends when its last device is gone.
+`Merge` is a `Source` for the same `Pump` a single keyboard uses: it reads every ready device, sorts the batch by the kernel's timestamps, then applies the key state rule (a code is held while ANY member holds it: press on 0 to 1, release on 1 to 0) and hands the pump one ordered stream. Members join and leave through an `Arrival` channel plus the doorbell; a leaving member releases its keys by the same rule. A keyboard in no group still gets one thread per event file, unchanged. In the daemon, `sync_groups` (daemon.rs) reconciles each group's devices with what is connected on every resync; a group's thread ends when its last device is gone.
 
 #### Thread Lifecycle
 
@@ -827,7 +827,7 @@ Config Change → Analyze Changes → Restart ONLY Affected Threads
 - `run_processor` starts one thread per keyboard, grabs its device, and writes the results to a virtual keyboard created with uinput. Every event is handled at the moment the kernel stamped it, so a batch that waited while the thread was busy is replayed with its real timing. With nothing to read, the thread polls the device until the keymap's next deadline (a mod-tap term, a stuck chord, a repeat tick) and wakes exactly then, or the moment a key arrives; it never ticks on a timer of its own. One `emit_result` turns every `ProcessResult` into paced events. Text with a character the virtual keyboard has no key for (`—`, `é`) goes as the config's `unicode_output` says: by default, whole (with its backspaces) to the user's Unicode helper (`src/unicode/`), a thread of `keymux overlay` that types it with the Wayland virtual-keyboard protocol and answers once the compositor has handled it. The daemon keeps one helper connection per user (`unicode::Helpers`, registered by an `IpcRequest::ServeUnicode` whose peer uid decides whose it is), waits the pacer's unread window before a job so earlier keys are read first, and falls back to `?` per character (with one log warning) when there is no helper, so undo counts stay right.
 - `KeymapProcessor` (`keymap/`) is a coordinator over modules that each own one concern: `remap` (the MT/DT/OSM/SOCD processors and adaptive timing), `steno` (stroke capture and the steno timeouts), `lookup` (the live lookup eating keys), `overlay` (what the overlay shows) and `typing` (following plain typing into the shared history and the tape). The coordinator keeps only what they share: the held keys, the layer stack and the steno engines. Each key press is resolved when it goes down and remembered until it comes up.
 - `LayerStack` (`layer_stack.rs`) is the ordered list of active layers described under Layer Switching.
-- `AltF12` (`mod.rs`) watches the first key press after a keyboard attaches for the Alt+F12 release chord; `debounce.rs` drops switch-bounce chatter before the keymap sees it.
+- `AltF12` (`mod.rs`) watches the first key press after a keyboard attaches for the Alt+F12 release chord.
 - Key handling is synchronous: no async work happens per key press. The steno tape is the one thing written to disk per stroke, and that goes to a writer thread of its own so a stroke never waits on the file.
 
 ### Config (`src/config/`)

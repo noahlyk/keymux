@@ -4,7 +4,6 @@
 //! the one and record the other.
 
 use super::control::{Controlled, Doorbell, Signal};
-use super::debounce::Debounce;
 use super::output::{self, Pacer, Sink, Unicode};
 use super::KeymapProcessor;
 use crate::keycode::KeyCode;
@@ -22,12 +21,6 @@ pub trait Source {
     /// Nothing was queued: sleep until something is, `deadline` comes, or the daemon rings
     /// `bell`, whichever is first. With no deadline, that is as long as it takes.
     fn wait(&mut self, deadline: Option<Instant>, bell: &Doorbell);
-    /// Whether the source already filters switch bounce, per physical key, before it merges
-    /// several keyboards: a second filter over the merged stream would take a real press of
-    /// one member right after a release of another for chatter.
-    fn debounced(&self) -> bool {
-        false
-    }
 }
 
 impl Source for Device {
@@ -85,7 +78,6 @@ pub struct Pump {
     user_id: u32,
     control: Controlled,
     alt_f12: AltF12,
-    debounce: Debounce,
     pacer: Pacer,
     last_stats_save: Instant,
     events: Vec<InputEvent>,
@@ -98,7 +90,6 @@ impl Pump {
             user_id,
             control,
             alt_f12: AltF12::default(),
-            debounce: Debounce::default(),
             pacer: Pacer::default(),
             last_stats_save: Instant::now(),
             events: Vec::new(),
@@ -174,7 +165,6 @@ impl Pump {
         // thread was busy or asleep is replayed at those moments, so the wait never looks
         // like a key held for longer than it was.
         let anchor = (Instant::now(), SystemTime::now());
-        let debounce = !source.debounced();
         for ev in &self.events {
             // Alt+F12 releases this keyboard from keymux. It's checked on the raw key, before
             // the keymap, so no layer or remap can swallow it.
@@ -195,11 +185,6 @@ impl Pump {
                     }
                     let pressed = ev.value() == 1;
                     let at = moment_of(anchor, ev);
-                    // Switch-bounce chatter, and the matching half of its pair, never reaches
-                    // the keymap - see debounce.rs. Judged by when the key really bounced.
-                    if debounce && self.debounce.is_chatter(ev.code(), pressed, at) {
-                        continue;
-                    }
                     let result = keymap.process_key_at(key, pressed, at);
                     output::emit_result(sink, &mut self.pacer, unicode, result)?;
                     continue;
