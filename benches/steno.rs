@@ -169,12 +169,32 @@ fn dictionary_lookup(c: &mut Criterion) {
     group.finish();
 }
 
+/// What a stroke that ends a word pays for the tape's `>OUTLINE` suggestion, on top of the
+/// translation: up to six phrase lookups, run before the stroke's text goes out.
+fn suggestion(c: &mut Criterion) {
+    let dict = dictionary();
+    let mut t = Translator::new(dict);
+    for strokes in ["KAT", "HROG", "S", "T", "K", "TAOEUP"] {
+        t.stroke(stroke(strokes));
+    }
+    let recent = t.recent_words(keymux::steno::suggest::MAX_WORDS);
+    assert_eq!(recent.len(), 3);
+    c.bench_function("suggest/shorter_outline", |b| {
+        b.iter(|| {
+            black_box(keymux::steno::suggest::shorter_outline(
+                &t,
+                black_box(&recent),
+            ))
+        });
+    });
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default()
         .sample_size(30)
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2));
-    targets = translate, engine_chord, dictionary_lookup
+    targets = translate, engine_chord, dictionary_lookup, suggestion
 }
 criterion_main!(benches);
