@@ -5,8 +5,10 @@
 //!   input region: clicks and focus go straight through to whatever is underneath.
 //! - The surface exists only while a steno layer is on. Hiding destroys it and showing
 //!   creates a fresh one, which is simpler than unmapping and costs nothing at this rate.
-//! - Event-driven: the loop sleeps until a frame from the daemon or a Wayland event. At
-//!   most one frame callback is pending, so a burst of strokes draws once.
+//! - Event-driven: the loop sleeps until a frame from the daemon or a Wayland event, and draws
+//!   each change at once instead of waiting for the compositor's frame callback (up to a
+//!   whole refresh, 3 ms at 320 Hz): a drawing takes well under a millisecond, and of several
+//!   sent within one refresh the compositor shows the newest.
 
 use super::render::Renderer;
 use super::{activity, anim, client, Source, ViewState};
@@ -193,7 +195,7 @@ struct Overlay {
     surface: Option<LayerSurface>,
     /// The compositor has sent the first configure, so the surface may be drawn
     configured: bool,
-    /// A frame callback is outstanding; draw when it fires, not before
+    /// A frame callback is outstanding (one at a time is asked for)
     frame_pending: bool,
     /// `latest` hasn't been drawn yet
     dirty: bool,
@@ -566,7 +568,7 @@ impl Overlay {
         let Some(layer) = &self.surface else {
             return;
         };
-        if !self.configured || self.frame_pending || !self.dirty {
+        if !self.configured || !self.dirty {
             return;
         }
         let (width, height) = self.renderer.size();
@@ -604,13 +606,15 @@ impl Overlay {
         let surface = layer.wl_surface();
         // TODO(overlay): damage only the keyboard or tape rect the renderer repainted
         surface.damage_buffer(0, 0, width as i32, height as i32);
-        surface.frame(&self.qh, surface.clone());
+        if !self.frame_pending {
+            surface.frame(&self.qh, surface.clone());
+            self.frame_pending = true;
+        }
         if let Err(e) = buffer.attach_to(surface) {
             tracing::error!("overlay attach: {e}");
             return;
         }
         layer.commit();
-        self.frame_pending = true;
         self.dirty = false;
     }
 }
