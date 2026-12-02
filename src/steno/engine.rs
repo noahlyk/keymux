@@ -831,10 +831,13 @@ impl StenoEngine {
             // A repeat from holding the keys joins the held run undo takes back as one
             super::outline_control::Mode::Off if repeated => self.translator.repeat_stroke(stroke),
             super::outline_control::Mode::Off => self.translator.stroke(stroke),
-            super::outline_control::Mode::Armed(verb) => self.begin_outline(verb, stroke),
+            super::outline_control::Mode::Armed(verb, style) => {
+                self.begin_outline(verb, style, stroke)
+            }
             super::outline_control::Mode::Following(following) => {
                 self.follow_outline(following, stroke)
             }
+            super::outline_control::Mode::Raw(style) => self.raw_stroke(style, stroke),
         };
         // A transparent stroke is on the tape (dimmed, marked `~` in the file) but not part of
         // the text: its line says what it ran, so describe it before the commands are consumed
@@ -962,17 +965,19 @@ impl StenoEngine {
     fn begin_outline(
         &mut self,
         verb: super::outline_control::Verb,
+        style: super::outline_control::Style,
         stroke: u32,
     ) -> Option<StenoOutput> {
         use super::outline_control::{explanation, Following, Mode, Verb};
         let mut shadow = self.translator.shadow();
         if let Some(followed) = shadow.follow_stroke(stroke) {
             let groups: Vec<_> = shadow.plugin_groups().cloned().into_iter().collect();
-            let (text, display) = self.outline_text(verb, &followed, &groups);
+            let (text, display) = self.outline_text(verb, style, &followed, &groups);
             let output = self.translator.type_text(&text);
             self.captured = Some(display);
             self.outline = Mode::Following(Box::new(Following {
                 verb,
+                style,
                 shadow,
                 typed: text,
                 groups,
@@ -980,7 +985,7 @@ impl StenoEngine {
             return output;
         }
         let splits = self.display_splits(&[stroke], &[], &[]);
-        let notation = self.render_display(&[stroke], &splits);
+        let notation = self.render_styled(style, &[stroke], &splits);
         self.captured = Some((vec![stroke], splits));
         let text = if verb == Verb::Explain {
             let entry = self.translator.explain(stroke);
@@ -1008,8 +1013,12 @@ impl StenoEngine {
                 if let Some(groups) = following.shadow.plugin_groups() {
                     following.groups.push(groups.clone());
                 }
-                let (text, display) =
-                    self.outline_text(following.verb, &followed, &following.groups);
+                let (text, display) = self.outline_text(
+                    following.verb,
+                    following.style,
+                    &followed,
+                    &following.groups,
+                );
                 let output = self.translator.retype_text(&text);
                 self.captured = Some(display);
                 following.typed = text;
@@ -1026,11 +1035,12 @@ impl StenoEngine {
     fn outline_text(
         &self,
         verb: super::outline_control::Verb,
+        style: super::outline_control::Style,
         followed: &super::translate::Followed,
         groups: &[(Vec<u32>, Vec<Vec<u32>>)],
     ) -> (String, Display) {
         let splits = self.display_splits(&followed.strokes, &followed.parts, groups);
-        let notation = self.render_display(&followed.strokes, &splits);
+        let notation = self.render_styled(style, &followed.strokes, &splits);
         let text = if verb == super::outline_control::Verb::Explain {
             super::outline_control::explanation(&notation, &followed.entries)
         } else {
@@ -1064,6 +1074,43 @@ impl StenoEngine {
             .iter()
             .flat_map(|part| super::preview::splits_of(&self.notation, part, reported(part)))
             .collect()
+    }
+
+    /// An outline written in `style`: as [`Self::render_display`] says, or in the layout's own
+    /// keys, no theory notation in it (an alias such as `NĪT` is `TPHAOEUT`).
+    fn render_styled(
+        &self,
+        style: super::outline_control::Style,
+        strokes: &[u32],
+        splits: &[Option<Split>],
+    ) -> String {
+        match style {
+            super::outline_control::Style::Notation => self.render_display(strokes, splits),
+            super::outline_control::Style::Keys => {
+                Notation::plain(self.layout.clone()).render_strokes(strokes)
+            }
+        }
+    }
+
+    /// A stroke in raw mode (`{:outline:raw}`): its own notation is typed as a word instead of
+    /// translating it, so what is struck reads as steno. A stroke with no translation of its own
+    /// (a macro such as undo, a transparent control, the toggle itself) still runs, so `*` takes
+    /// the last stroke back and the toggle stroke ends the mode.
+    fn raw_stroke(
+        &mut self,
+        style: super::outline_control::Style,
+        stroke: u32,
+    ) -> Option<StenoOutput> {
+        self.outline = super::outline_control::Mode::Raw(style);
+        // A stroke with no translation of its own (a macro such as undo, however the theory
+        // spells it, or a transparent control) runs as ever: no stroke of it is steno to type
+        if self.translator.shadow().follow_stroke(stroke).is_none() {
+            return self.translator.stroke(stroke);
+        }
+        let splits = self.display_splits(&[stroke], &[], &[]);
+        let text = self.render_styled(style, &[stroke], &splits);
+        self.captured = Some((vec![stroke], splits));
+        self.translator.type_text(&text)
     }
 
     /// An outline written as [`Self::display_splits`] says, its strokes separated by `/`: the
@@ -1124,12 +1171,19 @@ impl StenoEngine {
     /// [`super::outline_control`]), as the engine command `outline:VERB`: `next` and `explain`
     /// arm the one-shot mode, `last` returns what typing the last outline made.
     fn run_outline_control(&mut self, args: &str) -> Option<StenoOutput> {
-        use super::outline_control::{verb_of, Verb};
+        use super::outline_control::{verb_of, Mode, Verb};
         match verb_of(args) {
-            Some(verb @ (Verb::Next | Verb::Explain)) => {
-                self.outline = super::outline_control::Mode::Armed(verb);
+            Some((verb @ (Verb::Next | Verb::Explain), style)) => {
+                self.outline = Mode::Armed(verb, style);
             }
-            Some(Verb::Last) => {
+            // The same stroke ends raw mode; the other style switches to it
+            Some((Verb::Raw, style)) => {
+                self.outline = match self.outline {
+                    Mode::Raw(on) if on == style => Mode::Off,
+                    _ => Mode::Raw(style),
+                };
+            }
+            Some((Verb::Last, style)) => {
                 let strokes = self.translator.last_outline();
                 if !strokes.is_empty() {
                     // As its tape lines were written, a plugin's split included
@@ -1141,7 +1195,7 @@ impl StenoEngine {
                             || self.display_splits(&strokes, &[], &[]),
                             |(_, splits)| splits.clone(),
                         );
-                    let notation = self.render_display(&strokes, &splits);
+                    let notation = self.render_styled(style, &strokes, &splits);
                     return self.translator.type_text(&notation);
                 }
             }

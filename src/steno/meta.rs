@@ -568,7 +568,16 @@ pub(crate) static KNOWN: &[KnownMeta] = &[
     KnownMeta {
         name: super::outline_control::NAME,
         run: super::outline_control::meta_action,
-        verbs: &["last", "next", "explain"],
+        verbs: &[
+            "last",
+            "next",
+            "explain",
+            "raw",
+            "last:keys",
+            "next:keys",
+            "explain:keys",
+            "raw:keys",
+        ],
         bare_ok: false,
         whole_entry: false,
         check: fine,

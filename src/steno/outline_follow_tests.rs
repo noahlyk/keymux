@@ -10,6 +10,9 @@ use std::fs;
 #[allow(clippy::literal_string_with_formatting_args)] // dictionary entries, not formats
 const DICT: &str = r##"{
     "PHRO*PBT": "{:outline:next}", "PHRO*EPBT": "{:outline:explain}",
+    "PHRO*PBTS": "{:outline:next:keys}", "PHRO*EPBTS": "{:outline:explain:keys}",
+    "PHRO*RPBS": "{:outline:last:keys}", "PHRO*RPB": "{:outline:last}",
+    "PHRO*RBGS": "{:outline:raw}", "PHRO*RBGZ": "{:outline:raw:keys}", "*": "=undo",
     "TPHAT": "national", "KPA": "{-|}", "TKAOEU": "die", "KPA/TKAOEU": "today",
     "#TR-RL": "{:surround:next:`}", "+-Z": "{^ize}"
 }"##;
@@ -320,4 +323,66 @@ fn a_stroke_with_no_known_split_stays_raw_when_an_outline_command_takes_it() {
     let mut e = strict_engine(&rig, &[("02-last.json", r#"{"HRAFT": "{:outline:last}"}"#)]);
     assert_eq!(typed(&mut e, "TPH-GS HRAFT"), "nation N-ŠN");
     assert_eq!(tape_file_strokes(&rig, &e), ["N-ŠN", "HRAFT"]);
+}
+
+fn notation_engine(name: &str) -> (Rig, StenoEngine) {
+    let rig = Rig::new(name);
+    let engine = engine(
+        &rig,
+        false,
+        &[(crate::steno::notation::FILE_NAME, NOTATION)],
+    );
+    (rig, engine)
+}
+
+#[test]
+fn the_keys_forms_write_every_key_where_the_notation_has_aliases() {
+    let (_rig, mut e) = notation_engine("outline-keys");
+    assert_eq!(typed(&mut e, "PHRO*PBT TPHAT"), "NAT");
+    assert_eq!(typed(&mut e, "PHRO*PBTS TPHAT"), "NAT TPHAT");
+    let (_rig, mut e) = notation_engine("outline-keys-explain");
+    assert_eq!(
+        typed(&mut e, "PHRO*EPBTS KPA TKAOEU"),
+        "KPA/TKAOEU -> today"
+    );
+    let (_rig, mut e) = notation_engine("outline-keys-last");
+    assert_eq!(typed(&mut e, "TPHAT PHRO*RPB"), "national NAT");
+    assert_eq!(typed(&mut e, "PHRO*RPBS"), "national NAT TPHAT");
+}
+
+#[test]
+fn raw_mode_types_each_stroke_as_notation_until_the_same_stroke_ends_it() {
+    let (_rig, mut e) = notation_engine("outline-raw");
+    assert_eq!(typed(&mut e, "PHRO*RBGS"), "");
+    assert_eq!(typed(&mut e, "TPHAT KAT"), "NAT KAT");
+    // Undo still works, taking the last stroke's text back
+    assert_eq!(typed(&mut e, "*"), "NAT");
+    assert_eq!(typed(&mut e, "PHRO*RBGS"), "NAT");
+    assert_eq!(typed(&mut e, "TPHAT"), "NAT national");
+}
+
+#[test]
+fn raw_keys_mode_writes_keys_and_either_toggle_switches_style() {
+    let (_rig, mut e) = notation_engine("outline-raw-keys");
+    assert_eq!(typed(&mut e, "PHRO*RBGZ TPHAT"), "TPHAT");
+    // The other style switches over instead of ending the mode
+    assert_eq!(typed(&mut e, "PHRO*RBGS TPHAT"), "TPHAT NAT");
+    assert_eq!(typed(&mut e, "PHRO*RBGS TPHAT"), "TPHAT NAT national");
+}
+
+#[test]
+fn raw_mode_runs_a_theorys_own_undo_and_transparent_strokes() {
+    let rig = Rig::new("outline-raw-undo");
+    let mut e = engine(
+        &rig,
+        false,
+        &[(
+            "02-undo.json",
+            r#"{"R*EUD": "{:undo_or:Control_L(BackSpace)}", "-T": "{:transparent}{:overlay:toggle}"}"#,
+        )],
+    );
+    assert_eq!(typed(&mut e, "PHRO*RBGS TPHAT KAT"), "TPHAT KAT");
+    assert_eq!(typed(&mut e, "R*EUD"), "TPHAT");
+    assert_eq!(typed(&mut e, "-T"), "TPHAT");
+    assert_eq!(typed(&mut e, "PHRO*RBGS KAT"), "TPHAT cat");
 }

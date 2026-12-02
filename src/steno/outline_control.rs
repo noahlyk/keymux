@@ -31,7 +31,18 @@
 //! back. A `{:surround:next:...}` armed before the command wraps it whole, and keeps wrapping it
 //! each time it is typed again. Following costs nothing while nothing is armed.
 //!
-//! All three are transparent strokes like the overlay controls: they stay out of the history and
+//! Each verb has a `:keys` form (`{:outline:next:keys}`) that writes the outline in the layout's
+//! own keys, with none of the theory's aliases: a theory whose notation spells `night` as `NĪT`
+//! gets `TPHAOEUT` from the `:keys` form. With Plover's notation both read the same.
+//!
+//! `{:outline:raw}` is a mode, switched on and off by the same stroke: while it is on, every
+//! stroke types its own notation as a word of its own instead of translating, so what is struck
+//! reads as steno, not text (`{:outline:raw:keys}` writes it in keys). A stroke with no
+//! translation of its own (a macro such as undo, however the theory spells it, or a transparent
+//! control, these outline commands included) still runs, so `*` takes the last stroke back and
+//! the same stroke ends the mode.
+//!
+//! All of them are transparent strokes like the overlay controls: they stay out of the history and
 //! keep the spacing and any pending join around them. The notation they type is a translation of
 //! its own with no strokes: it is spaced and capitalised like a word, typed literally (braces in
 //! an entry are text, not metas), can be undone like one, and never counts as the last outline.
@@ -56,6 +67,30 @@ pub enum Verb {
     Next,
     /// The notation of the next stroke and the entry it looks up to
     Explain,
+    /// A mode, switched on and off: every stroke types its own notation instead of translating
+    Raw,
+}
+
+/// How an outline is written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Style {
+    /// The theory's own notation when it ships one (see [`super::notation`]), else the layout's
+    #[default]
+    Notation,
+    /// The layout's own keys, whatever the theory's notation is: every key of the stroke in
+    /// steering order (`TPHAOEUT`), with no aliases
+    Keys,
+}
+
+impl Style {
+    /// The spelling after the verb: empty for the notation, `:keys` for the layout's keys.
+    #[must_use]
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Notation => "",
+            Self::Keys => ":keys",
+        }
+    }
 }
 
 impl Verb {
@@ -66,6 +101,7 @@ impl Verb {
             Self::Last => "last",
             Self::Next => "next",
             Self::Explain => "explain",
+            Self::Raw => "raw",
         }
     }
 }
@@ -106,7 +142,9 @@ pub enum Mode {
     #[default]
     Off,
     /// Armed: the next stroke starts the outline to follow
-    Armed(Verb),
+    Armed(Verb, Style),
+    /// Raw mode: every stroke types its own notation (see `{:outline:raw}`)
+    Raw(Style),
     /// Following an outline: a stroke that grows it types it again
     Following(Box<Following>),
 }
@@ -115,6 +153,7 @@ pub enum Mode {
 #[derive(Debug)]
 pub struct Following {
     pub verb: Verb,
+    pub style: Style,
     /// A copy of the translator the strokes are struck on, to see how they group
     pub shadow: super::translate::Translator,
     /// The text typed for the outline so far
@@ -138,33 +177,46 @@ pub fn is_in(text: &str) -> bool {
     text.to_ascii_lowercase().contains("{:outline:")
 }
 
-/// The verb `param` names, or `None` for anything else.
+/// The verb and style `param` names (`next`, `explain:keys`, `raw`), or `None` for anything else.
 #[must_use]
-pub fn parse(param: &str) -> Option<Verb> {
-    match param.trim().to_ascii_lowercase().as_str() {
-        "last" => Some(Verb::Last),
-        "next" => Some(Verb::Next),
-        "explain" => Some(Verb::Explain),
-        _ => None,
-    }
+pub fn parse(param: &str) -> Option<(Verb, Style)> {
+    let lower = param.trim().to_ascii_lowercase();
+    let (verb, style) = match lower.split_once(':') {
+        None => (lower.as_str(), Style::Notation),
+        Some((verb, style)) if style.trim() == "keys" => (verb, Style::Keys),
+        Some(_) => return None,
+    };
+    let verb = match verb.trim() {
+        "last" => Verb::Last,
+        "next" => Verb::Next,
+        "explain" => Verb::Explain,
+        "raw" => Verb::Raw,
+        _ => return None,
+    };
+    Some((verb, style))
 }
 
-/// The verb of an engine command `outline_control:outline:last`, as `Engine::run_command` sees
-/// it after the first colon is split off (`outline:last`).
+/// The verb and style of an engine command `outline_control:outline:last`, as
+/// `Engine::run_command` sees it after the first colon is split off (`outline:last`,
+/// `outline:next:keys`).
 #[must_use]
-pub fn verb_of(args: &str) -> Option<Verb> {
-    parse(args.split_once(':').map_or("", |(_, verb)| verb))
+pub fn verb_of(args: &str) -> Option<(Verb, Style)> {
+    parse(args.split_once(':').map_or("", |(_, rest)| rest))
 }
 
 /// The action for `{:outline:param}`: no text and the engine command to run, or nothing at all
 /// for a verb that isn't `last`, `next` or `explain`.
 #[must_use]
 pub fn meta_action(ctx: &Context, param: &str) -> Action {
-    let Some(verb) = parse(param) else {
+    let Some((verb, style)) = parse(param) else {
         return ctx.new_action();
     };
     let mut action = ctx.copy_last_action();
-    action.command = Some(format!("{COMMAND}:{NAME}:{}", verb.as_str()));
+    action.command = Some(format!(
+        "{COMMAND}:{NAME}:{}{}",
+        verb.as_str(),
+        style.suffix()
+    ));
     action
 }
 
@@ -174,12 +226,21 @@ mod tests {
 
     #[test]
     fn both_spellings_parse() {
-        assert_eq!(parse("last"), Some(Verb::Last));
-        assert_eq!(parse(" NEXT "), Some(Verb::Next));
-        assert_eq!(parse("explain"), Some(Verb::Explain));
+        let plain = |verb| Some((verb, Style::Notation));
+        assert_eq!(parse("last"), plain(Verb::Last));
+        assert_eq!(parse(" NEXT "), plain(Verb::Next));
+        assert_eq!(parse("explain"), plain(Verb::Explain));
+        assert_eq!(parse("raw"), plain(Verb::Raw));
+        assert_eq!(parse("next:keys"), Some((Verb::Next, Style::Keys)));
+        assert_eq!(parse("Raw:KEYS"), Some((Verb::Raw, Style::Keys)));
+        assert_eq!(parse("next:sideways"), None);
         assert_eq!(parse("sideways"), None);
         assert_eq!(parse(""), None);
-        assert_eq!(verb_of("outline:next"), Some(Verb::Next));
+        assert_eq!(verb_of("outline:next"), plain(Verb::Next));
+        assert_eq!(
+            verb_of("outline:explain:keys"),
+            Some((Verb::Explain, Style::Keys))
+        );
         assert_eq!(verb_of("outline:other"), None);
     }
 
