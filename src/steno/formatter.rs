@@ -486,6 +486,9 @@ impl OutputHelper {
 pub struct Formatter {
     pub options: Options,
     last_output_spaces_after: bool,
+    /// Marks armed for the first text when nothing is typed yet (the wrap mode on an empty
+    /// history, see `Translator::arm_surround`); later text takes them from the text before it
+    pub start_surround: Option<Box<super::action::Surround>>,
 }
 
 impl Formatter {
@@ -495,6 +498,7 @@ impl Formatter {
         Self {
             options,
             last_output_spaces_after,
+            start_surround: None,
         }
     }
 
@@ -510,6 +514,7 @@ impl Formatter {
             space_char: self.options.space_char.clone(),
             // Plover works the word's end out from whether it attaches to the next
             word_is_finished: !next_attach,
+            surround_next: self.start_surround.clone(),
             ..Action::default()
         }
     }

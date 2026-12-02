@@ -110,6 +110,11 @@ pub struct StenoEngine {
     /// An outline mode took the stroke being translated: `Some(keys)`, with `keys` when it
     /// writes the layout's own keys (see [`super::overlay::TapeEntry::outline`])
     line_style: Option<bool>,
+    /// `{:normal:next}`: the next stroke acts as it would with no mode on
+    pass_next: bool,
+    /// `{:surround:each:...}`: the marks every word (or outline, in an outline mode) is typed
+    /// between, until `{:normal}` or the same command again
+    wrap_each: Option<super::action::Surround>,
     /// Which outline mode the preview and the overlay were last told of (see
     /// [`Self::outline_changed`])
     outline_seen: u8,
@@ -293,6 +298,8 @@ impl StenoEngine {
             raw_shadow: None,
             resolution: None,
             line_style: None,
+            pass_next: false,
+            wrap_each: None,
             outline_seen: 0,
             captured: None,
             last_display: None,
@@ -449,6 +456,8 @@ impl StenoEngine {
         self.raw_shadow = None;
         self.resolution = None;
         self.captured = None;
+        self.pass_next = false;
+        self.wrap_each = None;
         self.translator.clear_pending();
         self.outline_changed();
     }
@@ -909,7 +918,20 @@ impl StenoEngine {
     fn translate(&mut self, stroke: u32, repeated: bool) -> Option<StenoOutput> {
         // Armed by `{:outline:next}` or `{:outline:explain}`, or following the outline one
         // started: the stroke types notation instead of translating or acting
+        // The wrap mode wraps each word: armed afresh before each stroke
+        if let Some(wrap) = &self.wrap_each {
+            self.translator.arm_surround(wrap);
+        }
         let output = match std::mem::take(&mut self.outline) {
+            // `{:normal:next}`: this one stroke acts as ever, the mode stays on, and raw mode's
+            // copy keeps up with it
+            mode if std::mem::take(&mut self.pass_next) => {
+                self.outline = mode;
+                if let Some(shadow) = &mut self.raw_shadow {
+                    let _ = shadow.stroke(stroke);
+                }
+                self.translator.stroke(stroke)
+            }
             // A repeat from holding the keys joins the held run undo takes back as one
             super::outline_control::Mode::Off if repeated => self.translator.repeat_stroke(stroke),
             super::outline_control::Mode::Off => self.translator.stroke(stroke),
@@ -1212,9 +1234,9 @@ impl StenoEngine {
         stroke: u32,
     ) -> Option<StenoOutput> {
         self.outline = super::outline_control::Mode::Raw(style);
-        // A stroke with no translation of its own (a macro such as undo, however the theory
-        // spells it, or a transparent control) runs as ever: no stroke of it is steno to type
-        if self.translator.shadow().follow_stroke(stroke).is_none() {
+        // Only the mode's own controls run: everything else, other commands and outline
+        // controls included, is a stroke to read as steno
+        if runs_in_raw_mode(&self.translator.explain(stroke)) {
             // The shadow takes it too, so an undo takes back what the last stroke resolved to
             if let Some(shadow) = &mut self.raw_shadow {
                 let _ = shadow.stroke(stroke);
@@ -1345,7 +1367,20 @@ impl StenoEngine {
             "deleted" => {}
             "lookup" if self.lookup.is_none() => self.open_lookup(),
             "lookup" => {}
+            "normal" if args.trim().eq_ignore_ascii_case("next") => self.pass_next = true,
             "normal" => self.normal(),
+            "surround" => {
+                let wanted = super::meta::surround_each(args);
+                // The same marks again end the mode; other marks change it
+                self.wrap_each = if wanted == self.wrap_each {
+                    None
+                } else {
+                    wanted
+                };
+                if self.wrap_each.is_none() {
+                    self.translator.disarm_surround();
+                }
+            }
             "run" => self.launcher.run_named(args),
             "shell" => self.launcher.run_shell(args),
             "set_config" => self.set_config(args),
@@ -1479,6 +1514,8 @@ impl StenoEngine {
             raw_shadow: None,
             resolution: None,
             line_style: None,
+            pass_next: false,
+            wrap_each: None,
             outline_seen: 0,
             captured: None,
             last_display: None,
@@ -1590,6 +1627,29 @@ pub fn resolve_dictionary_path(raw: &str, config_dir: &Path, home: Option<&Path>
     } else {
         config_dir.join(path)
     }
+}
+
+/// Whether a stroke whose entry is `entry` runs in raw mode instead of being typed as its
+/// outline: only the mode's own controls do (raw mode itself, `{:normal}`, `{:normal:next}`,
+/// the wrap mode) and undo and redo, however a theory spells them. Everything else is steno to
+/// read, other outline commands included.
+fn runs_in_raw_mode(entry: &super::outline_control::Entry) -> bool {
+    let super::outline_control::Entry::Found(text) = entry else {
+        return false;
+    };
+    let text = text.to_ascii_lowercase();
+    let text = text.trim();
+    text.starts_with("=undo")
+        || text.starts_with("=redo")
+        || [
+            "{:outline:raw",
+            "{:normal",
+            "{:surround:each:",
+            "{:undo",
+            "{:redo",
+        ]
+        .iter()
+        .any(|control| text.contains(control))
 }
 
 /// What `stroke` resolves to on `shadow`, struck there: the text it adds (or, where it takes

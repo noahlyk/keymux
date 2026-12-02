@@ -232,9 +232,14 @@ fn run_lookup(ctx: &Context, param: &str) -> Action {
 
 /// `{:normal}`: back to normal, everything armed or switched on let go (see
 /// [`super::StenoEngine::normal`]).
-fn run_normal(ctx: &Context, _: &str) -> Action {
+fn run_normal(ctx: &Context, param: &str) -> Action {
     let mut action = ctx.copy_last_action();
-    action.command = Some("normal".to_owned());
+    action.command = match param.trim().to_ascii_lowercase().as_str() {
+        "" => Some("normal".to_owned()),
+        // `{:normal:next}`: the next stroke acts as it would with no mode on
+        "next" => Some("normal:next".to_owned()),
+        _ => return ctx.new_action(),
+    };
     action
 }
 
@@ -288,7 +293,10 @@ fn check_first_up(param: &str, layout: &Layout) -> Option<String> {
 
 fn check_surround(param: &str, _: &Layout) -> Option<String> {
     surround_args(param).is_none().then(|| {
-        format!("`{param}` is not `next:OPEN:CLOSE` or `last:OPEN:CLOSE` (CLOSE may be left out)")
+        format!(
+            "`{param}` is not `next:OPEN:CLOSE`, `last:OPEN:CLOSE` or `each:OPEN:CLOSE` (CLOSE \
+             may be left out)"
+        )
     })
 }
 
@@ -311,8 +319,9 @@ fn check_undo_or(param: &str, _: &Layout) -> Option<String> {
 /// The engine commands, as written after the legacy `{PLOVER:` and with the ones the native metas
 /// make. Which have a counterpart in keymux is [`StenoEngine`](super::StenoEngine)'s to say, and
 /// [`native_spelling`] gives the native name of those that do.
-pub(crate) const ENGINE_COMMANDS: [&str; 17] = [
+pub(crate) const ENGINE_COMMANDS: [&str; 18] = [
     "normal",
+    "surround",
     "suspend",
     "toggle",
     "resume",
@@ -353,7 +362,8 @@ pub(crate) fn native_spelling(command: &str) -> Option<String> {
     match name.as_str() {
         "suspend" | "toggle" => Some(format!("{{:engine:{name}}}")),
         "lookup" => Some("{:lookup}".to_string()),
-        "normal" => Some("{:normal}".to_string()),
+        "normal" if args.trim().is_empty() => Some("{:normal}".to_string()),
+        "normal" | "surround" => Some(format!("{{:{name}:{args}}}")),
         "deleted" => Some("{:deleted}".to_string()),
         "run" | "shell" => Some(format!("{{:{name}:{args}}}")),
         super::engine_control::COMMAND
@@ -614,10 +624,10 @@ pub(crate) static KNOWN: &[KnownMeta] = &[
     KnownMeta {
         name: "normal",
         run: run_normal,
-        verbs: &[],
+        verbs: &["next"],
         bare_ok: true,
         whole_entry: false,
-        check: check_no_argument,
+        check: fine,
     },
     KnownMeta {
         name: "lookup",
@@ -786,6 +796,10 @@ fn meta_stitch_last_word(ctx: &Context, cmdline: &str) -> Action {
 /// on `:`; `\:` is a colon and `\\` a backslash in a mark (a brace is `\{` / `\}`, as in any
 /// text). With no CLOSE the mark goes on both sides (`{:surround:next:"}`).
 pub(crate) fn surround_args(param: &str) -> Option<(bool, Surround)> {
+    // `each:` is a mode the engine runs, with the marks written as `next:` writes them
+    if let Some(rest) = each_rest(param) {
+        return surround_args(&format!("next:{rest}"));
+    }
     let mut parts = vec![String::new()];
     let mut chars = param.chars();
     while let Some(c) = chars.next() {
@@ -819,6 +833,18 @@ pub(crate) fn surround_args(param: &str) -> Option<(bool, Surround)> {
     (!open.is_empty() || !close.is_empty()).then_some((next, Surround { open, close }))
 }
 
+/// What follows `each:` in a `{:surround:each:OPEN:CLOSE}` argument.
+fn each_rest(param: &str) -> Option<&str> {
+    let (kind, rest) = param.split_once(':')?;
+    kind.trim().eq_ignore_ascii_case("each").then_some(rest)
+}
+
+/// The marks of `{:surround:each:OPEN:CLOSE}`, or `None` for any other argument.
+pub(crate) fn surround_each(param: &str) -> Option<Surround> {
+    each_rest(param)?;
+    surround_args(param).map(|(_, surround)| surround)
+}
+
 /// `{:surround:next:OPEN:CLOSE}` arms the marks for the next text, which the formatter types
 /// between them (see `formatter::surround_translation`). `{:surround:last:OPEN:CLOSE}` rewrites
 /// the text since the last space, `word` as `OPENwordCLOSE`; undoing it puts the word back.
@@ -827,6 +853,11 @@ fn meta_surround(ctx: &Context, param: &str) -> Action {
         return ctx.new_action();
     };
     let mut action = ctx.copy_last_action();
+    // `{:surround:each:...}` switches the engine's wrap mode (see `StenoEngine::run_command`)
+    if each_rest(param).is_some() {
+        action.command = Some(format!("surround:{param}"));
+        return action;
+    }
     if next {
         action.surround_next = Some(Box::new(surround));
         return action;

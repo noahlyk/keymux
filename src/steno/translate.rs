@@ -699,6 +699,7 @@ impl Translator {
         let mut history = journal::lock(&self.shared);
         // After a word the next one is attached only where the spaces go after the words
         let attached = history.formatter.options.spaces_after;
+        history.formatter.start_surround = None;
         if let Some(action) = history
             .state
             .translations
@@ -708,6 +709,40 @@ impl Translator {
             action.next_case = None;
             action.surround_next = None;
             action.next_attach = attached;
+        }
+        drop(history);
+    }
+
+    /// Arm `surround` for the next text, as `{:surround:next:...}` would, unless something is
+    /// armed already: the wrap mode does this before every stroke (see
+    /// `StenoEngine::run_command`). Nothing typed yet, nothing to arm it on.
+    pub fn arm_surround(&mut self, surround: &super::action::Surround) {
+        let mut history = journal::lock(&self.shared);
+        if history.state.translations.is_empty() {
+            history.formatter.start_surround = Some(Box::new(surround.clone()));
+        } else if let Some(action) = history
+            .state
+            .translations
+            .last_mut()
+            .and_then(|t| t.formatting.last_mut())
+            .filter(|action| action.surround_next.is_none() && action.look_ahead.is_none())
+        {
+            action.surround_next = Some(Box::new(surround.clone()));
+        }
+        drop(history);
+    }
+
+    /// Let go of a `{:surround:next:...}` armed for the next text, and nothing else.
+    pub fn disarm_surround(&mut self) {
+        let mut history = journal::lock(&self.shared);
+        history.formatter.start_surround = None;
+        if let Some(action) = history
+            .state
+            .translations
+            .last_mut()
+            .and_then(|t| t.formatting.last_mut())
+        {
+            action.surround_next = None;
         }
         drop(history);
     }

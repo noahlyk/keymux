@@ -371,7 +371,7 @@ fn raw_keys_mode_writes_keys_and_either_toggle_switches_style() {
 }
 
 #[test]
-fn raw_mode_runs_a_theorys_own_undo_and_transparent_strokes() {
+fn raw_mode_runs_a_theorys_own_undo_and_types_other_controls() {
     let rig = Rig::new("outline-raw-undo");
     let mut e = engine(
         &rig,
@@ -383,8 +383,9 @@ fn raw_mode_runs_a_theorys_own_undo_and_transparent_strokes() {
     );
     assert_eq!(typed(&mut e, "PHRO*RBGS TPHAT KAT"), "TPHAT KAT");
     assert_eq!(typed(&mut e, "R*EUD"), "TPHAT");
-    assert_eq!(typed(&mut e, "-T"), "TPHAT");
-    assert_eq!(typed(&mut e, "PHRO*RBGS KAT"), "TPHAT cat");
+    // Any other control is steno to read in raw mode: it is typed, not run
+    assert_eq!(typed(&mut e, "-T"), "TPHAT -T");
+    assert_eq!(typed(&mut e, "PHRO*RBGS KAT"), "TPHAT -T cat");
 }
 
 /// The tape file's lines after the strokes in `strokes`, each on its own line.
@@ -496,4 +497,53 @@ fn the_tape_writes_the_stroke_in_keys_or_the_notation_as_the_mode_says() {
         "keys: {last}"
     );
     assert!(last.contains("=> national"), "{last}");
+}
+
+/// Controls for the mode tests: pass one stroke through, the grave wrap mode, `{:normal}`.
+#[allow(clippy::literal_string_with_formatting_args)] // dictionary entries, not formats
+const CONTROLS: &str = r#"{
+    "PHRO*Z": "{:transparent}{:normal:next}",
+    "TKR*": "{:transparent}{:surround:each:`}",
+    "PHRO*": "{:transparent}{:normal}"
+}"#;
+
+fn controls_engine(name: &str) -> (Rig, StenoEngine) {
+    let rig = Rig::new(name);
+    let engine = engine(&rig, false, &[("02-controls.json", CONTROLS)]);
+    (rig, engine)
+}
+
+#[test]
+fn raw_mode_types_other_outline_commands_as_their_outline() {
+    let (_rig, mut e) = controls_engine("raw-types-commands");
+    assert_eq!(
+        typed(&mut e, "PHRO*RBGS PHRO*PBT PHRO*EPBT #TR-RL"),
+        "PHRO*PBT PHRO*EPBT 2R-R8"
+    );
+    // Raw mode is still on: nothing was armed
+    assert_eq!(typed(&mut e, "TPHAT"), "PHRO*PBT PHRO*EPBT 2R-R8 TPHAT");
+}
+
+#[test]
+fn normal_next_lets_one_stroke_act_and_the_mode_carries_on() {
+    let (_rig, mut e) = controls_engine("raw-pass-next");
+    assert_eq!(
+        typed(&mut e, "PHRO*RBGS TPHAT PHRO*Z TPHAT"),
+        "TPHAT national"
+    );
+    assert_eq!(typed(&mut e, "TPHAT"), "TPHAT national TPHAT");
+}
+
+#[test]
+fn the_wrap_mode_wraps_every_word_until_normal() {
+    let (_rig, mut e) = controls_engine("wrap-each");
+    assert_eq!(typed(&mut e, "KAT TKR* TPHAT KAT"), "cat `national` `cat`");
+    assert_eq!(typed(&mut e, "PHRO* KAT"), "cat `national` `cat` cat");
+}
+
+#[test]
+fn the_wrap_mode_wraps_each_outline_in_raw_mode_and_the_same_stroke_ends_it() {
+    let (_rig, mut e) = controls_engine("wrap-each-raw");
+    assert_eq!(typed(&mut e, "PHRO*RBGS TKR* TPHAT KAT"), "`TPHAT` `KAT`");
+    assert_eq!(typed(&mut e, "TKR* TPHAT"), "`TPHAT` `KAT` TPHAT");
 }
