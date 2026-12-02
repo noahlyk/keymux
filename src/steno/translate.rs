@@ -691,6 +691,27 @@ impl Translator {
         journal::lock(&self.shared).fence();
     }
 
+    /// Let go of what the last word left armed for the next: a capital or case, a join (`{^}`, a
+    /// prefix), a `{:surround:next:...}`. What is typed is untouched, and so is undo: taking the
+    /// last word back puts back what the word before it left. A join goes back to how a word
+    /// leaves the next: attached only on a layer with its spaces after the words.
+    pub fn clear_pending(&mut self) {
+        let mut history = journal::lock(&self.shared);
+        // After a word the next one is attached only where the spaces go after the words
+        let attached = history.formatter.options.spaces_after;
+        if let Some(action) = history
+            .state
+            .translations
+            .last_mut()
+            .and_then(|t| t.formatting.last_mut())
+        {
+            action.next_case = None;
+            action.surround_next = None;
+            action.next_attach = attached;
+        }
+        drop(history);
+    }
+
     /// Swap in a dictionary chain that other translators share. What is already typed is
     /// untouched, so `*` still takes it back; only the strokes from now on use the new one.
     pub fn set_shared(&mut self, dict: Arc<Chain>) {

@@ -306,8 +306,15 @@ impl StenoEngine {
     pub fn enter(&mut self) {
         // A lookup left open before leaving the layer isn't carried over
         self.lookup = None;
-        self.outline = super::outline_control::Mode::Off;
-        self.raw_shadow = None;
+        // Raw mode is switched on and off on purpose, so it stays on through leaving the layer
+        // and coming back; what is armed for the next stroke does not. Its shadow starts again
+        // from what is typed now.
+        if matches!(self.outline, super::outline_control::Mode::Raw(_)) {
+            self.raw_shadow = Some(self.translator.shadow());
+        } else {
+            self.outline = super::outline_control::Mode::Off;
+            self.raw_shadow = None;
+        }
         if self.fresh_on_enter {
             self.start_fresh();
         }
@@ -423,6 +430,24 @@ impl StenoEngine {
         self.translator.start_fresh();
         // A lookup left open when the layer was left must not still be eating keys
         self.lookup = None;
+    }
+
+    /// Back to normal: every mode and everything armed is let go. The outline modes (raw too),
+    /// a `{:surround:next:...}`, a pending capital, case or join. What is typed, undo and an open
+    /// lookup are not touched. `{:normal}` runs it, and [`Self::escape`] is the key that does.
+    pub fn normal(&mut self) {
+        self.outline = super::outline_control::Mode::Off;
+        self.raw_shadow = None;
+        self.resolution = None;
+        self.captured = None;
+        self.translator.clear_pending();
+    }
+
+    /// The escape key on the layer: [`Self::normal`], and a stroke in progress is let go too, as
+    /// leaving the layer mid-stroke does (the keys still down type nothing).
+    pub fn escape(&mut self) {
+        self.discard_chord();
+        self.normal();
     }
 
     /// Whether leaving the layer abandons a stroke in progress.
@@ -1255,6 +1280,7 @@ impl StenoEngine {
             "deleted" => {}
             "lookup" if self.lookup.is_none() => self.open_lookup(),
             "lookup" => {}
+            "normal" => self.normal(),
             "run" => self.launcher.run_named(args),
             "shell" => self.launcher.run_shell(args),
             "set_config" => self.set_config(args),

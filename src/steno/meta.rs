@@ -230,6 +230,14 @@ fn run_lookup(ctx: &Context, param: &str) -> Action {
     super::overlay_control::meta_action(ctx, "lookup", param)
 }
 
+/// `{:normal}`: back to normal, everything armed or switched on let go (see
+/// [`super::StenoEngine::normal`]).
+fn run_normal(ctx: &Context, _: &str) -> Action {
+    let mut action = ctx.copy_last_action();
+    action.command = Some("normal".to_owned());
+    action
+}
+
 fn check_command(param: &str, _: &Layout) -> Option<String> {
     let name = param
         .split(':')
@@ -303,7 +311,8 @@ fn check_undo_or(param: &str, _: &Layout) -> Option<String> {
 /// The engine commands, as written after the legacy `{PLOVER:` and with the ones the native metas
 /// make. Which have a counterpart in keymux is [`StenoEngine`](super::StenoEngine)'s to say, and
 /// [`native_spelling`] gives the native name of those that do.
-pub(crate) const ENGINE_COMMANDS: [&str; 16] = [
+pub(crate) const ENGINE_COMMANDS: [&str; 17] = [
+    "normal",
     "suspend",
     "toggle",
     "resume",
@@ -344,6 +353,7 @@ pub(crate) fn native_spelling(command: &str) -> Option<String> {
     match name.as_str() {
         "suspend" | "toggle" => Some(format!("{{:engine:{name}}}")),
         "lookup" => Some("{:lookup}".to_string()),
+        "normal" => Some("{:normal}".to_string()),
         "deleted" => Some("{:deleted}".to_string()),
         "run" | "shell" => Some(format!("{{:{name}:{args}}}")),
         super::engine_control::COMMAND
@@ -599,6 +609,15 @@ pub(crate) static KNOWN: &[KnownMeta] = &[
         bare_ok: true,
         whole_entry: false,
         check: super::run_control::check_argument,
+    },
+    // keymux's own `{:normal}` (see `StenoEngine::normal`)
+    KnownMeta {
+        name: "normal",
+        run: run_normal,
+        verbs: &[],
+        bare_ok: true,
+        whole_entry: false,
+        check: check_no_argument,
     },
     KnownMeta {
         name: "lookup",

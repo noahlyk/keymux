@@ -434,3 +434,45 @@ fn next_mode_puts_the_resolved_word_on_the_tape_and_explain_does_not_repeat_it()
         "{text}"
     );
 }
+
+#[test]
+fn normal_lets_go_of_raw_mode_and_what_is_armed() {
+    let (_rig, mut e) = notation_engine("outline-normal");
+    assert_eq!(typed(&mut e, "PHRO*RBGS TPHAT"), "NAT");
+    e.normal();
+    assert_eq!(typed(&mut e, "TPHAT"), "NAT national");
+    // An armed outline is let go too
+    e.translate(e.layout.parse_stroke("PHRO*PBT").unwrap(), false);
+    e.normal();
+    assert_eq!(typed(&mut e, "KAT"), "NAT national cat");
+    // A wrap armed before is let go
+    assert_eq!(typed(&mut e, "#TR-RL"), "NAT national cat");
+    e.normal();
+    assert_eq!(typed(&mut e, "KAT"), "NAT national cat cat");
+}
+
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)] // dictionary entries, not formats
+fn a_normal_stroke_does_the_same_from_inside_raw_mode() {
+    let rig = Rig::new("outline-normal-stroke");
+    let mut e = engine(
+        &rig,
+        false,
+        &[("02-n.json", r#"{"PHRO*": "{:transparent}{:normal}"}"#)],
+    );
+    assert_eq!(typed(&mut e, "PHRO*RBGS TPHAT"), "TPHAT");
+    assert_eq!(typed(&mut e, "PHRO*"), "TPHAT");
+    assert_eq!(typed(&mut e, "TPHAT"), "TPHAT national");
+}
+
+#[test]
+fn raw_mode_survives_leaving_and_entering_the_layer_and_what_is_armed_does_not() {
+    let (_rig, mut e) = notation_engine("outline-raw-sticky");
+    typed(&mut e, "PHRO*RBGS");
+    e.enter();
+    assert_eq!(typed(&mut e, "TPHAT"), "NAT");
+    let (_rig, mut e) = notation_engine("outline-armed-drops");
+    typed(&mut e, "PHRO*PBT");
+    e.enter();
+    assert_eq!(typed(&mut e, "TPHAT"), "national");
+}

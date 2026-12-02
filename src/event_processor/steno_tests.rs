@@ -1361,3 +1361,49 @@ fn a_discarded_chord_leaves_no_double_tap_or_repeat_behind() {
     assert_eq!(p.check_steno_timeouts(), ProcessResult::None);
     assert_eq!(p.next_deadline(), None);
 }
+
+/// The test config without the layer's own Escape remap, so Escape is the layer's own key.
+fn config_without_escape_remap() -> String {
+    CONFIG.replace(
+        "            remaps: {\n                KC_ESC: Key(KC_ESC),\n            },\n",
+        "",
+    )
+}
+
+#[test]
+fn escape_on_a_steno_layer_lets_go_of_what_is_armed_and_types_nothing() {
+    let fixture = Fixture::new("escape-normal");
+    // A prefix joins the next word on; `and` is `-PB`
+    let mut p = fixture.processor_with(
+        &config_without_escape_remap(),
+        r#"{"KAT": "{cat^}", "-PB": "and"}"#,
+    );
+    enter_steno(&mut p);
+    let cat = [KeyCode::KC_S, KeyCode::KC_C, KeyCode::KC_P];
+    let and = [KeyCode::KC_I, KeyCode::KC_K];
+    assert_eq!(chord(&mut p, &cat), ProcessResult::TypeString("cat".into()));
+    // Escape types nothing and does not leak to the application
+    assert_eq!(p.process_key(KeyCode::KC_ESC, true), ProcessResult::None);
+    assert_eq!(p.process_key(KeyCode::KC_ESC, false), ProcessResult::None);
+    // The join is let go: `and` stands as a word of its own, not `catand`
+    assert_eq!(
+        chord(&mut p, &and),
+        ProcessResult::TypeString(" and".into())
+    );
+}
+
+#[test]
+fn a_layer_that_remaps_escape_keeps_its_own_escape() {
+    let fixture = Fixture::new("escape-remapped");
+    let mut p = fixture.processor_with(CONFIG, r#"{"KAT": "{cat^}", "-PB": "and"}"#);
+    enter_steno(&mut p);
+    let cat = [KeyCode::KC_S, KeyCode::KC_C, KeyCode::KC_P];
+    assert_eq!(chord(&mut p, &cat), ProcessResult::TypeString("cat".into()));
+    // The remap sends Escape on, and the join is still armed
+    assert_ne!(p.process_key(KeyCode::KC_ESC, true), ProcessResult::None);
+    p.process_key(KeyCode::KC_ESC, false);
+    assert_eq!(
+        chord(&mut p, &[KeyCode::KC_I, KeyCode::KC_K]),
+        ProcessResult::TypeString("and".into())
+    );
+}

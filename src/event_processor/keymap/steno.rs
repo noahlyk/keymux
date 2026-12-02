@@ -107,6 +107,20 @@ impl KeymapProcessor {
             return None;
         }
 
+        // Escape, not remapped by the layer, takes the layer back to normal: every mode and
+        // everything armed is let go, and so is a stroke in progress (see `StenoEngine::escape`).
+        // Its keys' releases are swallowed, like any key the layer leaves alone.
+        if keycode == KeyCode::KC_ESC {
+            engine.escape();
+            for action in self.held_keys.values_mut() {
+                if matches!(action, HeldAction::StenoManaged(layer) if layer == top) {
+                    *action = HeldAction::SwallowedBySteno;
+                }
+            }
+            self.held_keys.insert(keycode, HeldAction::SwallowedBySteno);
+            return Some(ProcessResult::None);
+        }
+
         // Any other key does nothing on a steno layer: Space and Backspace too, so an
         // accidental press can't wipe text (`*` is the only way to take text back). Its
         // release is swallowed with its press, so it can't leak a stray key event.
