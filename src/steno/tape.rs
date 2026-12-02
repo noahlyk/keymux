@@ -482,7 +482,7 @@ pub fn describe_typed(dict: &Dictionary, word: &str) -> String {
                 .iter()
                 .map(|&stroke| render_stroke(stroke))
                 .collect();
-            format!("{shown}  could be {}", strokes.join("/"))
+            format!("{shown}  >{}", strokes.join("/"))
         }
         _ => shown,
     }
@@ -611,6 +611,7 @@ impl<'a> Read<'a> {
             match ink {
                 Ink::Normal => out.push_str(&text),
                 Ink::Gone => out.push_str(&dim(&text)),
+                Ink::Hint => out.push_str(&text),
             }
         }
         out.push_str(self.tail);
@@ -722,7 +723,7 @@ mod tests {
         let mut dict = crate::steno::dict::Dictionary::default();
         dict.merge_json(r#"{"KAT": "cat"}"#, &Layout::plover())
             .unwrap();
-        assert_eq!(describe_typed(&dict, "cat "), "\"cat \"  could be KAT");
+        assert_eq!(describe_typed(&dict, "cat "), "\"cat \"  >KAT");
         // No dictionary entry, and too long to fingerspell: nothing to suggest
         assert_eq!(describe_typed(&dict, "elephant"), "\"elephant\"");
         // Punctuation alone has nothing to look up

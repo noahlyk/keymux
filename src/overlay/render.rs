@@ -99,6 +99,9 @@ pub(crate) struct Theme {
     pub unmatched: [u8; 4],
     /// What a later stroke took back, and the `-N` counts: there to read, but not on screen
     pub gone: [u8; 4],
+    /// A note beside the text, such as a suggested outline: its own colour, so it does not read
+    /// as something taken back
+    pub hint: [u8; 4],
 }
 
 impl Default for Theme {
@@ -117,6 +120,7 @@ impl Default for Theme {
             words: [248, 250, 253, 255],
             unmatched: [255, 120, 120, 255],
             gone: [128, 136, 150, 255],
+            hint: [98, 186, 176, 255],
         }
     }
 }
@@ -130,6 +134,7 @@ impl Theme {
             &mut self.words,
             &mut self.unmatched,
             &mut self.gone,
+            &mut self.hint,
         ] {
             color[3] = (f32::from(color[3]) * opacity).round() as u8;
         }
@@ -1141,10 +1146,10 @@ impl Renderer {
         } else {
             erasure::runs(&pieces, &alive, false)
         };
-        // What would have written it in fewer strokes (`could be EU/WAUPBT`), dim after the text
+        // What would have written it in fewer strokes (`2>EU/WAUPBT`), a note after the text
         let (_, tail) = erasure::split(entry.output());
-        if tail.trim_start().starts_with("could be ") {
-            runs.push((tail.trim_end().to_owned(), Ink::Gone));
+        if erasure::is_hint(tail) {
+            runs.push((tail.trim_end().to_owned(), Ink::Hint));
         }
         // A stroke held down repeats: one line with a count, not a line for each
         if entry.repeats > 0 {
@@ -1706,11 +1711,19 @@ impl Renderer {
         } else {
             fade
         };
-        let (normal, gone) = (fade_color(color, fade), fade_color(self.theme.gone, fade));
+        let (normal, gone, hint) = (
+            fade_color(color, fade),
+            fade_color(self.theme.gone, fade),
+            fade_color(self.theme.hint, fade),
+        );
         let mut text = String::new();
         let mut colors = Vec::new();
         for (run, ink) in Self::tape_entry_runs(entry, &self.config.tape_read_marker) {
-            let color = if ink == Ink::Gone { gone } else { normal };
+            let color = match ink {
+                Ink::Normal => normal,
+                Ink::Gone => gone,
+                Ink::Hint => hint,
+            };
             colors.extend(run.chars().map(|_| color));
             text.push_str(&run);
         }
@@ -4655,6 +4668,22 @@ mod tests {
         // The miss was undone whole: its `?` is grey
         assert_eq!(runs(2), [("?".to_owned(), g)]);
         assert_eq!(runs(3), [("-4".to_owned(), g), (" ".to_owned(), n)]);
+    }
+
+    #[test]
+    fn a_suggestion_is_its_own_colour_not_the_grey_of_taken_back_text() {
+        let hub = crate::steno::overlay::OverlayHub::default();
+        hub.push_stroke(1, "\" I want\"  2>EUPB".into(), false);
+        let tape = hub.snapshot().tape;
+        let runs = Renderer::tape_entry_runs(&tape[0], "~");
+        assert_eq!(
+            runs,
+            [
+                (" I want".to_owned(), Ink::Normal),
+                ("  2>EUPB".to_owned(), Ink::Hint)
+            ]
+        );
+        assert_ne!(Theme::default().hint, Theme::default().gone);
     }
 
     /// The group number of each key in `stroke`'s run, with `-` and ungrouped keys as `None`

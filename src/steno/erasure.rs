@@ -45,7 +45,7 @@ impl Piece {
 /// A tape description (as [`super::tape::describe`] writes it) as its pieces.
 ///
 /// What follows them that is not output, a plugin's mark (`plugin:NAME "text"`) or a typed
-/// word's suggestion (`could be ...`), is left out; [`split`] gives it back as the tail.
+/// word's suggestion (`>KAT`, `3>KAT`), is left out; [`split`] gives it back as the tail.
 #[must_use]
 pub fn pieces(description: &str) -> Vec<Piece> {
     split(description).0
@@ -103,10 +103,23 @@ fn next_piece(text: &str) -> Option<(Piece, &str)> {
         }
     }
     // A mark or a suggestion, not output
-    if word.starts_with("plugin:") || word == "could" {
+    if word.starts_with("plugin:") || is_suggestion(word) {
         return None;
     }
     Some((Piece::Keys(word.to_owned()), after))
+}
+
+/// Whether `word` is a suggestion: `>OUTLINE`, or `N>OUTLINE` for a suggestion that writes `N`
+/// words.
+fn is_suggestion(word: &str) -> bool {
+    let after_count = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    after_count.starts_with('>') && after_count.len() > 1
+}
+
+/// Whether a tape line's tail (see [`split`]) is a suggestion.
+#[must_use]
+pub fn is_hint(tail: &str) -> bool {
+    tail.split_whitespace().next().is_some_and(is_suggestion)
 }
 
 /// A Rust string literal's body (after the opening quote) as its characters, each as written,
@@ -142,6 +155,8 @@ pub enum Ink {
     Normal,
     /// Taken back since, or a `-N` count
     Gone,
+    /// A note beside the text, not output: a suggestion's `>OUTLINE`
+    Hint,
 }
 
 /// A tape description as runs of text to draw, each in its ink.
@@ -396,6 +411,7 @@ mod tests {
             .map(|(text, ink)| match ink {
                 Ink::Normal => text,
                 Ink::Gone => format!("[{text}]"),
+                Ink::Hint => format!("<{text}>"),
             })
             .collect()
     }
@@ -429,9 +445,17 @@ mod tests {
             [Piece::Text([" ", "c", "a", "t"].map(String::from).to_vec())]
         );
         assert_eq!(tail, r#"  plugin:05-solver "cat""#);
-        let (read, tail) = split(r#""word"  could be WORD"#);
+        let (read, tail) = split(r#""word"  >WORD"#);
         assert_eq!(read.len(), 1);
-        assert_eq!(tail, "  could be WORD");
+        assert_eq!(tail, "  >WORD");
+        assert!(is_hint(tail));
+        let (read, tail) = split(r#""I want"  2>EUPB"#);
+        assert_eq!(read.len(), 1);
+        assert_eq!(tail, "  2>EUPB");
+        assert!(is_hint(tail));
+        // A lone `>` or a count with none after it is a key name, not a suggestion
+        assert!(!is_hint("  >"));
+        assert!(!is_hint("  2"));
     }
 
     #[test]

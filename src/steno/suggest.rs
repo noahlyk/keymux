@@ -12,12 +12,16 @@ use super::translate::Translator;
 /// The most words (translations) a suggestion looks back over.
 pub const MAX_WORDS: usize = 6;
 
-/// A shorter outline for the newest words in `recent`, if the dictionary has one.
+/// A shorter outline for the newest words in `recent`, if the dictionary has one, and how many
+/// words it writes.
 ///
 /// `recent` is oldest first, as [`Translator::recent_words`] gives it. The longest run that has
 /// a saving wins, so a phrase is preferred to a single word.
 #[must_use]
-pub fn shorter_outline(base: &Translator, recent: &[(Vec<u32>, String)]) -> Option<Vec<u32>> {
+pub fn shorter_outline(
+    base: &Translator,
+    recent: &[(Vec<u32>, String)],
+) -> Option<(Vec<u32>, usize)> {
     let fresh = base.fresh();
     let count = recent.len();
     (1..=count.min(MAX_WORDS)).rev().find_map(|len| {
@@ -36,5 +40,6 @@ pub fn shorter_outline(base: &Translator, recent: &[(Vec<u32>, String)]) -> Opti
             .into_iter()
             .next()
             .filter(|best| best.len() < used)
+            .map(|best| (best, len))
     })
 }

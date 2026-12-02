@@ -864,7 +864,7 @@ impl StenoEngine {
         let mut description = tape::describe(output.as_ref(), unmatched);
         if !repeated && !unmatched {
             if let Some(better) = self.suggestion_for(stroke) {
-                description = format!("{description}  could be {better}");
+                description = format!("{description}  {better}");
             }
         }
         // How the stroke is written (see `display_splits`): for a stroke an outline command took,
@@ -907,9 +907,9 @@ impl StenoEngine {
         output
     }
 
-    /// The outline that would have written what `stroke` just finished in fewer strokes, written
-    /// as the tape writes outlines, if the dictionary has one (see [`super::suggest`]). Nothing
-    /// for a stroke that ended no word, or that a plugin read.
+    /// The outline that would have written what `stroke` just finished in fewer strokes, as the
+    /// tape's note `>OUTLINE` (`3>OUTLINE` when it writes three words), if the dictionary has one
+    /// (see [`super::suggest`]). Nothing for a stroke that ended no word, or that a plugin read.
     fn suggestion_for(&self, stroke: u32) -> Option<String> {
         if self.translator.plugin_read().is_some() {
             return None;
@@ -920,8 +920,13 @@ impl StenoEngine {
         if recent.last()?.0.last() != Some(&stroke) {
             return None;
         }
-        let better = super::suggest::shorter_outline(&self.translator, &recent)?;
-        Some(self.notation.render_strokes(&better))
+        let (better, words) = super::suggest::shorter_outline(&self.translator, &recent)?;
+        let outline = self.notation.render_strokes(&better);
+        Some(if words > 1 {
+            format!("{words}>{outline}")
+        } else {
+            format!(">{outline}")
+        })
     }
 
     /// Run the engine commands in an output, and return the rest of it.
@@ -2328,19 +2333,19 @@ mod tests {
         engine.translate(stroke_of("EU"), false);
         let tape = hub.snapshot().tape;
         assert!(
-            !tape[0].text.contains("could be"),
+            !tape[0].text.contains('>'),
             "one stroke is as short as it gets: {tape:?}"
         );
         engine.translate(stroke_of("WAUPBT"), false);
         let tape = hub.snapshot().tape;
         assert!(
-            tape[1].text.ends_with("could be EUPB"),
+            tape[1].text.ends_with("  2>EUPB"),
             "the pair has a one-stroke phrase: {tape:?}"
         );
         engine.translate(stroke_of("TO"), false);
         let tape = hub.snapshot().tape;
         assert!(
-            tape[2].text.ends_with("could be EUPBT"),
+            tape[2].text.ends_with("  3>EUPBT"),
             "the longest phrase with a saving wins: {tape:?}"
         );
         // The hint is not output: what the line typed is what it typed
@@ -2358,10 +2363,7 @@ mod tests {
         engine.translate(stroke_of("KAT"), false);
         engine.translate(stroke_of("*"), false);
         let tape = hub.snapshot().tape;
-        assert!(
-            tape.iter().all(|line| !line.text.contains("could be")),
-            "{tape:?}"
-        );
+        assert!(tape.iter().all(|line| !line.text.contains('>')), "{tape:?}");
     }
 
     #[test]
