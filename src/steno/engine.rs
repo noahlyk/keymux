@@ -107,6 +107,12 @@ pub struct StenoEngine {
     /// What the stroke being translated resolves to, for its tape line (`=> national`), when an
     /// outline mode took it
     resolution: Option<String>,
+    /// An outline mode took the stroke being translated: `Some(keys)`, with `keys` when it
+    /// writes the layout's own keys (see [`super::overlay::TapeEntry::outline`])
+    line_style: Option<bool>,
+    /// Which outline mode the preview and the overlay were last told of (see
+    /// [`Self::outline_changed`])
+    outline_seen: u8,
     /// How the stroke being translated is written, when an outline command typed the notation
     /// in its place: the outline it typed and each stroke's split (see [`Self::display_splits`]),
     /// so its tape line reads as the text it typed. Taken by [`Self::translate`].
@@ -286,6 +292,8 @@ impl StenoEngine {
             outline: super::outline_control::Mode::Off,
             raw_shadow: None,
             resolution: None,
+            line_style: None,
+            outline_seen: 0,
             captured: None,
             last_display: None,
             leave_requested: false,
@@ -315,6 +323,7 @@ impl StenoEngine {
             self.outline = super::outline_control::Mode::Off;
             self.raw_shadow = None;
         }
+        self.outline_changed();
         if self.fresh_on_enter {
             self.start_fresh();
         }
@@ -441,6 +450,7 @@ impl StenoEngine {
         self.resolution = None;
         self.captured = None;
         self.translator.clear_pending();
+        self.outline_changed();
     }
 
     /// The escape key on the layer: [`Self::normal`], and a stroke in progress is let go too, as
@@ -500,31 +510,69 @@ impl StenoEngine {
     /// one following an outline, which types notation instead).
     fn request_preview(&mut self) {
         let chord = self.chord.pending();
-        let wanted = chord != 0
-            && self.chord.is_fresh()
-            && self.lookup.is_none()
-            && !self.loading
-            && matches!(self.outline, super::outline_control::Mode::Off);
-        match &mut self.preview {
-            Preview::Off => {}
-            Preview::Thread(previewer) => {
-                if wanted && self.hub.watched() {
-                    previewer.request(&self.translator, &self.notation, chord);
-                } else {
-                    previewer.cancel();
+        let wanted = chord != 0 && self.chord.is_fresh() && self.lookup.is_none() && !self.loading;
+        let base = Self::preview_base(&self.outline, self.raw_shadow.as_ref(), &self.translator);
+        match (&mut self.preview, base) {
+            (Preview::Off, _) => {}
+            (Preview::Thread(previewer), Some(base)) if wanted && self.hub.watched() => {
+                previewer.request(base, &self.notation, chord);
+            }
+            (Preview::Thread(previewer), _) => previewer.cancel(),
+            #[cfg(test)]
+            (Preview::Inline, Some(base)) => {
+                if wanted {
+                    self.hub
+                        .set_preview(super::preview::compute(base, &self.notation, chord));
                 }
             }
             #[cfg(test)]
-            Preview::Inline => {
-                if wanted {
-                    self.hub.set_preview(super::preview::compute(
-                        &self.translator,
-                        &self.notation,
-                        chord,
-                    ));
-                }
-            }
+            (Preview::Inline, None) => {}
         }
+    }
+
+    /// The translator a held chord is previewed on: the real one, or in an outline mode the
+    /// silent copy that says what strokes resolve to (raw mode's, or the one following an
+    /// outline for `next`). `explain` types the entry itself, so it has no preview.
+    fn preview_base<'a>(
+        mode: &'a super::outline_control::Mode,
+        raw: Option<&'a Translator>,
+        real: &'a Translator,
+    ) -> Option<&'a Translator> {
+        use super::outline_control::{Mode, Verb};
+        match mode {
+            Mode::Off | Mode::Armed(Verb::Next, _) => Some(real),
+            Mode::Raw(_) => raw,
+            Mode::Following(following) if following.verb == Verb::Next => Some(&following.shadow),
+            Mode::Armed(..) | Mode::Following(_) => None,
+        }
+    }
+
+    /// A number for each outline mode and style (to see it change), and what the overlay's live
+    /// line is told: `Some(keys)` where strokes are shown as what they resolve to.
+    fn outline_state(&self) -> (u8, Option<bool>) {
+        use super::outline_control::{Mode, Style, Verb};
+        let keys = |style: Style| style == Style::Keys;
+        match &self.outline {
+            Mode::Off => (0, None),
+            Mode::Raw(style) => (1 + 8 * u8::from(keys(*style)), Some(keys(*style))),
+            Mode::Armed(Verb::Next, style) => (2 + 8 * u8::from(keys(*style)), Some(keys(*style))),
+            Mode::Following(following) if following.verb == Verb::Next => (
+                3 + 8 * u8::from(keys(following.style)),
+                Some(keys(following.style)),
+            ),
+            Mode::Armed(..) | Mode::Following(_) => (4, None),
+        }
+    }
+
+    /// The outline mode changed (or its silent copy was made again): the preview starts from
+    /// the right translator, and the overlay is told how the live line reads (what the stroke
+    /// resolves to, and in which way the stroke is written).
+    fn outline_changed(&mut self) {
+        let (code, shown) = self.outline_state();
+        self.outline_seen = code;
+        self.rebase_preview();
+        self.cancel_preview();
+        self.hub.set_outline(shown);
     }
 
     /// A preview being made is for a chord that is gone.
@@ -873,6 +921,8 @@ impl StenoEngine {
             }
             super::outline_control::Mode::Raw(style) => self.raw_stroke(style, stroke),
         };
+        // What an outline mode made of this stroke is for its own tape line only
+        let (resolution, line_style) = (self.resolution.take(), self.line_style.take());
         // A transparent stroke is on the tape (dimmed, marked `~` in the file) but not part of
         // the text: its line says what it ran, so describe it before the commands are consumed
         let transparent = self.translator.was_transparent();
@@ -885,6 +935,9 @@ impl StenoEngine {
         let command_only =
             (!transparent && is_command_only(output.as_ref())) || is_control_only(output.as_ref());
         let output = self.run_commands(output);
+        if self.outline_state().0 != self.outline_seen {
+            self.outline_changed();
+        }
         if command_only {
             tracing::debug!("steno command stroke {stroke:#x} kept off the tape");
             self.hub.clear_keys();
@@ -899,7 +952,7 @@ impl StenoEngine {
         }
         let unmatched = self.translator.was_unmatched();
         let mut description = tape::describe(output.as_ref(), unmatched);
-        if let Some(resolved) = self.resolution.take() {
+        if let Some(resolved) = resolution {
             description = format!("{description}  {} {resolved}", super::erasure::RESOLVES);
         }
         if !repeated && !unmatched {
@@ -931,7 +984,13 @@ impl StenoEngine {
                     .map(|(name, text)| (name.as_str(), text.as_str())),
             );
             let own = splits.last().cloned().flatten();
-            tape.stroke_with(stroke, &marked, repeated, own.as_deref());
+            tape.stroke_as(
+                stroke,
+                &marked,
+                repeated,
+                own.as_deref(),
+                line_style == Some(true),
+            );
         }
         // Same description as the tape file, so the overlay and `keymux steno tape` agree
         let read = self.translator.plugin_read().is_some();
@@ -944,6 +1003,9 @@ impl StenoEngine {
             self.hub.push_stroke(stroke, description, unmatched);
         }
         self.hub.set_splits(&strokes, &splits);
+        if let Some(keys) = line_style {
+            self.hub.mark_outline(stroke, keys);
+        }
         output
     }
 
@@ -1015,6 +1077,7 @@ impl StenoEngine {
             self.captured = Some(display);
             if verb == Verb::Next {
                 self.resolution = Some(resolved_text(&base, &shadow.text()));
+                self.line_style = Some(style == super::outline_control::Style::Keys);
             }
             self.outline = Mode::Following(Box::new(Following {
                 verb,
@@ -1066,6 +1129,7 @@ impl StenoEngine {
                 if following.verb == super::outline_control::Verb::Next {
                     self.resolution =
                         Some(resolved_text(&following.base, &following.shadow.text()));
+                    self.line_style = Some(following.style == super::outline_control::Style::Keys);
                 }
                 following.typed = text;
                 self.outline = super::outline_control::Mode::Following(following);
@@ -1161,6 +1225,7 @@ impl StenoEngine {
             .raw_shadow
             .as_mut()
             .map(|shadow| resolve(shadow, stroke));
+        self.line_style = Some(style == super::outline_control::Style::Keys);
         let splits = self.display_splits(&[stroke], &[], &[]);
         let text = self.render_styled(style, &[stroke], &splits);
         self.captured = Some((vec![stroke], splits));
@@ -1413,6 +1478,8 @@ impl StenoEngine {
             outline: super::outline_control::Mode::Off,
             raw_shadow: None,
             resolution: None,
+            line_style: None,
+            outline_seen: 0,
             captured: None,
             last_display: None,
             leave_requested: false,
@@ -2044,6 +2111,48 @@ mod tests {
         assert_eq!(typed(out), "cat", "the release types what was previewed");
         assert_eq!(shown(hub), None, "the stroke went, and its preview with it");
         assert_eq!(hub.snapshot().chord, 0);
+    }
+
+    #[test]
+    fn raw_mode_previews_what_the_chord_resolves_to_and_marks_its_line() {
+        use super::super::outline_control::{Mode, Style};
+        let mut engine = engine_with_dict(r#"{"KAT": "cat"}"#);
+        let hub: &'static OverlayHub = Box::leak(Box::default());
+        engine.set_hub(hub);
+        engine.set_preview_inline();
+        engine.outline = Mode::Raw(Style::Keys);
+        engine.raw_shadow = Some(engine.translator.shadow());
+        engine.outline_changed();
+        assert_eq!(hub.snapshot().outline, Some(true));
+        let [k, a, t] = kat_keys(&engine);
+        let t0 = Instant::now();
+        for key in [k, a, t] {
+            engine.press(key, t0);
+        }
+        // Before letting go: what it resolves to, not the notation it will type
+        let shown = hub.snapshot().preview.map(|p| p.text);
+        assert_eq!(shown.as_deref(), Some("cat"));
+        let mut out = None;
+        for key in [k, a, t] {
+            out = engine.release_at(key, t0).or(out);
+        }
+        assert_eq!(typed(out), "KAT");
+        let tape = hub.snapshot().tape;
+        assert_eq!(
+            tape.back().unwrap().outline,
+            Some(true),
+            "keys written plain"
+        );
+        // Normal again: the preview is the real one, and the line carries no mark
+        engine.normal();
+        assert_eq!(hub.snapshot().outline, None);
+        for key in [k, a, t] {
+            engine.press(key, t0);
+        }
+        assert_eq!(
+            hub.snapshot().preview.map(|p| p.text).as_deref(),
+            Some("cat")
+        );
     }
 
     /// Real key timing, through the real preview thread: T, P, H, A, O, E, U, -T pressed one by

@@ -476,3 +476,24 @@ fn raw_mode_survives_leaving_and_entering_the_layer_and_what_is_armed_does_not()
     e.enter();
     assert_eq!(typed(&mut e, "TPHAT"), "national");
 }
+
+#[test]
+fn the_tape_writes_the_stroke_in_keys_or_the_notation_as_the_mode_says() {
+    let (rig, mut e) = notation_engine("outline-tape-style");
+    let lines = tape_after(&rig, &mut e, "PHRO*RBGS TPHAT");
+    let last = lines.last().unwrap();
+    assert_eq!(
+        last.split_whitespace().nth(1),
+        Some("NAT"),
+        "aliases: {last}"
+    );
+    let (rig, mut e) = notation_engine("outline-tape-style-keys");
+    let lines = tape_after(&rig, &mut e, "PHRO*RBGZ TPHAT");
+    let last = lines.last().unwrap();
+    assert_eq!(
+        last.split_whitespace().nth(1),
+        Some("TPHAT"),
+        "keys: {last}"
+    );
+    assert!(last.contains("=> national"), "{last}");
+}

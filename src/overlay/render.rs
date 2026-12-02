@@ -1060,13 +1060,22 @@ impl Renderer {
         let live = (snapshot.chord != 0).then(|| TapeEntry {
             seq: 0,
             stroke: snapshot.chord,
-            text: preview.map(|p| p.shown().to_owned()).unwrap_or_default(),
-            unmatched: preview.is_some_and(|p| p.kind == PreviewKind::Unmatched),
+            text: preview
+                .map(|p| match (snapshot.outline, p.kind) {
+                    // What it resolves to, as the tape writes it once the stroke is sent
+                    (Some(_), PreviewKind::Unmatched) => "=> (none)".to_owned(),
+                    (Some(_), _) => format!("{} {}", erasure::RESOLVES, p.shown()),
+                    (None, _) => p.shown().to_owned(),
+                })
+                .unwrap_or_default(),
+            unmatched: snapshot.outline.is_none()
+                && preview.is_some_and(|p| p.kind == PreviewKind::Unmatched),
             repeats: 0,
             transparent: false,
             gone: Vec::new(),
             read: preview.is_some_and(|p| p.read),
             split: preview.and_then(|p| p.split.clone()),
+            outline: snapshot.outline,
         });
 
         let room = self.words_right - self.words_left;
@@ -1131,6 +1140,19 @@ impl Renderer {
     /// strokes took back (an undo, a correction, a late reading) grey, so the text in full
     /// colour is what is on screen. A miss's `?` goes grey once all it typed was taken back.
     fn tape_entry_runs(entry: &TapeEntry, marker: &str) -> Vec<(String, Ink)> {
+        // An outline mode's line says only what the stroke resolves to: the notation the mode
+        // typed is the stroke written on the left, and drawn again here it would be a repeat
+        if entry.outline.is_some() {
+            let note = if entry.seq == 0 {
+                Some(entry.text.as_str())
+            } else {
+                erasure::resolution(erasure::split(entry.output()).1)
+            };
+            return note
+                .filter(|note| !note.is_empty())
+                .map(|note| vec![(note.to_owned(), Ink::Resolved)])
+                .unwrap_or_default();
+        }
         // The live line's text is a preview, already as it reads, not a tape description
         if entry.seq == 0 {
             let mut runs = Vec::new();
@@ -1195,7 +1217,13 @@ impl Renderer {
     /// pieces: each piece in the colour of its first key, a piece standing for several keys
     /// underlined as one; a single key keeps its pair. Without one, `split` changes nothing.
     fn stroke_run_split(&self, stroke: u32, split: Option<&[u32]>) -> Run {
-        if let Some(notation) = &self.notation {
+        self.stroke_run_as(stroke, split, false)
+    }
+
+    /// [`Self::stroke_run_split`], or with `keys` the stroke's own keys, the theory's notation
+    /// left out of it.
+    fn stroke_run_as(&self, stroke: u32, split: Option<&[u32]>, keys: bool) -> Run {
+        if let Some(notation) = self.notation.as_ref().filter(|_| !keys) {
             return self.notation_run(notation, stroke, split);
         }
         let mut run = Vec::new();
@@ -1689,7 +1717,9 @@ impl Renderer {
             .then(|| self.chord_split(entry.stroke))
             .flatten();
         let split = entry.split.as_deref().or(live_split.as_deref());
-        let run = self.stroke_run_split(entry.stroke, split);
+        // An outline mode that writes the layout's own keys writes this stroke so: none of the
+        // theory's aliases
+        let run = self.stroke_run_as(entry.stroke, split, entry.outline == Some(true));
         if !run.is_empty() {
             let (right, max) = (self.paper_right, self.paper_right - self.paper_left);
             self.draw_line(pixmap, &[vec![run]], right, max, baseline, fade, 0, None);
@@ -2189,6 +2219,7 @@ mod tests {
             gone: Vec::new(),
             read: false,
             split: None,
+            outline: None,
         }
     }
 
@@ -3093,6 +3124,7 @@ mod tests {
             gone: Vec::new(),
             read: false,
             split: None,
+            outline: None,
         };
         let baseline = 100.0;
         renderer.draw_tape_line(&mut pixmap.as_mut(), &entry, baseline, 1.0);
@@ -3214,6 +3246,7 @@ mod tests {
                     gone: Vec::new(),
                     read: false,
                     split: None,
+                    outline: None,
                 }]
                 .into(),
                 ..OverlaySnapshot::default()
@@ -3247,6 +3280,7 @@ mod tests {
             gone: Vec::new(),
             read: false,
             split: None,
+            outline: None,
         };
         let draw = |config: &OverlayConfig, entries: Vec<TapeEntry>| {
             let mut renderer = Renderer::new(config, 1, 900).unwrap();
@@ -3292,6 +3326,7 @@ mod tests {
             gone: Vec::new(),
             read,
             split: None,
+            outline: None,
         };
         let draw = |config: &OverlayConfig, read: bool| {
             let mut renderer = Renderer::new(config, 1, 900).unwrap();
@@ -3342,6 +3377,7 @@ mod tests {
             gone: Vec::new(),
             read: false,
             split: None,
+            outline: None,
         };
         renderer.draw_tape_line(&mut pixmap.as_mut(), &entry, 100.0, fade);
         let theme = renderer.theme;
@@ -3422,6 +3458,7 @@ mod tests {
                 gone: Vec::new(),
                 read: false,
                 split: None,
+                outline: None,
             };
             let baseline = 100.0;
             renderer.draw_tape_line(&mut pixmap.as_mut(), &entry, baseline, 1.0);
@@ -3913,6 +3950,7 @@ mod tests {
                 gone: Vec::new(),
                 read: false,
                 split: None,
+                outline: None,
             });
         }
         let write = |name: &str, renderer: &mut Renderer, snapshot: &OverlaySnapshot| {
@@ -4678,6 +4716,24 @@ mod tests {
         // The miss was undone whole: its `?` is grey
         assert_eq!(runs(2), [("?".to_owned(), g)]);
         assert_eq!(runs(3), [("-4".to_owned(), g), (" ".to_owned(), n)]);
+    }
+
+    #[test]
+    fn an_outline_mode_line_draws_only_what_it_resolves_to_not_the_notation_again() {
+        let hub = crate::steno::overlay::OverlayHub::default();
+        hub.push_stroke(1, "\"NAT\"  => national".into(), false);
+        hub.mark_outline(1, false);
+        let tape = hub.snapshot().tape;
+        assert_eq!(tape[0].outline, Some(false));
+        let runs = Renderer::tape_entry_runs(&tape[0], "~");
+        assert_eq!(runs, [("=> national".to_owned(), Ink::Resolved)]);
+        // A line the mode did not take is drawn as ever
+        hub.push_stroke(2, "\" cat\"".into(), false);
+        let tape = hub.snapshot().tape;
+        assert_eq!(
+            Renderer::tape_entry_runs(&tape[1], "~"),
+            [(" cat".to_owned(), Ink::Normal)]
+        );
     }
 
     #[test]

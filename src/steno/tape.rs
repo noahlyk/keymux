@@ -219,7 +219,24 @@ impl Tape {
         repeated: bool,
         split: Option<&[u32]>,
     ) {
-        let shown = self.shown_split(stroke, split);
+        self.stroke_as(stroke, description, repeated, split, false);
+    }
+
+    /// [`Self::stroke_with`], and with `keys` the stroke written in the layout's own keys, the
+    /// theory's notation left out (an outline mode that writes keys).
+    pub fn stroke_as(
+        &mut self,
+        stroke: u32,
+        description: &str,
+        repeated: bool,
+        split: Option<&[u32]>,
+        keys: bool,
+    ) {
+        let shown = if keys {
+            self.plain(stroke)
+        } else {
+            self.shown_split(stroke, split)
+        };
         let description = description.to_owned();
         let secs = now_secs();
         self.send(if repeated {

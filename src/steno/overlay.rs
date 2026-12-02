@@ -51,6 +51,12 @@ pub struct TapeEntry {
     /// Always `None` with no notation file.
     #[serde(default)]
     pub split: Option<Vec<u32>>,
+    /// An outline mode took the stroke (`{:outline:raw}`, `{:outline:next}`): `Some(keys)`, with
+    /// `keys` when the mode writes the layout's own keys instead of the theory's notation. Its
+    /// stroke is then written that way on the left, and the notation the mode typed is not drawn
+    /// again on the right, only what the stroke resolves to.
+    #[serde(default)]
+    pub outline: Option<bool>,
 }
 
 impl TapeEntry {
@@ -164,6 +170,10 @@ pub struct OverlaySnapshot {
     /// of the tape; only for exactly the keys in `chord`
     #[serde(default)]
     pub preview: Option<Preview>,
+    /// An outline mode is on (`Some(keys)`, see [`TapeEntry::outline`]): the live line shows the
+    /// preview as what the stroke resolves to, written that way
+    #[serde(default)]
+    pub outline: Option<bool>,
     /// The tape replayed: which characters of each line are still on screen. The daemon's own
     /// bookkeeping for `TapeEntry::gone`; never sent to an overlay.
     #[serde(skip)]
@@ -313,6 +323,35 @@ impl OverlayHub {
         });
     }
 
+    /// An outline mode is on or off for the live line (see [`OverlaySnapshot::outline`]).
+    pub fn set_outline(&self, mode: Option<bool>) {
+        self.update(|state| {
+            if state.outline == mode {
+                return false;
+            }
+            state.outline = mode;
+            state.preview = None;
+            true
+        });
+    }
+
+    /// The newest line of `stroke` was taken by an outline mode (see [`TapeEntry::outline`]).
+    pub fn mark_outline(&self, stroke: u32, keys: bool) {
+        self.update(|state| {
+            let Some(entry) = state
+                .tape
+                .iter_mut()
+                .rev()
+                .find(|entry| !entry.transparent && entry.stroke != 0)
+                .filter(|entry| entry.stroke == stroke)
+            else {
+                return false;
+            };
+            entry.outline = Some(keys);
+            true
+        });
+    }
+
     /// What the chord held would type (see [`super::preview`]). Kept only while those very keys
     /// are the chord: one for keys no longer held is dropped.
     pub fn set_preview(&self, preview: Preview) {
@@ -433,6 +472,7 @@ impl OverlayHub {
                 gone: Vec::new(),
                 read,
                 split: None,
+                outline: None,
             };
             let screen = Arc::make_mut(&mut state.screen);
             if let Some(first) = state.tape.front() {
@@ -743,6 +783,7 @@ mod tests {
             gone,
             read: false,
             split: Some(vec![0b11]),
+            outline: None,
         };
         let sent = OverlaySnapshot {
             notation_seq: 3,
