@@ -1667,17 +1667,21 @@ pub fn resolve_dictionary_path(raw: &str, config_dir: &Path, home: Option<&Path>
     }
 }
 
-/// Whether a stroke whose entry is `entry` runs in raw mode instead of being typed as its
-/// outline: only the mode's own controls do (raw mode itself, `{:normal}`, `{:normal:next}`,
-/// the wrap mode) and undo and redo, however a theory spells them. Everything else is steno to
-/// read, other outline commands included.
+/// Whether a stroke whose entry is `entry` runs in a modal outline mode (raw mode, the `each`
+/// forms) instead of being typed as its outline. What only changes what is seen runs, always:
+/// the overlay, tape and keyboard views, the lookup, leaving the layer. So do the modes' own
+/// controls (raw mode, the `each` forms, `{:normal}`, `{:normal:next}`, the wrap mode) and undo
+/// and redo, however a theory spells them. Everything that writes is steno to read: words,
+/// other commands, and the one-shot outline commands.
 fn runs_in_raw_mode(entry: &super::outline_control::Entry) -> bool {
     let super::outline_control::Entry::Found(text) = entry else {
         return false;
     };
     let text = text.to_ascii_lowercase();
     let text = text.trim();
-    text.starts_with("=undo")
+    let modal_outline = text.contains("{:outline:") && text.contains(":each}");
+    modal_outline
+        || text.starts_with("=undo")
         || text.starts_with("=redo")
         || [
             "{:outline:raw",
@@ -1685,6 +1689,13 @@ fn runs_in_raw_mode(entry: &super::outline_control::Entry) -> bool {
             "{:surround:each:",
             "{:undo",
             "{:redo",
+            // What only changes what is seen, or where the keys go
+            "{:overlay:",
+            "{:tape:",
+            "{:keyboard:",
+            "{:lookup",
+            "{plover:lookup",
+            "{:engine:",
         ]
         .iter()
         .any(|control| text.contains(control))

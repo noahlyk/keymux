@@ -371,7 +371,7 @@ fn raw_keys_mode_writes_keys_and_either_toggle_switches_style() {
 }
 
 #[test]
-fn raw_mode_runs_a_theorys_own_undo_and_types_other_controls() {
+fn raw_mode_runs_a_theorys_own_undo_and_the_view_controls() {
     let rig = Rig::new("outline-raw-undo");
     let mut e = engine(
         &rig,
@@ -383,9 +383,9 @@ fn raw_mode_runs_a_theorys_own_undo_and_types_other_controls() {
     );
     assert_eq!(typed(&mut e, "PHRO*RBGS TPHAT KAT"), "TPHAT KAT");
     assert_eq!(typed(&mut e, "R*EUD"), "TPHAT");
-    // Any other control is steno to read in raw mode: it is typed, not run
-    assert_eq!(typed(&mut e, "-T"), "TPHAT -T");
-    assert_eq!(typed(&mut e, "PHRO*RBGS KAT"), "TPHAT -T cat");
+    // A view control only changes what is seen: it runs in raw mode too
+    assert_eq!(typed(&mut e, "-T"), "TPHAT");
+    assert_eq!(typed(&mut e, "PHRO*RBGS KAT"), "TPHAT cat");
 }
 
 /// The tape file's lines after the strokes in `strokes`, each on its own line.
@@ -603,4 +603,33 @@ fn the_modal_form_survives_leaving_and_entering_the_layer() {
     typed(&mut e, "#PHRO*PBT TPHAT");
     e.enter();
     assert_eq!(typed(&mut e, "KAT"), "TPHAT KAT");
+}
+
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)] // dictionary entries, not formats
+fn the_lookup_opens_in_every_modal_mode() {
+    let rig = Rig::new("modal-lookup");
+    let lookup = r##"{
+        "#PHRO*EPBT": "{:transparent}{:outline:explain:each}{:surround:each:`}",
+        "PHRUP": "{:transparent}{:lookup:open}",
+        "PHRUPD": "{:transparent}{:lookup:close}"
+    }"##;
+    let mut e = engine(&rig, false, &[("02-lookup.json", lookup)]);
+    for (mode, written) in [
+        ("PHRO*RBGS", "TPHAT"),
+        ("#PHRO*EPBT", "`TPHAT -> national`"),
+    ] {
+        assert_eq!(
+            typed(&mut e, &format!("{mode} TPHAT PHRUP")),
+            written,
+            "{mode}"
+        );
+        assert!(e.lookup.is_some(), "the lookup is open in {mode}");
+        typed(&mut e, "PHRUPD");
+        assert!(e.lookup.is_none());
+        // Still in the mode, and the same stroke ends it
+        typed(&mut e, &format!("{mode} *"));
+        assert_eq!(typed(&mut e, "TPHAT"), "national", "{mode}");
+        typed(&mut e, "*");
+    }
 }
