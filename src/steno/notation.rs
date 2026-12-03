@@ -26,6 +26,9 @@
 //!   entry with a spelling already taken (spellings must read back one way).
 //! - `outlines`: a whole outline (as a dictionary key) and how to write it, ahead of the table.
 //!   Kept only if it reads back as the same strokes.
+//! - `agree` and `spelled` make the file strict: only a known split is written grouped, any other
+//!   stroke a key each, unless `"unknown": "table"` says to write those by the table too (see the
+//!   README's *Theory notation*).
 //!
 //! Writing a stroke ([`Notation::render_stroke`]): extra keys, then `#` (unless digits are kept
 //! and the stroke can be written with them, when it is Plover's whole), then the left hand, the
@@ -111,6 +114,9 @@ struct Table {
     /// The theory's dictionary keys are spelled in this notation (`"spelled": "keys"`): a key that
     /// is not Plover's notation is read with the table, and is how that outline is written
     spelled: bool,
+    /// `"unknown": "table"`: with `strict`, a stroke whose split nothing knows is still written
+    /// (and drawn) with the table's groups, not a key each; known splits keep winning
+    group_unknown: bool,
     /// A stroke whose outline is written with another spelling of its vowel chord's entry (the
     /// file's `ascii` for that entry, such as `Ʊ` for `Ü`): the stroke and the chord, the
     /// spelling, and whether a one-stroke outline gave it (those win). See
@@ -270,6 +276,23 @@ impl Notation {
                 found.push((strokes, key.to_string()));
             }
         });
+        // With `"unknown": "table"`, a key that is just the table's writing of its outline needs
+        // no entry: the outline is written and drawn so anyway
+        if self.table.as_ref().is_some_and(|table| table.group_unknown) {
+            found.retain(|(strokes, key)| {
+                strokes
+                    .iter()
+                    .map(|&bits| {
+                        self.pieces(bits, Mode::Table)
+                            .into_iter()
+                            .map(|piece| piece.text)
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+                    != *key
+            });
+        }
         let count = found.len();
         let Some(table) = self.table.as_mut() else {
             return 0;
@@ -436,6 +459,13 @@ impl Notation {
             table.spelled = true;
             table.strict = true;
         }
+        match object.get("unknown").and_then(serde_json::Value::as_str) {
+            Some("table") => table.group_unknown = true,
+            Some("keys") | None => {}
+            Some(other) => {
+                warn!("steno notation: unknown {other:?} is not \"table\" or \"keys\"; keys it is");
+            }
+        }
         if let Some(agree) = object.get("agree").and_then(serde_json::Value::as_array) {
             table.strict = true;
             table.agree = agree
@@ -515,13 +545,15 @@ impl Notation {
 
     /// One stroke, written in pieces with its keys grouped as `split` says (see [`Split`]). With
     /// no split, a file that lists the outlines whose split it knows (`agree`) writes every key on
-    /// its own; one that does not writes the table's groups. A group that is not all down in
+    /// its own, unless it says `"unknown": "table"`; one that does not writes the table's groups. A group that is not all down in
     /// `bits`, or holds keys of two parts of the keyboard, is not used.
     #[must_use]
     pub fn render_stroke_pieces_split(&self, bits: u32, split: Option<&[u32]>) -> Vec<Piece> {
         match (split, self.table.as_ref()) {
             (Some(split), _) => self.pieces(bits, Mode::Split(split)),
-            (None, Some(table)) if table.strict => self.pieces(bits, Mode::Split(&[])),
+            (None, Some(table)) if table.strict && !table.group_unknown => {
+                self.pieces(bits, Mode::Split(&[]))
+            }
             (None, _) => self.pieces(bits, Mode::Table),
         }
     }
@@ -762,7 +794,7 @@ impl Notation {
         };
         let pieces = match split {
             Some(split) => self.pieces(bits, Mode::Split(split)),
-            None if table.strict => return Vec::new(),
+            None if table.strict && !table.group_unknown => return Vec::new(),
             None => self.pieces(bits, Mode::Table),
         };
         let layout = &self.layout;
@@ -1725,6 +1757,51 @@ mod tests {
         let shared = Notation::from_json(layout.clone(), n.source().unwrap()).unwrap();
         assert_eq!(shared.render_stroke(s("PWAOBG")), "BƱK");
         assert_eq!(shared.render_stroke(s("KAOL")), "KÜL");
+    }
+
+    /// `"unknown": "table"`: a strict file (`spelled` or `agree`) still writes and draws a stroke
+    /// whose split nothing knows with the table's groups; a known split keeps winning, and a key
+    /// that is only the table's writing of its outline is not kept as an entry.
+    #[test]
+    fn unknown_splits_are_written_by_the_table_when_the_file_says_so() {
+        let dir = crate::test_dir::TestDir::new("keymux-notation-unknown-table");
+        let theory = dir.join("lyk");
+        std::fs::create_dir_all(&theory).unwrap();
+        std::fs::write(
+            theory.join(FILE_NAME),
+            r#"{"number": "letters", "left": {"TPH": "N", "TPHR": "FL", "TK": "D"},
+                "right": {"RB": "Š", "PL": "M"}, "middle": {"AOEU": "Ī"},
+                "outlines": {"ORB": "ORB"}, "spelled": "keys", "unknown": "table"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            theory.join("02-words.json"),
+            r#"{"NĪT": "night", "NRĪT": "nrite", "ORB": "orb", "NAEM": "enemy"}"#,
+        )
+        .unwrap();
+        let layout = Layout::plover_with(&['+']).unwrap();
+        let mut n = Notation::load(layout.clone(), &[dir.to_path_buf()], &dir.join("cache"));
+        let s = |text: &str| layout.parse_stroke(text).unwrap();
+        assert!(n.is_strict());
+        // Known splits win: a key spelled its own way (`NRĪT`, not the table's `FLĪT`), an
+        // `outlines` entry (`ORB`, a key each, not the table's `OŠ`: a key in Plover's notation
+        // cannot say so)
+        assert_eq!(n.render_stroke(s("TPHRAOEUT")), "NRĪT");
+        assert_eq!(n.render_stroke(s("ORB")), "ORB");
+        // Anything else is the table's writing: a key that only spells it, a stroke no key has, a
+        // join's stroke
+        assert_eq!(n.render_stroke(s("TPHAEPL")), "NAEM");
+        assert_eq!(n.render_strokes(&[s("TKPWR-P"), s("+TKU")]), "DPWR-P/+DU");
+        assert_eq!(n.render_stroke(s("TPHRAOEUTS")), "FLĪTS");
+        assert_eq!(n.diagram_groups(s("TPHAEPL"), None).len(), 2, "N and M");
+        // Only the keys that are not the table's writing are kept
+        let kept = n.table.as_ref().map_or(0, |t| t.outlines.len());
+        assert_eq!(kept, 2, "ORB and NRĪT");
+        // Without the field, as before: raw where no key spells the split
+        let table = Arc::make_mut(n.table.as_mut().unwrap());
+        table.group_unknown = false;
+        assert_eq!(n.render_stroke(s("TPHAEPL")), "TPHAEPL");
+        assert_eq!(n.diagram_groups(s("TPHAEPL"), None), Vec::new());
     }
 
     /// A theory whose keys are spelled in its notation (`"spelled": "keys"`): the dictionary
