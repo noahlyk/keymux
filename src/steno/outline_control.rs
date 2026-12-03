@@ -42,6 +42,13 @@
 //! control, these outline commands included) still runs, so `*` takes the last stroke back and
 //! the same stroke ends the mode.
 //!
+//! `{:outline:next:each}` and `{:outline:explain:each}` (with `:keys` too) are the modal forms:
+//! the outline of one word is followed as ever, and the stroke that starts the next word starts
+//! a new outline instead of translating, word after word, until the same command again,
+//! `{:normal}` or Escape. A stroke with no translation of its own runs only if it is one of the
+//! mode controls or undo (as in raw mode): `*` takes the last outline back. With
+//! `{:surround:each:...}` on, every outline is typed between the marks: `` `WUN -> one` ``.
+//!
 //! All of them are transparent strokes like the overlay controls: they stay out of the history and
 //! keep the spacing and any pending join around them. The notation they type is a translation of
 //! its own with no strokes: it is spaced and capitalised like a word, typed literally (braces in
@@ -182,42 +189,60 @@ pub fn is_in(text: &str) -> bool {
 /// The verb and style `param` names (`next`, `explain:keys`, `raw`), or `None` for anything else.
 #[must_use]
 pub fn parse(param: &str) -> Option<(Verb, Style)> {
+    parse_each(param).map(|(verb, style, _)| (verb, style))
+}
+
+/// [`parse`], and whether the command is the modal form (`each`).
+///
+/// `{:outline:explain:each}` follows word after word instead of one. The flags `keys` and
+/// `each` come in either order; `each` is for `next` and `explain` only.
+#[must_use]
+pub fn parse_each(param: &str) -> Option<(Verb, Style, bool)> {
     let lower = param.trim().to_ascii_lowercase();
-    let (verb, style) = match lower.split_once(':') {
-        None => (lower.as_str(), Style::Notation),
-        Some((verb, style)) if style.trim() == "keys" => (verb, Style::Keys),
-        Some(_) => return None,
-    };
-    let verb = match verb.trim() {
+    let mut parts = lower.split(':').map(str::trim);
+    let verb = parts.next()?;
+    let (mut style, mut each) = (Style::Notation, false);
+    for flag in parts {
+        match flag {
+            "keys" if style == Style::Notation => style = Style::Keys,
+            "each" if !each => each = true,
+            _ => return None,
+        }
+    }
+    let verb = match verb {
         "last" => Verb::Last,
         "next" => Verb::Next,
         "explain" => Verb::Explain,
         "raw" => Verb::Raw,
         _ => return None,
     };
-    Some((verb, style))
+    if each && !matches!(verb, Verb::Next | Verb::Explain) {
+        return None;
+    }
+    Some((verb, style, each))
 }
 
 /// The verb and style of an engine command `outline_control:outline:last`, as
 /// `Engine::run_command` sees it after the first colon is split off (`outline:last`,
 /// `outline:next:keys`).
 #[must_use]
-pub fn verb_of(args: &str) -> Option<(Verb, Style)> {
-    parse(args.split_once(':').map_or("", |(_, rest)| rest))
+pub fn verb_of(args: &str) -> Option<(Verb, Style, bool)> {
+    parse_each(args.split_once(':').map_or("", |(_, rest)| rest))
 }
 
 /// The action for `{:outline:param}`: no text and the engine command to run, or nothing at all
 /// for a verb that isn't `last`, `next` or `explain`.
 #[must_use]
 pub fn meta_action(ctx: &Context, param: &str) -> Action {
-    let Some((verb, style)) = parse(param) else {
+    let Some((verb, style, each)) = parse_each(param) else {
         return ctx.new_action();
     };
     let mut action = ctx.copy_last_action();
     action.command = Some(format!(
-        "{COMMAND}:{NAME}:{}{}",
+        "{COMMAND}:{NAME}:{}{}{}",
         verb.as_str(),
-        style.suffix()
+        style.suffix(),
+        if each { ":each" } else { "" }
     ));
     action
 }
@@ -238,11 +263,25 @@ mod tests {
         assert_eq!(parse("next:sideways"), None);
         assert_eq!(parse("sideways"), None);
         assert_eq!(parse(""), None);
-        assert_eq!(verb_of("outline:next"), plain(Verb::Next));
+        assert_eq!(
+            verb_of("outline:next"),
+            Some((Verb::Next, Style::Notation, false))
+        );
         assert_eq!(
             verb_of("outline:explain:keys"),
-            Some((Verb::Explain, Style::Keys))
+            Some((Verb::Explain, Style::Keys, false))
         );
+        // The modal form, flags in either order, and only for next and explain
+        assert_eq!(
+            parse_each("explain:keys:each"),
+            Some((Verb::Explain, Style::Keys, true))
+        );
+        assert_eq!(
+            parse_each("next:each:keys"),
+            Some((Verb::Next, Style::Keys, true))
+        );
+        assert_eq!(parse_each("raw:each"), None);
+        assert_eq!(parse_each("next:each:each"), None);
         assert_eq!(verb_of("outline:other"), None);
     }
 

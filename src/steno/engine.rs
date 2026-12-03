@@ -112,6 +112,9 @@ pub struct StenoEngine {
     line_style: Option<bool>,
     /// `{:normal:next}`: the next stroke acts as it would with no mode on
     pass_next: bool,
+    /// `{:outline:next:each}` / `{:outline:explain:each}`: the verb and style re-armed after
+    /// each word, until the same command again or `{:normal}`
+    outline_each: Option<(super::outline_control::Verb, super::outline_control::Style)>,
     /// `{:surround:each:...}`: the marks every word (or outline, in an outline mode) is typed
     /// between, until `{:normal}` or the same command again
     wrap_each: Option<super::action::Surround>,
@@ -299,6 +302,7 @@ impl StenoEngine {
             resolution: None,
             line_style: None,
             pass_next: false,
+            outline_each: None,
             wrap_each: None,
             outline_seen: 0,
             captured: None,
@@ -326,6 +330,10 @@ impl StenoEngine {
         // from what is typed now.
         if matches!(self.outline, super::outline_control::Mode::Raw(_)) {
             self.raw_shadow = Some(self.translator.shadow());
+        } else if let Some((verb, style)) = self.outline_each {
+            // The modal form is on purpose too: it is armed again for the next word
+            self.outline = super::outline_control::Mode::Armed(verb, style);
+            self.raw_shadow = None;
         } else {
             self.outline = super::outline_control::Mode::Off;
             self.raw_shadow = None;
@@ -457,6 +465,7 @@ impl StenoEngine {
         self.resolution = None;
         self.captured = None;
         self.pass_next = false;
+        self.outline_each = None;
         self.wrap_each = None;
         self.translator.clear_pending();
         self.outline_changed();
@@ -957,6 +966,12 @@ impl StenoEngine {
         let command_only =
             (!transparent && is_command_only(output.as_ref())) || is_control_only(output.as_ref());
         let output = self.run_commands(output);
+        // The modal form is armed again for the next word
+        if let (Some((verb, style)), super::outline_control::Mode::Off) =
+            (self.outline_each, &self.outline)
+        {
+            self.outline = super::outline_control::Mode::Armed(verb, style);
+        }
         if self.outline_state().0 != self.outline_seen {
             self.outline_changed();
         }
@@ -1111,6 +1126,11 @@ impl StenoEngine {
             }));
             return output;
         }
+        // In the modal form the mode's own controls and undo run, as in raw mode: `*` takes
+        // the last outline back
+        if self.outline_each.is_some() && runs_in_raw_mode(&self.translator.explain(stroke)) {
+            return self.translator.stroke(stroke);
+        }
         let splits = self.display_splits(&[stroke], &[], &[]);
         let notation = self.render_styled(style, &[stroke], &splits);
         self.captured = Some((vec![stroke], splits));
@@ -1157,7 +1177,11 @@ impl StenoEngine {
                 self.outline = super::outline_control::Mode::Following(following);
                 output
             }
-            _ => self.translator.stroke(stroke),
+            // The modal form: the stroke that starts the next word starts its outline
+            _ => match self.outline_each {
+                Some((verb, style)) => self.begin_outline(verb, style, stroke),
+                None => self.translator.stroke(stroke),
+            },
         }
     }
 
@@ -1314,11 +1338,24 @@ impl StenoEngine {
     fn run_outline_control(&mut self, args: &str) -> Option<StenoOutput> {
         use super::outline_control::{verb_of, Mode, Verb};
         match verb_of(args) {
-            Some((verb @ (Verb::Next | Verb::Explain), style)) => {
+            // The modal form: the same command again ends it
+            Some((verb @ (Verb::Next | Verb::Explain), style, true)) => {
+                if self.outline_each == Some((verb, style)) {
+                    self.outline_each = None;
+                    self.outline = Mode::Off;
+                } else {
+                    self.outline_each = Some((verb, style));
+                    self.raw_shadow = None;
+                    self.outline = Mode::Armed(verb, style);
+                }
+            }
+            Some((verb @ (Verb::Next | Verb::Explain), style, false)) => {
+                self.outline_each = None;
                 self.outline = Mode::Armed(verb, style);
             }
             // The same stroke ends raw mode; the other style switches to it
-            Some((Verb::Raw, style)) => {
+            Some((Verb::Raw, style, _)) => {
+                self.outline_each = None;
                 self.outline = match self.outline {
                     Mode::Raw(on) if on == style => Mode::Off,
                     _ => Mode::Raw(style),
@@ -1331,7 +1368,7 @@ impl StenoEngine {
                     _ => None,
                 };
             }
-            Some((Verb::Last, style)) => {
+            Some((Verb::Last, style, _)) => {
                 let strokes = self.translator.last_outline();
                 if !strokes.is_empty() {
                     // As its tape lines were written, a plugin's split included
@@ -1515,6 +1552,7 @@ impl StenoEngine {
             resolution: None,
             line_style: None,
             pass_next: false,
+            outline_each: None,
             wrap_each: None,
             outline_seen: 0,
             captured: None,

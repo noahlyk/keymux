@@ -547,3 +547,60 @@ fn the_wrap_mode_wraps_each_outline_in_raw_mode_and_the_same_stroke_ends_it() {
     assert_eq!(typed(&mut e, "PHRO*RBGS TKR* TPHAT KAT"), "`TPHAT` `KAT`");
     assert_eq!(typed(&mut e, "TKR* TPHAT"), "`TPHAT` `KAT` TPHAT");
 }
+
+/// The modal outline strokes, one of them with the backtick wrap as lyk writes it.
+#[allow(clippy::literal_string_with_formatting_args)] // dictionary entries, not formats
+const MODAL: &str = r##"{
+    "#PHRO*EPBT": "{:transparent}{:outline:explain:each}{:surround:each:`}",
+    "#PHRO*PBT": "{:transparent}{:outline:next:each}",
+    "PHRO*": "{:transparent}{:normal}"
+}"##;
+
+fn modal_engine(name: &str) -> (Rig, StenoEngine) {
+    let rig = Rig::new(name);
+    let engine = engine(&rig, false, &[("02-modal.json", MODAL)]);
+    (rig, engine)
+}
+
+#[test]
+fn modal_explain_writes_word_after_word_each_in_backticks() {
+    let (_rig, mut e) = modal_engine("modal-explain");
+    assert_eq!(
+        typed(&mut e, "#PHRO*EPBT TPHAT KAT"),
+        "`TPHAT -> national` `KAT -> cat`"
+    );
+    // A multi-stroke word is one outline, typed again in place as it grows
+    assert_eq!(
+        typed(&mut e, "KPA TKAOEU"),
+        "`TPHAT -> national` `KAT -> cat` `KPA/TKAOEU -> today`"
+    );
+    // Undo takes the last outline back, and the mode carries on
+    assert_eq!(typed(&mut e, "*"), "`TPHAT -> national` `KAT -> cat`");
+    assert_eq!(
+        typed(&mut e, "TPHAT"),
+        "`TPHAT -> national` `KAT -> cat` `TPHAT -> national`"
+    );
+    // The same stroke ends it, and the wrap with it
+    assert_eq!(
+        typed(&mut e, "#PHRO*EPBT KAT"),
+        "`TPHAT -> national` `KAT -> cat` `TPHAT -> national` cat"
+    );
+}
+
+#[test]
+fn modal_next_writes_outlines_until_normal() {
+    let (_rig, mut e) = modal_engine("modal-next");
+    assert_eq!(
+        typed(&mut e, "#PHRO*PBT TPHAT KPA TKAOEU"),
+        "TPHAT KPA/TKAOEU"
+    );
+    assert_eq!(typed(&mut e, "PHRO* KAT"), "TPHAT KPA/TKAOEU cat");
+}
+
+#[test]
+fn the_modal_form_survives_leaving_and_entering_the_layer() {
+    let (_rig, mut e) = modal_engine("modal-enter");
+    typed(&mut e, "#PHRO*PBT TPHAT");
+    e.enter();
+    assert_eq!(typed(&mut e, "KAT"), "TPHAT KAT");
+}
