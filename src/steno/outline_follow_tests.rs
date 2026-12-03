@@ -542,10 +542,14 @@ fn the_wrap_mode_wraps_every_word_until_normal() {
 }
 
 #[test]
-fn the_wrap_mode_wraps_each_outline_in_raw_mode_and_the_same_stroke_ends_it() {
+fn the_wrap_mode_wraps_each_outline_in_raw_mode_and_only_normal_ends_it() {
     let (_rig, mut e) = controls_engine("wrap-each-raw");
     assert_eq!(typed(&mut e, "PHRO*RBGS TKR* TPHAT KAT"), "`TPHAT` `KAT`");
-    assert_eq!(typed(&mut e, "TKR* TPHAT"), "`TPHAT` `KAT` TPHAT");
+    assert_eq!(typed(&mut e, "TKR* TPHAT"), "`TPHAT` `KAT` `TPHAT`");
+    assert_eq!(
+        typed(&mut e, "PHRO* TPHAT"),
+        "`TPHAT` `KAT` `TPHAT` national"
+    );
 }
 
 /// The modal outline strokes, one of them with the backtick wrap as lyk writes it.
@@ -553,6 +557,8 @@ fn the_wrap_mode_wraps_each_outline_in_raw_mode_and_the_same_stroke_ends_it() {
 const MODAL: &str = r##"{
     "#PHRO*EPBT": "{:transparent}{:outline:explain:each}{:surround:each:`}",
     "#PHRO*PBT": "{:transparent}{:outline:next:each}",
+    "PHRO*PBTD": "{:transparent}{:surround:once:`}{:outline:next}",
+    "PHRO*RPBD": "{:transparent}{:surround:once:`}{:outline:last}",
     "PHRO*": "{:transparent}{:normal}"
 }"##;
 
@@ -580,10 +586,14 @@ fn modal_explain_writes_word_after_word_each_in_backticks() {
         typed(&mut e, "TPHAT"),
         "`TPHAT -> national` `KAT -> cat` `TPHAT -> national`"
     );
-    // The same stroke ends it, and the wrap with it
+    // Striking it again changes nothing: normal ends it, and the wrap with it
     assert_eq!(
         typed(&mut e, "#PHRO*EPBT KAT"),
-        "`TPHAT -> national` `KAT -> cat` `TPHAT -> national` cat"
+        "`TPHAT -> national` `KAT -> cat` `TPHAT -> national` `KAT -> cat`"
+    );
+    assert_eq!(
+        typed(&mut e, "PHRO* KAT"),
+        "`TPHAT -> national` `KAT -> cat` `TPHAT -> national` `KAT -> cat` cat"
     );
 }
 
@@ -612,7 +622,8 @@ fn the_lookup_opens_in_every_modal_mode() {
     let lookup = r##"{
         "#PHRO*EPBT": "{:transparent}{:outline:explain:each}{:surround:each:`}",
         "PHRUP": "{:transparent}{:lookup:open}",
-        "PHRUPD": "{:transparent}{:lookup:close}"
+        "PHRUPD": "{:transparent}{:lookup:close}",
+        "PHRO*": "{:transparent}{:normal}"
     }"##;
     let mut e = engine(&rig, false, &[("02-lookup.json", lookup)]);
     for (mode, written) in [
@@ -627,9 +638,24 @@ fn the_lookup_opens_in_every_modal_mode() {
         assert!(e.lookup.is_some(), "the lookup is open in {mode}");
         typed(&mut e, "PHRUPD");
         assert!(e.lookup.is_none());
-        // Still in the mode, and the same stroke ends it
-        typed(&mut e, &format!("{mode} *"));
+        // Still in the mode, and normal ends it
+        typed(&mut e, "PHRO* *");
         assert_eq!(typed(&mut e, "TPHAT"), "national", "{mode}");
         typed(&mut e, "*");
     }
+}
+
+#[test]
+fn a_one_shot_outline_in_backticks_wraps_that_outline_only() {
+    let (_rig, mut e) = modal_engine("once-ticks");
+    assert_eq!(typed(&mut e, "PHRO*PBTD KPA TKAOEU"), "`KPA/TKAOEU`");
+    assert_eq!(typed(&mut e, "KAT"), "`KPA/TKAOEU` cat");
+    assert_eq!(typed(&mut e, "PHRO*RPBD"), "`KPA/TKAOEU` cat `KAT`");
+}
+
+#[test]
+fn a_modal_stroke_without_backticks_drops_the_backticks_of_the_one_before() {
+    let (_rig, mut e) = modal_engine("modal-switch");
+    assert_eq!(typed(&mut e, "#PHRO*EPBT TPHAT"), "`TPHAT -> national`");
+    assert_eq!(typed(&mut e, "#PHRO*PBT KAT"), "`TPHAT -> national` KAT");
 }

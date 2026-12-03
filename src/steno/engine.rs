@@ -1339,14 +1339,16 @@ impl StenoEngine {
         use super::outline_control::{verb_of, Mode, Verb};
         match verb_of(args) {
             // The modal form: the same command again ends it
+            // The modal form only switches on: `{:normal}` or Escape is the way out. A wrap mode
+            // from before goes with the old mode; an entry that wants one sets it after this.
             Some((verb @ (Verb::Next | Verb::Explain), style, true)) => {
-                if self.outline_each == Some((verb, style)) {
-                    self.outline_each = None;
-                    self.outline = Mode::Off;
-                } else {
+                if self.outline_each != Some((verb, style)) {
                     self.outline_each = Some((verb, style));
                     self.raw_shadow = None;
                     self.outline = Mode::Armed(verb, style);
+                }
+                if self.wrap_each.take().is_some() {
+                    self.translator.disarm_surround();
                 }
             }
             Some((verb @ (Verb::Next | Verb::Explain), style, false)) => {
@@ -1406,14 +1408,16 @@ impl StenoEngine {
             "lookup" => {}
             "normal" if args.trim().eq_ignore_ascii_case("next") => self.pass_next = true,
             "normal" => self.normal(),
+            "surround" if super::meta::surround_once(args).is_some() => {
+                // `{:surround:once:...}`: as `{:surround:next:...}`, from a stroke that types
+                // nothing (a transparent one): armed now, for the next text typed
+                if let Some(once) = super::meta::surround_once(args) {
+                    self.translator.arm_surround(&once);
+                }
+            }
             "surround" => {
-                let wanted = super::meta::surround_each(args);
-                // The same marks again end the mode; other marks change it
-                self.wrap_each = if wanted == self.wrap_each {
-                    None
-                } else {
-                    wanted
-                };
+                // Only switches on, or to other marks: `{:normal}` or Escape is the way out
+                self.wrap_each = super::meta::surround_each(args);
                 if self.wrap_each.is_none() {
                     self.translator.disarm_surround();
                 }

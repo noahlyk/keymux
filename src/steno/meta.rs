@@ -294,8 +294,8 @@ fn check_first_up(param: &str, layout: &Layout) -> Option<String> {
 fn check_surround(param: &str, _: &Layout) -> Option<String> {
     surround_args(param).is_none().then(|| {
         format!(
-            "`{param}` is not `next:OPEN:CLOSE`, `last:OPEN:CLOSE` or `each:OPEN:CLOSE` (CLOSE \
-             may be left out)"
+            "`{param}` is not `next:OPEN:CLOSE`, `last:OPEN:CLOSE`, `once:OPEN:CLOSE` or \
+             `each:OPEN:CLOSE` (CLOSE may be left out)"
         )
     })
 }
@@ -800,8 +800,8 @@ fn meta_stitch_last_word(ctx: &Context, cmdline: &str) -> Action {
 /// on `:`; `\:` is a colon and `\\` a backslash in a mark (a brace is `\{` / `\}`, as in any
 /// text). With no CLOSE the mark goes on both sides (`{:surround:next:"}`).
 pub(crate) fn surround_args(param: &str) -> Option<(bool, Surround)> {
-    // `each:` is a mode the engine runs, with the marks written as `next:` writes them
-    if let Some(rest) = each_rest(param) {
+    // `each:` and `once:` are run by the engine, with the marks written as `next:` writes them
+    if let Some(rest) = each_rest(param).or_else(|| once_rest(param)) {
         return surround_args(&format!("next:{rest}"));
     }
     let mut parts = vec![String::new()];
@@ -843,6 +843,18 @@ fn each_rest(param: &str) -> Option<&str> {
     kind.trim().eq_ignore_ascii_case("each").then_some(rest)
 }
 
+/// What follows `once:` in a `{:surround:once:OPEN:CLOSE}` argument.
+fn once_rest(param: &str) -> Option<&str> {
+    let (kind, rest) = param.split_once(':')?;
+    kind.trim().eq_ignore_ascii_case("once").then_some(rest)
+}
+
+/// The marks of `{:surround:once:OPEN:CLOSE}`, or `None` for any other argument.
+pub(crate) fn surround_once(param: &str) -> Option<Surround> {
+    once_rest(param)?;
+    surround_args(param).map(|(_, surround)| surround)
+}
+
 /// The marks of `{:surround:each:OPEN:CLOSE}`, or `None` for any other argument.
 pub(crate) fn surround_each(param: &str) -> Option<Surround> {
     each_rest(param)?;
@@ -858,7 +870,7 @@ fn meta_surround(ctx: &Context, param: &str) -> Action {
     };
     let mut action = ctx.copy_last_action();
     // `{:surround:each:...}` switches the engine's wrap mode (see `StenoEngine::run_command`)
-    if each_rest(param).is_some() {
+    if each_rest(param).is_some() || once_rest(param).is_some() {
         action.command = Some(format!("surround:{param}"));
         return action;
     }
