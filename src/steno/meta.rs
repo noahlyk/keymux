@@ -702,6 +702,14 @@ pub(crate) static KNOWN: &[KnownMeta] = &[
         check: check_undo_count,
     },
     KnownMeta {
+        name: "retro_join",
+        run: nothing,
+        verbs: &[],
+        bare_ok: true,
+        whole_entry: true,
+        check: fine,
+    },
+    KnownMeta {
         name: "again",
         run: nothing,
         verbs: &[],

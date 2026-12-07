@@ -100,6 +100,11 @@ pub struct History {
     /// (`{#Tab}{^}`), since the key put something between them that `screen` does not hold.
     /// Never past the end of `screen` (see [`Self::keep_keys_mark`]).
     pub keys_at: Option<usize>,
+    /// What is in [`Self::screen`] before this offset may no longer be what is before the
+    /// cursor: a click may have moved it, or a key held long enough to repeat typed or erased
+    /// more than was followed. `{:retro_join}` does not reach back past it. Never past the end
+    /// of `screen`.
+    pub sure_from: usize,
     /// Groups of translations that undo took back, last group on top. Redo puts one back. Any
     /// new input empties it.
     pub redo: Vec<Vec<Translation>>,
@@ -139,6 +144,14 @@ pub fn fence_all() {
     }
 }
 
+/// [`History::distrust`] for everyone: a mouse button went down.
+pub fn distrust_all() {
+    let users = crate::lock(registry());
+    for history in users.values() {
+        lock(history).distrust();
+    }
+}
+
 /// A history of its own, for a translator that shares nothing.
 #[must_use]
 pub fn new_shared(formatter: Formatter) -> SharedHistory {
@@ -164,9 +177,15 @@ impl History {
         };
     }
 
-    /// Text was taken off the end of the screen: a key press mark past the end moves back to it.
+    /// What is on screen so far can no longer be relied on (see [`Self::sure_from`]).
+    pub const fn distrust(&mut self) {
+        self.sure_from = self.screen.len();
+    }
+
+    /// Text was taken off the end of the screen: a mark past the end moves back to it.
     pub fn keep_keys_mark(&mut self) {
         let end = self.screen.len();
+        self.sure_from = self.sure_from.min(end);
         if let Some(at) = self.keys_at.as_mut() {
             *at = (*at).min(end);
         }

@@ -38,6 +38,10 @@ impl TypingWatch {
     /// Follow what reached the application into the history. The words that finished.
     fn follow(&mut self, result: &ProcessResult) -> Vec<String> {
         let Some(typist) = self.typist.as_mut() else {
+            // Plain typing is not followed, so nothing before it can be relied on
+            if !matches!(result, ProcessResult::None | ProcessResult::Ops(_)) {
+                journal::lock(&self.history).distrust();
+            }
             return Vec::new();
         };
         let mut history = journal::lock(&self.history);

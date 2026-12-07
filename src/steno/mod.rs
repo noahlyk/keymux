@@ -33,6 +33,7 @@ pub mod overlay_control;
 pub mod packed;
 pub mod parts;
 pub mod plugin;
+pub mod pointer;
 pub mod preview;
 pub mod read;
 pub mod reverse;

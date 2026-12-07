@@ -98,7 +98,12 @@ pub struct Translation {
     /// The held run it belongs to (see [`Translator::repeat_stroke`]): a stroke repeated by
     /// holding its keys, the tap before the hold included. Undo takes a run back as one.
     pub run: Option<RunId>,
+    /// `{:retro_join}`: the text that followed the space it took out, typed again without it
+    pub rejoin: Option<String>,
 }
+
+/// The most text `{:retro_join}` will erase and type again, in characters.
+const RETRO_JOIN_CHARS: usize = 100;
 
 /// Names one run of a stroke repeated by holding its keys. Unique across translators, since
 /// they share a history.
@@ -121,6 +126,7 @@ impl Translation {
             origin: Origin::Stroke,
             begins: None,
             run: None,
+            rejoin: None,
         }
     }
 
@@ -357,6 +363,7 @@ macro_names! {
     RETRO_DELETE_SPACE = "retro_delete_space",
     RETROSPECTIVE_DELETE_SPACE = "retrospective_delete_space",
     RETRO_INSERT_SPACE = "retro_insert_space",
+    RETRO_JOIN = "retro_join",
     RETROSPECTIVE_INSERT_SPACE = "retrospective_insert_space",
     RETROSPECTIVE_TOGGLE_ASTERISK = "retrospective_toggle_asterisk",
 }
@@ -1475,6 +1482,7 @@ impl Translator {
             macro_name::RETRO_DELETE_SPACE | macro_name::RETROSPECTIVE_DELETE_SPACE => {
                 self.macro_delete_space(found.stroke);
             }
+            macro_name::RETRO_JOIN => self.macro_retro_join(found.stroke),
             macro_name::RETRO_INSERT_SPACE | macro_name::RETROSPECTIVE_INSERT_SPACE => {
                 self.macro_insert_space(found.stroke);
             }
@@ -1792,6 +1800,41 @@ impl Translator {
         }
     }
 
+    /// `{:retro_join}`: take out the nearest space behind the cursor, whatever wrote the text
+    /// around it, and again each time it is struck. It looks only at text that is still known
+    /// to be before the cursor: not past a new line or Tab, a key press, a barrier, a click or
+    /// a held key, and not further back than [`RETRO_JOIN_CHARS`].
+    fn macro_retro_join(&mut self, stroke: u32) {
+        let screen = self.hist.screen.as_str();
+        let known = self.before(Some(screen.len()));
+        let floor = (screen.len() - known.len())
+            .max(self.hist.sure_from)
+            .max(self.hist.keys_at.unwrap_or(0))
+            .max(
+                known
+                    .rfind(['\n', '\t'])
+                    .map_or(0, |at| screen.len() - known.len() + at + 1),
+            )
+            .min(screen.len());
+        let mut end = screen.len();
+        // Where spaces go after the words, the last word's own is not between two words
+        if self.options().spaces_after && screen.ends_with(' ') {
+            end -= 1;
+        }
+        let Some(at) = screen.get(floor..end).and_then(|zone| zone.rfind(' ')) else {
+            return;
+        };
+        let at = floor + at;
+        let tail = &screen[at + 1..];
+        if tail.chars().count() >= RETRO_JOIN_CHARS {
+            return;
+        }
+        let mut t = Translation::new(vec![stroke], Some(String::new()));
+        t.rejoin = Some(tail.to_string());
+        t.is_retrospective_command = true;
+        self.translate_translation(t);
+    }
+
     fn macro_insert_space(&mut self, stroke: u32) {
         let Some(last) = self.hist.state.translations.last().cloned() else {
             return;
@@ -1904,7 +1947,11 @@ impl Translator {
         for t in translations.iter().rev() {
             // Outlines are written for one set of dictionaries: strokes made by another, or text
             // typed by hand, end the run
-            if !t.origin.is_stroke() || t.strokes.is_empty() || t.machine != self.machine {
+            if !t.origin.is_stroke()
+                || t.strokes.is_empty()
+                || t.rejoin.is_some()
+                || t.machine != self.machine
+            {
                 break;
             }
             // A barrier moved the cursor or edited earlier text, so nothing reaches across it;
@@ -3667,6 +3714,74 @@ pub extern "C" fn joins(bits: i64) -> i32 {
         commands_of(&mut t, "PHR*UP");
         assert!(commands_of(&mut t, "*").is_empty(), "expected none");
         assert_eq!(t.text(), "");
+    }
+
+    const JOIN_JSON: &str = r#"{"KAT": "cat", "TKOG": "dog", "-G": "{^ing}", "TK*": "{&d}",
+        "PW*": "{&b}", "SP-LS": "{:retro_join}", "R-R": "{^\n^}", "HR-L": "{#Left}", "*": "=undo"}"#;
+
+    #[test]
+    fn retro_join_takes_the_nearest_space_each_time_and_undo_puts_it_back() {
+        let mut t = class_translator(JOIN_JSON, "retro-join");
+        run(&mut t, &["KAT", "TK*", "PW*"]);
+        assert_eq!(t.text(), "cat db");
+        run(&mut t, &["SP-LS"]);
+        assert_eq!(
+            t.text(),
+            "catdb",
+            "fingerspelled letters were glued already"
+        );
+        run(&mut t, &["SP-LS"]);
+        assert_eq!(t.text(), "catdb", "no space left");
+        run(&mut t, &["TKOG", "KAT", "SP-LS", "SP-LS"]);
+        assert_eq!(t.text(), "catdbdogcat");
+        run(&mut t, &["*"]);
+        assert_eq!(t.text(), "catdb dogcat");
+        run(&mut t, &["*", "*"]);
+        assert_eq!(t.text(), "catdb dog");
+        run(&mut t, &["SP-LS", "-G"]);
+        assert_eq!(t.text(), "catdbdogging");
+    }
+
+    #[test]
+    fn retro_join_reaches_hand_typed_text_but_nothing_it_cannot_rely_on() {
+        let typed = |t: &Translator, text: &str| {
+            let mut history = journal::lock(&t.shared);
+            text.chars().for_each(|c| history.typed(c));
+        };
+        let mut t = class_translator(JOIN_JSON, "retro-join-typed");
+        typed(&t, "proton ");
+        run(&mut t, &["SP-LS", "TKOG"]);
+        assert_eq!(t.text(), "protondog");
+        typed(&t, " db");
+        run(&mut t, &["SP-LS"]);
+        assert_eq!(t.text(), "protondogdb");
+
+        // A new line is not crossed
+        let mut t = class_translator(JOIN_JSON, "retro-join-line");
+        run(&mut t, &["KAT", "TKOG", "R-R", "KAT", "SP-LS"]);
+        assert_eq!(t.text(), "cat dog\ncat");
+
+        // A cursor key, a click or a held key: only what came after
+        let mut t = class_translator(JOIN_JSON, "retro-join-left");
+        run(&mut t, &["KAT", "TKOG", "HR-L", "SP-LS"]);
+        assert_eq!(t.text(), "cat dog");
+        let mut t = class_translator(JOIN_JSON, "retro-join-click");
+        run(&mut t, &["KAT", "TKOG"]);
+        journal::lock(&t.shared).distrust();
+        run(&mut t, &["SP-LS"]);
+        assert_eq!(t.text(), "cat dog");
+        run(&mut t, &["KAT", "TKOG", "SP-LS", "SP-LS", "SP-LS"]);
+        assert_eq!(
+            t.text(),
+            "cat dogcatdog",
+            "what was typed after the click can be joined, its leading space too"
+        );
+
+        // Nor a whole paragraph
+        let mut t = class_translator(JOIN_JSON, "retro-join-far");
+        typed(&t, &format!("a {}", "b".repeat(RETRO_JOIN_CHARS)));
+        run(&mut t, &["SP-LS"]);
+        assert!(t.text().starts_with("a b"));
     }
 
     // The stroke classes: transparent, normal, barrier.

@@ -8,7 +8,12 @@
 
 use super::journal::History;
 use crate::keycode::{KeyCategory, KeyCode};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// A key held this long may have repeated in the application: the shortest repeat delay in
+/// common use. Only one press of it was followed.
+const REPEATS_AFTER: Duration = Duration::from_millis(200);
 
 /// Which characters the physical keys type. The keys are positions, so this is the layout the
 /// system uses.
@@ -198,6 +203,8 @@ pub struct Typist {
     /// Ctrl, Alt or Super held: the next key is a shortcut, not text
     shortcut: HashSet<KeyCode>,
     caps: bool,
+    /// When each key that types or erases went down
+    down: HashMap<KeyCode, Instant>,
 }
 
 impl Typist {
@@ -211,6 +218,10 @@ impl Typist {
 
     /// A key reached the application (`pressed` is false for its release).
     pub fn key(&mut self, history: &mut History, key: KeyCode, pressed: bool) {
+        self.key_at(history, key, pressed, Instant::now());
+    }
+
+    fn key_at(&mut self, history: &mut History, key: KeyCode, pressed: bool, now: Instant) {
         if key.is_modifier() {
             let held = if matches!(key, KeyCode::KC_LSFT | KeyCode::KC_RSFT) {
                 &mut self.shift
@@ -225,8 +236,13 @@ impl Typist {
             return;
         }
         if !pressed {
+            let held = self.down.remove(&key);
+            if held.is_some_and(|since| now.duration_since(since) >= REPEATS_AFTER) {
+                history.distrust();
+            }
             return;
         }
+        self.down.insert(key, now);
         if key == KeyCode::KC_CAPS {
             self.caps = !self.caps;
             return;
@@ -254,6 +270,22 @@ mod tests {
     use super::*;
     use crate::steno::formatter::{Formatter, Options};
     use crate::steno::journal::Origin;
+
+    #[test]
+    fn a_key_held_long_enough_to_repeat_stops_the_screen_being_trusted() {
+        let mut history = history();
+        let mut typist = Typist::new(TypingLayout::Us);
+        let start = Instant::now();
+        let mut press = |history: &mut History, key, for_ms| {
+            typist.key_at(history, key, true, start);
+            typist.key_at(history, key, false, start + Duration::from_millis(for_ms));
+        };
+        press(&mut history, KeyCode::KC_A, 90);
+        press(&mut history, KeyCode::KC_B, 90);
+        assert_eq!(history.sure_from, 0);
+        press(&mut history, KeyCode::KC_BSPC, 700);
+        assert_eq!(history.sure_from, history.screen.len());
+    }
 
     fn history() -> History {
         History {

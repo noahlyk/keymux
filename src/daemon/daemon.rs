@@ -173,6 +173,7 @@ impl Daemon {
 
         info!("Discovering keyboards...");
         self.discover_keyboards();
+        crate::steno::pointer::watch_clicks();
 
         // Load user configs and sync keyboards
         info!("Loading user configs...");
@@ -212,6 +213,7 @@ impl Daemon {
                     self.load_user_configs();
                     self.discover_keyboards();
                     self.sync_keyboards_to_users();
+                    crate::steno::pointer::watch_clicks();
                 }
                 recv(ipc_rx) -> message => match message {
                     Ok((request, resp_tx)) => {
