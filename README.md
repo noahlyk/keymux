@@ -1136,6 +1136,7 @@ same lookup live in a terminal: see [Interactive lookup](#interactive-lookup).
 | `keymux steno keys …` | Exactly `lookup …`: the same code, flags and output (`keys` is the older name) |
 | `keymux steno stroke` | The interactive lookup with every query read as stroke notation, lowercase allowed |
 | `keymux steno stroke "KPA/TKAOEU"` | Print what a stroke types and the entries nearest to it. Use `/` between strokes of one word |
+| `keymux steno read "KPA THE KAT, TPHOU"` | Print the text a pasted stroke stream types, through the same dictionaries and plugins. Spaces separate strokes, `/` joins an outline's, punctuation written against a stroke and anything that is not a stroke stay; no argument reads standard input |
 | `keymux steno add KAT "cat"` | Add or replace an entry in `00-user.json`, which beats every other dictionary. It writes a file, so it needs both arguments and has no interactive form |
 | `keymux steno validate [FILE...]` | Check the dictionaries without running them: parse errors, bad outlines, unbalanced braces, unknown metas with a suggestion, bad meta arguments, unreachable entries. `--strict`, `--json`; see [Checking dictionaries](#checking-dictionaries) |
 | `keymux steno tape` | Show what each recent stroke typed. `-f` keeps printing new strokes, `-n N` sets how many lines to start with. On a terminal, `-N` counts and what a later stroke took back are dimmed (and redrawn dimmed as you follow) |

@@ -237,6 +237,10 @@ fn main() -> Result<()> {
                         },
                     )?;
                 }
+                cli::StenoAction::Read { strokes } => {
+                    let text = (!strokes.is_empty()).then(|| strokes.join(" "));
+                    keymux::steno::commands::read(&config_path, config_dir, text.as_deref())?;
+                }
                 cli::StenoAction::Add { stroke, text } => {
                     keymux::steno::commands::add(&config_path, config_dir, stroke, text)?;
                 }

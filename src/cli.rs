@@ -330,6 +330,13 @@ pub enum StenoAction {
         /// Stroke in steno notation; use `/` between strokes of one word
         stroke: Option<String>,
     },
+    /// Show the text a written stroke stream types, e.g. `read "KPA THE KAT, TPHOU"`: spaces
+    /// separate strokes, `/` joins an outline's, punctuation written against a stroke stays.
+    /// With no strokes, reads standard input.
+    Read {
+        /// The strokes, as written
+        strokes: Vec<String>,
+    },
     /// Add a translation to your own dictionary (00-user.json), replacing any existing one.
     /// Needs both the stroke and the text (it writes a file, so there is no interactive form)
     Add {

@@ -102,6 +102,25 @@ pub fn lookup(
     }
 }
 
+/// `keymux steno read`: print what a stroke stream types (see [`super::read`]). With no `text`,
+/// the stream is standard input.
+///
+/// # Errors
+/// When standard input can't be read.
+pub fn read(config_path: &Path, config_dir: &Path, text: Option<&str>) -> Result<()> {
+    let stream = match text {
+        Some(text) => text.to_string(),
+        None => std::io::read_to_string(std::io::stdin()).context("reading standard input")?,
+    };
+    let lookup = Lookup::load(engine_setup(config_path, config_dir));
+    if let Some(problem) = &lookup.plugin_problem {
+        eprintln!("warning: {problem}");
+    }
+    let typed = super::read::read(&lookup.base, &lookup.setup.notation, &stream);
+    println!("{typed}");
+    Ok(())
+}
+
 /// The sound each of [`Layout::plover`]'s 23 keys stands for, in the same order: `KWEUBG` is
 /// K (k), W (w), E (e), U (u), B and G (ck). Purely descriptive, for the `layout` command - a
 /// theory's own keys have whatever sounds its own config says they do.

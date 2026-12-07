@@ -34,6 +34,7 @@ pub mod packed;
 pub mod parts;
 pub mod plugin;
 pub mod preview;
+pub mod read;
 pub mod reverse;
 pub mod rtf;
 pub mod run_control;
