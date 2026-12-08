@@ -1186,6 +1186,9 @@ impl Half {
 
 /// Where an extra key (beyond the standard 23) is drawn on the overlay panel. Keyed by the
 /// extra key's own character (e.g. `"^"`) in [`OverlayConfig::overlay_overrides`].
+///
+/// The standard number key (`"#"`) takes `SplitKey` too, which draws it over half of a standard key instead
+/// of as the full-width bar (and drops the bar's row); its other placements draw the bar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlayPlacement {
     /// The default: its own badge in a row above the keyboard, since most layouts give an
@@ -1274,7 +1277,8 @@ pub struct OverlayConfig {
     /// Where an extra key (beyond the standard 23) is drawn, keyed by its own character, e.g.
     /// `{ "+": SplitKey(slot: "S-", half: Top) }` or `{ "+": ColumnBefore("*") }` (its own tall
     /// key in a new column just left of the star's). An extra key left out draws as the default
-    /// badge.
+    /// badge. The number key takes `SplitKey` as well: `{ "#": SplitKey(slot: "S-", half: Top) }`
+    /// draws it over the top half of `S-`, with no `#` bar.
     pub overlay_overrides: HashMap<String, OverlayPlacement>,
     /// Which keys one finger plays together, so the tape underlines them as one: a group number
     /// per key name (`"T-"`, `"-D"`, an extra key's own character), any number of keys per
@@ -2305,7 +2309,18 @@ impl Config {
                         ));
                     }
                 }
+                let number_slot = layout.number_slot();
+                let number_key = layout
+                    .key_at(number_slot)
+                    .map(|k| k.char.to_string())
+                    .unwrap_or_default();
                 for (key, placement) in &overlay.overlay_overrides {
+                    if *key == number_key {
+                        check
+                            .warnings
+                            .extend(number_override_problem(overlay, &layout, key, placement));
+                        continue;
+                    }
                     let mut chars = key.chars();
                     let extra = matches!((chars.next(), chars.next()), (Some(ch), None) if overlay.extra_keys.contains(&ch));
                     if !extra {
@@ -2334,6 +2349,40 @@ impl Config {
         }
         check.summary = format!("{} extra keys", overlay.extra_keys.len());
         check
+    }
+}
+
+/// What is wrong with the number key's own `overlay_overrides` entry (`"#"`), if anything. It
+/// takes only `Badge` (the bar, the default) or `SplitKey` over a standard key other than itself
+/// that no extra key is already split over; anything else draws the bar.
+fn number_override_problem(
+    overlay: &OverlayConfig,
+    layout: &crate::steno::layout::Layout,
+    key: &str,
+    placement: &OverlayPlacement,
+) -> Option<String> {
+    let number_slot = layout.number_slot();
+    match placement {
+        OverlayPlacement::Badge => None,
+        OverlayPlacement::ColumnBefore(_) | OverlayPlacement::ColumnAfter(_) => Some(format!(
+            "overlay: \"{key}\" is the number key, which takes only SplitKey, so it draws as the bar"
+        )),
+        OverlayPlacement::SplitKey { slot, .. } => {
+            if layout.slot_by_name(slot).is_none_or(|idx| idx >= number_slot) {
+                return Some(format!(
+                    "overlay: \"{key}\" is placed on \"{slot}\", which is no standard key there besides the number key, so it draws as the bar"
+                ));
+            }
+            let shared = overlay.overlay_overrides.iter().find(|(other, placement)| {
+                *other != key
+                    && matches!(placement, OverlayPlacement::SplitKey { slot: s, .. } if s == slot || s == key)
+                    && other.chars().count() == 1
+                    && other.chars().all(|ch| overlay.extra_keys.contains(&ch))
+            });
+            shared.map(|(other, _)| format!(
+                "overlay: \"{other}\" is also split over \"{slot}\" or over \"{key}\" itself, so \"{key}\" draws as the bar"
+            ))
+        }
     }
 }
 
@@ -2572,6 +2621,60 @@ mod tests {
             "{:?}",
             report.warnings().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn the_number_key_split_over_s_is_accepted_beside_a_join_column() {
+        let config = parse(
+            r##"(overlay: (
+                extra_keys: ['+'],
+                overlay_overrides: { "+": ColumnBefore("*"), "#": SplitKey(slot: "S-", half: Top) },
+            ))"##,
+        );
+        let report = config.validate(None);
+        assert!(report.is_ok());
+        assert_eq!(
+            report.warnings().count(),
+            0,
+            "{:?}",
+            report.warnings().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            config.overlay.overlay_overrides["#"],
+            OverlayPlacement::SplitKey {
+                slot: "S-".to_string(),
+                half: Half::Top
+            }
+        );
+    }
+
+    #[test]
+    fn a_number_key_placement_it_cannot_take_is_a_warning() {
+        for overrides in [
+            r##"{ "#": SplitKey(slot: "#", half: Top) }"##,
+            r##"{ "#": SplitKey(slot: "+", half: Top) }"##,
+            r##"{ "#": SplitKey(slot: "NOPE", half: Top) }"##,
+            r##"{ "#": ColumnBefore("*") }"##,
+            r##"{ "#": ColumnAfter("S-") }"##,
+            r##"{ "#": SplitKey(slot: "S-", half: Top), "+": SplitKey(slot: "S-", half: Bottom) }"##,
+            r##"{ "#": SplitKey(slot: "S-", half: Top), "+": SplitKey(slot: "#", half: Top) }"##,
+        ] {
+            let config = parse(&format!(
+                "(overlay: (extra_keys: ['+'], overlay_overrides: {overrides}))"
+            ));
+            let report = config.validate(None);
+            assert!(report.is_ok(), "{overrides}");
+            let warnings: Vec<&str> = report.warnings().collect();
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("\"#\"") && w.contains("bar")),
+                "{overrides}: {warnings:?}"
+            );
+        }
+        // The default, spelled out, is fine
+        let config = parse(r##"(overlay: (overlay_overrides: { "#": Badge }))"##);
+        assert_eq!(config.validate(None).warnings().count(), 0);
     }
 
     #[cfg(feature = "overlay")]

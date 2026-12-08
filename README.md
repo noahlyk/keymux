@@ -1358,6 +1358,8 @@ overlay: (
     //   SplitKey(slot: "S-", half: Top)   over the top (or Bottom) half of a standard key
     //   ColumnBefore("*")                 its own tall key in a new column just left of a key's
     //   ColumnAfter("*")                  ... or just right of it
+    // The number key "#" takes SplitKey too: { "#": SplitKey(slot: "S-", half: Top) } draws it
+    // over the top half of S- instead of as the bar above the keys
     overlay_overrides: {},  // { "+": ColumnBefore("*") }
     // The colour of an extra key, by its character: Left, Vowel, Right or Misc (the default)
     extra_colors: {},    // { "+": Right }
@@ -1373,6 +1375,15 @@ overlay: (
 - `Badge`: the default.
 - `SplitKey(slot: "S-", half: Top)`: over the top or bottom half of a standard key; the key itself shrinks to the other half. For a keyboard where an extra key really shares a key with one half of another.
 - `ColumnBefore("*")`: its own **tall key** (two rows, as tall as `*`) in a **new column** inserted just left of the named key's column. The diagram grows one column wider (every column gets a little narrower, so it still fills the width), and the named key's column and everything right of it move over by one; the `#` bar still spans all of them. `ColumnAfter("*")` puts it just right of the column instead. The slot is the name of a standard finger or star key (`S-`, `T-`, `H-`, `*`, `-F`, ... or a thumb key, which places the column by its column of the finger keys); `#` and another extra key's name draw as a badge, with a warning from `keymux check`. Several extra keys with a column at the same edge line up in the order of `extra_keys`. The key lights when its stroke bit is lit, in its `extra_colors` colour, labelled with its character.
+
+**The number key over half of a key (`"#": SplitKey(..)`).** The standard number key `#` takes a `SplitKey` entry too, by its own character: `"#": SplitKey(slot: "S-", half: Top)` draws it over the top half of `S-` (`S-` keeps the bottom half), for a keyboard where `#` sits above `S-` in the pinky column (bound to the key above the one `S-` is on). There is then no `#` bar: the keyboard is shorter by the bar and its gap, and the tape reaches down to just above the top row. `#` lights when the stroke has the number key, in the `#` colour, square where it meets `S-` like any split key; on the tape it is underlined with the key it is drawn over unless `key_groups` names `"#"`, and it is still never part of a merged group. Any standard finger, thumb or star key may be named, with `Top` or `Bottom`. It cannot take a key an extra key is already split over (nor share the screen with an extra key split over `"#"`); that, a slot that is no standard key, or `ColumnBefore`/`ColumnAfter` for `#` draws the bar as before, with a warning from `keymux check`. It combines with the other placements:
+
+```ron
+overlay: (
+    extra_keys: ['+'],
+    overlay_overrides: { "+": ColumnBefore("*"), "#": SplitKey(slot: "S-", half: Top) },
+),
+```
 
 For the join key on the left index finger, between the left hand and the star:
 
@@ -1449,8 +1460,8 @@ circle at each outer bottom corner, with a straight bottom between: the built-in
 each draw one wide paddle.
 `keymux overlay --demo` includes several of these strokes.
 
-An extra key drawn over a standard key (`overlay_overrides`, `SplitKey`) is in that key's group
-unless `key_groups` names it (one in a column of its own has no group); run `keymux check` to see entries that name no key.
+An extra key drawn over a standard key (`overlay_overrides`, `SplitKey`), and the number key
+drawn over one (`"#": SplitKey(..)`), is in that key's group unless `key_groups` names it (one in a column of its own has no group); run `keymux check` to see entries that name no key.
 
 **Staying up for a screenshot (`hide_delay_ms`).** The overlay goes away by itself when you leave the steno layer (a key on another keyboard is enough), click, or switch windows. It waits `hide_delay_ms` milliseconds first (default 40), so a screenshot key on a keyboard that is not in steno still has the overlay in the picture: without the wait, the key that takes the screenshot is also the key that hides the overlay, and which of the two the compositor sees first is a race. Steno activity inside the wait (a stroke, coming back to the steno layer) calls the hide off. Showing is never delayed, and neither is a hide you asked for: `{:overlay:hide}`, `{:tape:hide}` and `{:keyboard:hide}`, or a config edit. `0` hides at once, as before. 40 ms is over two frames at 60 Hz and too short to see; lower it if you like (a few milliseconds usually still wins the race while the compositor is idle), and raise it if the screenshot key is delayed on its way out, as a tap-hold key is by its tapping term.
 

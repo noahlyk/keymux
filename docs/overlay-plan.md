@@ -336,7 +336,8 @@ keys are plain QWERTY input to a query buffer, all swallowed so nothing reaches 
   `Layout::plover()` declares today's pairs (`T K`, `P W`, `H R`, `A O`, `E U`, `F R`, `P B`,
   `L G`, `T S`, `D Z`, and `S` alone) as that data; the config's `key_groups` (key name to id)
   overrides it per key through `Layout::set_key_group`, applied in `Renderer::with_layout`. An
-  extra key sitting on a `SplitKey` slot inherits that slot's group unless `key_groups` names it.
+  extra key sitting on a `SplitKey` slot inherits that slot's group unless `key_groups` names it;
+  so does the number key when `"#": SplitKey(..)` draws it over half of a standard key (no bar then).
   `extra_colors` (extra key's character to `Left`/`Vowel`/`Right`/`Misc`) sets its colour group,
   `Misc` by default. Nothing in `render.rs` names a particular key or theory. The CLI builds its layout from the
   config too (`answer::EngineSetup::load`, which also applies `key_groups`), so it carries the same group data.

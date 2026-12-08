@@ -543,8 +543,14 @@ impl Renderer {
         let words_right = width - pad_x;
 
         let natural_line = (words_px * LINE_SPACING).ceil();
+        // Above the `#` bar, or with the number key over half of another key, above the top row
         let tape_bottom = keyboard.as_ref().map_or(height - pad_y, |k| {
-            SECTION_GAP.mul_add(-scale, k.keys[number_slot].y)
+            let top = if k.number_split.is_some() {
+                k.keys.iter().map(|r| r.y).fold(f32::MAX, f32::min)
+            } else {
+                k.keys[number_slot].y
+            };
+            SECTION_GAP.mul_add(-scale, top)
         });
         // The margin is measured to what is seen: the keyboard's bottom edge is `pad_y` above
         // the bottom of the surface, so the tape's first line must put its topmost ink (a
@@ -586,7 +592,15 @@ impl Renderer {
                 .enumerate()
                 .filter_map(|(slot, r)| {
                     if slot == number_slot {
-                        return rounded_rect(*r, soft, soft);
+                        // Over half of a standard key (`"#": SplitKey(..)`), shaped like an
+                        // extra key there: square where it meets the other half
+                        return match k.number_split {
+                            Some((over, half)) => {
+                                let (top, bottom) = half_radii(over, half, soft);
+                                rounded_rect(*r, top, bottom)
+                            }
+                            None => rounded_rect(*r, soft, soft),
+                        };
                     }
                     let (top, bottom) = pad_radii(k, slot);
                     rounded_rect(*r, top, bottom)
@@ -613,18 +627,10 @@ impl Renderer {
                 .filter_map(|((r, split), &column)| match split {
                     // A tall key of its own, shaped like `*`: soft on top, round at the bottom
                     None if column => rounded_rect(*r, soft, f32::MAX),
-                    // The top half of a key: soft on top, square where it meets the bottom half
-                    Some((_, Half::Top)) => rounded_rect(*r, soft, 0.0),
-                    // The bottom half keeps its slot's round end
-                    Some((slot, Half::Bottom)) => rounded_rect(
-                        *r,
-                        0.0,
-                        if has_square_bottom(*slot) {
-                            0.0
-                        } else {
-                            f32::MAX
-                        },
-                    ),
+                    Some((slot, half)) => {
+                        let (top, bottom) = half_radii(*slot, *half, soft);
+                        rounded_rect(*r, top, bottom)
+                    }
                     None => rounded_rect(*r, soft, soft),
                 })
                 .collect()
@@ -1572,6 +1578,23 @@ impl Renderer {
         self.stroke_run_split(stroke, None)
     }
 
+    /// The tape underline group of a standard slot: its own, or for the number key drawn over
+    /// half of a standard key (`"#": SplitKey(..)`) with none of its own, that key's group.
+    fn slot_pair(&self, slot: usize) -> Option<u32> {
+        self.layout.key_group(slot).or_else(|| {
+            let (over, _) = self
+                .keyboard
+                .as_ref()?
+                .number_split
+                .filter(|_| slot == self.layout.number_slot())?;
+            Some(
+                self.layout
+                    .key_group(over)
+                    .unwrap_or(SPLIT_GROUP_BASE + over as u32),
+            )
+        })
+    }
+
     /// [`Self::stroke_run`] for a stroke whose hands split as `split` says (see
     /// [`crate::steno::notation::Split`]). With a theory notation the stroke is its written
     /// pieces: each piece in the colour of its first key, a piece standing for several keys
@@ -1635,7 +1658,7 @@ impl Renderer {
             run.push(RunKey {
                 ch: Keyboard::label(&self.layout, slot),
                 color: self.theme.accent(Keyboard::group(slot)),
-                pair: self.layout.key_group(slot),
+                pair: self.slot_pair(slot),
                 whole: false,
             });
         }
@@ -1673,7 +1696,7 @@ impl Renderer {
             let pair = if several {
                 Some(PIECE_GROUP_BASE + n as u32)
             } else {
-                self.layout.key_group(slot)
+                self.slot_pair(slot)
             };
             run.extend(piece.text.chars().map(|ch| RunKey {
                 ch,
@@ -2152,15 +2175,33 @@ fn pad_radii(k: &Keyboard, slot: usize) -> (f32, f32) {
         .splits
         .iter()
         .flatten()
+        .chain(&k.number_split)
         .find(|(idx, _)| *idx == slot)
         .map(|(_, half)| *half);
-    // The extra key took one half, so this slot is the other one
+    // An extra key or the number key took one half, so this slot is the other one
     let square_top = has_square_top(slot) || taken == Some(Half::Top);
     let square_bottom = has_square_bottom(slot) || taken == Some(Half::Bottom);
     (
         if square_top { 0.0 } else { soft },
         if square_bottom { 0.0 } else { f32::MAX },
     )
+}
+
+/// The top and bottom corner radii of a key drawn over `half` of `slot` (an extra key's
+/// `SplitKey`, or the number key's): the top half soft on top and square where it meets the
+/// bottom half; the bottom half square on top, keeping its slot's own end.
+const fn half_radii(slot: usize, half: Half, soft: f32) -> (f32, f32) {
+    match half {
+        Half::Top => (soft, 0.0),
+        Half::Bottom => (
+            0.0,
+            if has_square_bottom(slot) {
+                0.0
+            } else {
+                f32::MAX
+            },
+        ),
+    }
 }
 
 /// The fused shape of a group of keys drawn as one, or `None` when its keys cannot be joined.
@@ -4051,6 +4092,140 @@ mod tests {
             0,
             "S- bottom is a round end"
         );
+    }
+
+    fn number_on_s_config() -> OverlayConfig {
+        use crate::config::OverlayPlacement;
+        let mut config = OverlayConfig::default();
+        config.overlay_overrides.insert(
+            "#".to_string(),
+            OverlayPlacement::SplitKey {
+                slot: "S-".to_string(),
+                half: Half::Top,
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn the_number_key_over_s_is_shaped_like_the_top_half_of_a_split_key() {
+        let mut renderer = Renderer::new(&number_on_s_config(), 1, 900).unwrap();
+        let (w, h) = renderer.size();
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        renderer.draw(&OverlaySnapshot::default(), &mut pixmap.as_mut());
+        let kb = renderer.keyboard.as_ref().unwrap();
+        let (number, s) = (kb.keys[22], kb.keys[0]);
+        let alpha_at = |x: f32, y: f32| pixmap.pixel(x as u32, y as u32).unwrap().alpha();
+        // Square where the halves meet, softened on top, S-'s round end kept
+        assert!(
+            alpha_at(number.x + 1.0, number.bottom() - 1.0) > 0,
+            "# bottom"
+        );
+        assert!(alpha_at(s.x + 1.0, s.y + 1.0) > 0, "S- top");
+        assert!(
+            alpha_at(number.x + 1.0, number.y) < 128,
+            "# top is softened"
+        );
+        assert_eq!(alpha_at(s.x + 1.0, s.bottom() - 3.0), 0, "S- bottom");
+        // The tape ends above the top row, as it ends above the bar without the override
+        assert!(renderer.tape_bottom < number.y);
+    }
+
+    #[test]
+    fn the_number_key_over_s_lights_for_the_number_bit_alone() {
+        let mut renderer = Renderer::new(&number_on_s_config(), 1, 900).unwrap();
+        let (w, h) = renderer.size();
+        let kb = renderer.keyboard.clone().unwrap();
+        let (number, s) = (kb.keys[22], kb.keys[0]);
+        let draw = |renderer: &mut Renderer, held: u32| {
+            let mut pixmap = Pixmap::new(w, h).unwrap();
+            let snapshot = OverlaySnapshot {
+                held,
+                ..OverlaySnapshot::default()
+            };
+            renderer.draw(&snapshot, &mut pixmap.as_mut());
+            pixmap
+        };
+        let rest = draw(&mut renderer, 0);
+        let number_held = draw(&mut renderer, 1 << 22);
+        let s_held = draw(&mut renderer, 1);
+        // A spot inside each key clear of its letter: its left edge, half way down
+        let at = |pixmap: &Pixmap, r: Rect| {
+            pixmap
+                .pixel((r.x + 3.0) as u32, (r.y + r.h / 2.0) as u32)
+                .unwrap()
+        };
+        assert_ne!(at(&number_held, number), at(&rest, number), "# lights");
+        assert_eq!(at(&number_held, s), at(&rest, s), "S- stays dark");
+        assert_ne!(at(&s_held, s), at(&rest, s), "S- lights");
+        assert_eq!(at(&s_held, number), at(&rest, number), "# stays dark");
+    }
+
+    #[test]
+    fn the_number_key_over_s_is_underlined_with_s_unless_grouped_itself() {
+        let renderer = Renderer::new(&number_on_s_config(), 1, 900).unwrap();
+        let g = groups_of(&renderer, "#ST");
+        assert_eq!(g[0].0, '#');
+        assert_eq!(g[0].1, g[1].1, "{g:?}");
+        assert!(g[0].1.is_some());
+        // Without the override the number key is in no group
+        let plain = Renderer::new(&OverlayConfig::default(), 1, 900).unwrap();
+        assert_eq!(groups_of(&plain, "#ST")[0].1, None);
+        // A group of its own wins
+        let mut config = number_on_s_config();
+        config.key_groups.insert("#".to_string(), 77);
+        let grouped = Renderer::new(&config, 1, 900).unwrap();
+        assert_eq!(groups_of(&grouped, "#ST")[0].1, Some(77));
+    }
+
+    #[test]
+    fn the_number_key_over_s_leaves_the_default_merges_without_problems() {
+        let config = number_on_s_config();
+        assert_eq!(
+            merge::problems(&config, &Layout::plover()),
+            Vec::<String>::new()
+        );
+        let mut renderer = Renderer::new(&config, 1, 900).unwrap();
+        let (w, h) = renderer.size();
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        // Every key at once, the number key and the merges with S- among them
+        let snapshot = OverlaySnapshot {
+            held: (1 << 23) - 1,
+            ..OverlaySnapshot::default()
+        };
+        renderer.draw(&snapshot, &mut pixmap.as_mut());
+    }
+
+    /// Writes the diagram with `#` over the top half of `S-` and a join column before the star,
+    /// with `#S` held: `OVERLAY_PREVIEW=/tmp/lyk cargo test preview_number_on_s -- --ignored`
+    /// writes `/tmp/lyk_number_on_s.ppm`.
+    #[test]
+    #[ignore = "writes an image for eyeballing"]
+    fn preview_number_on_s() {
+        use crate::config::OverlayPlacement;
+        let base = std::env::var("OVERLAY_PREVIEW").expect("set OVERLAY_PREVIEW");
+        let mut config = number_on_s_config();
+        config.overlay_overrides.insert(
+            "+".to_string(),
+            OverlayPlacement::ColumnBefore("*".to_string()),
+        );
+        let layout = test_layout_with_join();
+        let mut renderer = Renderer::with_layout(&config, 1, 600, layout.clone()).unwrap();
+        let (w, h) = renderer.size();
+        let snapshot = OverlaySnapshot {
+            layer: Some("steno".into()),
+            held: layout.parse_stroke("#S").unwrap(),
+            ..OverlaySnapshot::default()
+        };
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        renderer.draw(&snapshot, &mut pixmap.as_mut());
+        let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+        for px in pixmap.data().as_chunks::<4>().0 {
+            for c in &px[..3] {
+                out.push(c + (60 * (255 - u32::from(px[3])) / 255) as u8);
+            }
+        }
+        std::fs::write(format!("{base}_number_on_s.ppm"), out).unwrap();
     }
 
     #[test]

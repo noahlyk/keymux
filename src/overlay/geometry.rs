@@ -100,6 +100,10 @@ pub struct Keyboard {
     /// For each of `extra`, whether it is a tall key in a column of its own (`ColumnBefore`,
     /// `ColumnAfter`), drawn like `*`: soft on top, round at the bottom.
     pub columns: Vec<bool>,
+    /// Where the number key is drawn when `overlay_overrides` puts it over half of a standard
+    /// key (`"#": SplitKey(..)`): that key's slot and the half the number key took. `None` is
+    /// the default full-width bar above the keys.
+    pub number_split: Option<(usize, Half)>,
     /// Width and height of the whole keyboard
     pub size: (f32, f32),
 }
@@ -166,6 +170,24 @@ impl Keyboard {
         // reassigned onto an existing key (`SplitKey`) or given a column needs no space of its own.
         let needs_badge_row =
             (0..extra_keys.len()).any(|i| resolved_slot(i).is_none() && column_edge(i).is_none());
+        // The number key over half of a standard finger, thumb or star key instead of the bar
+        // (`"#": SplitKey(..)`): no bar row then. Not over a key an extra key already split,
+        // which has no half left to give, nor while an extra key is split over the bar itself;
+        // those draw the bar as before.
+        let number_slot = PLACES.len() - 1;
+        let number_split = layout
+            .key_at(number_slot)
+            .and_then(|k| overlay_overrides.get(&k.char.to_string()))
+            .and_then(|placement| match placement {
+                OverlayPlacement::SplitKey { slot, half } => layout
+                    .slot_by_name(slot)
+                    .filter(|&idx| idx < number_slot)
+                    .filter(|&idx| {
+                        (0..extra_keys.len()).all(|i| !matches!(resolved_slot(i), Some(s) if s == idx || s == number_slot))
+                    })
+                    .map(|idx| (idx, *half)),
+                _ => None,
+            });
 
         let unit = width / GAP.mul_add(columns - 1.0, columns);
         let gap = unit * GAP;
@@ -178,7 +200,11 @@ impl Keyboard {
         } else {
             y
         };
-        let top = unit.mul_add(NUMBER_BAR, number_y) + gap;
+        let top = if number_split.is_some() {
+            number_y
+        } else {
+            unit.mul_add(NUMBER_BAR, number_y) + gap
+        };
         let pair_gap = (gap * PAIR_GAP).max(MIN_PAIR_GAP);
         let bottom = top + key_h + pair_gap;
         let thumb = unit.mul_add(THUMB_DROP, bottom + key_h + gap);
@@ -249,6 +275,10 @@ impl Keyboard {
                 keys[idx] = half_of(keys[idx], half.opposite(), pair_gap);
             }
         }
+        if let Some((idx, half)) = number_split {
+            keys[number_slot] = half_of(keys[idx], half, pair_gap);
+            keys[idx] = half_of(keys[idx], half.opposite(), pair_gap);
+        }
         let splits = (0..extra_keys.len())
             .map(|i| {
                 let OverlayPlacement::SplitKey { half, .. } = placement(i) else {
@@ -266,6 +296,7 @@ impl Keyboard {
             extra,
             splits,
             columns: tall,
+            number_split,
             size: (width, height),
         }
     }
@@ -692,5 +723,147 @@ mod tests {
         let keyboard = Keyboard::new(0.0, 0.0, 250.0, &layout, &overrides);
         let badge = keyboard.extra[0];
         assert!(badge.bottom() <= keyboard.keys[22].y + 0.01, "{badge:?}");
+    }
+
+    fn number_on(slot: &str, half: Half) -> HashMap<String, OverlayPlacement> {
+        HashMap::from([(
+            "#".to_string(),
+            OverlayPlacement::SplitKey {
+                slot: slot.to_string(),
+                half,
+            },
+        )])
+    }
+
+    #[test]
+    fn the_number_key_split_over_s_takes_its_top_half_and_drops_the_bar() {
+        let layout = Layout::plover();
+        let plain = Keyboard::new(10.0, 20.0, 250.0, &layout, &HashMap::new());
+        let keyboard = Keyboard::new(10.0, 20.0, 250.0, &layout, &number_on("S-", Half::Top));
+        let (number, s, t, k, star) = (
+            keyboard.keys[22],
+            keyboard.keys[0],
+            keyboard.keys[1],
+            keyboard.keys[2],
+            keyboard.keys[9],
+        );
+        assert_eq!(keyboard.number_split, Some((0, Half::Top)));
+        assert_eq!(plain.number_split, None);
+        // `#` is the top half of S-'s column: as wide as S-, level with T-, the top row
+        assert!((number.x - s.x).abs() < 0.01 && (number.w - s.w).abs() < 0.01);
+        assert!((number.y - t.y).abs() < 0.01 && (number.h - t.h).abs() < 0.01);
+        // S- is the bottom half, level with K-, its own bottom where it was
+        assert!(
+            (s.y - k.y).abs() < 0.01 && (s.h - k.h).abs() < 0.01,
+            "{s:?} {k:?}"
+        );
+        assert!((s.bottom() - star.bottom()).abs() < 0.01);
+        assert!(!overlaps(&number, &s));
+        // No bar row: the top row starts at the top of the panel, the keyboard is shorter by
+        // the bar and its gap, and the keys are as wide as before
+        assert!((t.y - 20.0).abs() < 0.01, "{t:?}");
+        let bar_and_gap = plain.keys[1].y - plain.keys[22].y;
+        assert!(
+            (plain.size.1 - keyboard.size.1 - bar_and_gap).abs() < 0.01,
+            "{:?} {:?}",
+            plain.size,
+            keyboard.size
+        );
+        assert!((t.w - plain.keys[1].w).abs() < 0.01);
+        // Nothing overlaps, and nothing else moved but up by the bar
+        for (i, a) in keyboard.keys.iter().enumerate() {
+            for (j, b) in keyboard.keys.iter().enumerate().skip(i + 1) {
+                assert!(!overlaps(a, b), "slots {i} and {j} overlap");
+            }
+        }
+        for slot in 1..22 {
+            let (before, after) = (plain.keys[slot], keyboard.keys[slot]);
+            assert!((before.x - after.x).abs() < 0.01, "slot {slot}");
+            assert!(
+                (before.y - bar_and_gap - after.y).abs() < 0.01,
+                "slot {slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_number_key_on_the_bottom_half_leaves_the_slot_the_top_half() {
+        let keyboard = kb_with(&Layout::plover(), &number_on("S-", Half::Bottom));
+        let (number, s, k) = (keyboard.keys[22], keyboard.keys[0], keyboard.keys[2]);
+        assert!((number.y - k.y).abs() < 0.01 && (number.h - k.h).abs() < 0.01);
+        assert!((s.y - keyboard.keys[1].y).abs() < 0.01);
+        assert!(!overlaps(&number, &s));
+    }
+
+    fn kb_with(layout: &Layout, overrides: &HashMap<String, OverlayPlacement>) -> Keyboard {
+        Keyboard::new(0.0, 0.0, 250.0, layout, overrides)
+    }
+
+    #[test]
+    fn the_number_key_on_no_finger_key_stays_the_bar() {
+        let layout = layout_with_join();
+        let plain = kb_with(&layout, &HashMap::new());
+        for slot in ["#", "+", "NOPE"] {
+            let keyboard = kb_with(&layout, &number_on(slot, Half::Top));
+            assert_eq!(keyboard.keys, plain.keys, "{slot}");
+            assert_eq!(keyboard.number_split, None, "{slot}");
+        }
+        for placement in [
+            OverlayPlacement::Badge,
+            OverlayPlacement::ColumnBefore("*".to_string()),
+        ] {
+            let overrides = HashMap::from([("#".to_string(), placement)]);
+            assert_eq!(kb_with(&layout, &overrides).keys, plain.keys);
+        }
+    }
+
+    #[test]
+    fn the_number_key_does_not_take_a_key_an_extra_key_already_split() {
+        let layout = layout_with_join();
+        for (extra_slot, half) in [("S-", Half::Bottom), ("#", Half::Top)] {
+            let mut overrides = number_on("S-", Half::Top);
+            overrides.insert(
+                "+".to_string(),
+                OverlayPlacement::SplitKey {
+                    slot: extra_slot.to_string(),
+                    half,
+                },
+            );
+            let keyboard = kb_with(&layout, &overrides);
+            assert_eq!(keyboard.number_split, None, "{extra_slot}");
+            let only_extra = kb_with(
+                &layout,
+                &HashMap::from([("+".to_string(), overrides["+"].clone())]),
+            );
+            assert_eq!(keyboard.keys, only_extra.keys, "{extra_slot}");
+        }
+    }
+
+    #[test]
+    fn the_number_key_over_s_and_a_join_column_before_the_star_share_one_keyboard() {
+        let layout = layout_with_join();
+        let mut overrides = column_before("*");
+        overrides.extend(number_on("S-", Half::Top));
+        let keyboard = kb_with(&layout, &overrides);
+        let column_only = kb_with(&layout, &column_before("*"));
+        let (number, s, join, star) = (
+            keyboard.keys[22],
+            keyboard.keys[0],
+            keyboard.extra[0],
+            keyboard.keys[9],
+        );
+        assert_eq!(keyboard.number_split, Some((0, Half::Top)));
+        assert_eq!(keyboard.columns, vec![true]);
+        // The join column is still between the left hand and the star, as tall as the star
+        let step = step_of(&keyboard);
+        assert!((star.x - join.x - step).abs() < 0.01);
+        assert!((join.y - star.y).abs() < 0.01 && (join.h - star.h).abs() < 0.01);
+        // `#` over the top half of S-, with the top row at the top of the panel
+        assert!((number.x - s.x).abs() < 0.01 && number.bottom() < s.y);
+        assert!((number.y - 0.0).abs() < 0.01 && (star.y - 0.0).abs() < 0.01);
+        assert!(keyboard.size.1 < column_only.size.1);
+        for (i, key) in keyboard.keys.iter().enumerate() {
+            assert!(!overlaps(&join, key), "slot {i}");
+        }
     }
 }

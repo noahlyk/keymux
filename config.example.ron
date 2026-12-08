@@ -585,7 +585,9 @@
     //     // Where an extra key is drawn, by its character; left out it is a badge above the
     //     // keyboard. SplitKey(slot: "S-", half: Top) draws it over half of a standard key;
     //     // ColumnBefore("*") / ColumnAfter("*") give it its own tall key in a new column just
-    //     // left / right of that key's column (the diagram grows one column wider).
+    //     // left / right of that key's column (the diagram grows one column wider). The number
+    //     // key takes SplitKey too: "#": SplitKey(slot: "S-", half: Top) draws # over the top
+    //     // half of S- instead of as the bar above the keys.
     //     overlay_overrides: {},  // { "+": ColumnBefore("*") }
     //     key_groups: {},     // { "S-": 20, "T-": 20, "K-": 20 } makes S T K a trio
     //     extra_colors: {},   // an extra key's colour by character: Left, Vowel, Right, Misc (default)
