@@ -808,6 +808,7 @@ impl Renderer {
             LookupMode::Stroke => ("ENGINE RESOLVER", self.theme.right),
             LookupMode::Phrase => ("TRANSLATOR", self.theme.misc),
             LookupMode::Word => ("LOOKUP", self.theme.vowel),
+            LookupMode::Add => ("ADD", self.theme.misc),
         };
         draw_text_clipped(
             pixmap,
@@ -4840,6 +4841,48 @@ mod tests {
         assert!(glyphs.measure(tail) <= 120.0);
         // Nothing fits: no panic, and no endless loop
         assert_eq!(tail_that_fits(&mut glyphs, "wide", 0.0), "");
+    }
+
+    /// `OVERLAY_PREVIEW=/tmp/add.ppm cargo test preview_add -- --ignored`
+    #[test]
+    #[ignore = "writes an image for eyeballing"]
+    fn preview_add() {
+        use crate::steno::overlay::LookupRow;
+        let path = std::env::var("OVERLAY_PREVIEW").expect("set OVERLAY_PREVIEW");
+        let mut renderer = Renderer::new(&OverlayConfig::default(), 1, 1080).unwrap();
+        let (w, h) = renderer.size();
+        let row = |text: &str, outline: &str| LookupRow {
+            text: text.into(),
+            outline: outline.into(),
+        };
+        let snapshot = OverlaySnapshot {
+            layer: Some("steno".into()),
+            lookup: Some(LookupView {
+                query: "types vias_".into(),
+                rows: vec![
+                    row("taken: vase", "SRAUZ"),
+                    row("keep theory", ""),
+                    row("from via", "SRAU*Z"),
+                    row("from via", "SRAU/SRAUZ"),
+                    row("Tab · Enter · Esc", ""),
+                ],
+                hint: crate::steno::layout::parse_stroke("SRAUZ").unwrap(),
+                strokes: Vec::new(),
+                mode: LookupMode::Add,
+            }),
+            ..OverlaySnapshot::default()
+        };
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        renderer.draw(&snapshot, &mut pixmap.as_mut());
+        let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+        for (i, px) in pixmap.data().as_chunks::<4>().0.iter().enumerate() {
+            let (row, col) = (i as u32 / w, i as u32 % w);
+            let backdrop = [70 + row * 50 / h, 60 + col * 40 / w, 100 + row * 60 / h];
+            for (c, back) in px[..3].iter().zip(backdrop) {
+                out.push(c + (back * (255 - u32::from(px[3])) / 255) as u8);
+            }
+        }
+        std::fs::write(path, out).unwrap();
     }
 
     /// Writes a frame with a lookup open, to look at it:

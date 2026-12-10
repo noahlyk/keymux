@@ -65,6 +65,7 @@ pub const NAMES: [&str; 4] = ["overlay", "tape", "keyboard", "lookup"];
 pub fn is_in(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("{:lookup}")
+        || lower.contains("{:add_translation}")
         || NAMES
             .iter()
             .any(|name| lower.contains(&format!("{{:{name}:")))

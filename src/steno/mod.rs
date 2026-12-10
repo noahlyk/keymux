@@ -7,6 +7,7 @@
 //! formats are ports of Plover's own, checked against it (see `tools/plover-golden`).
 
 pub mod action;
+pub mod add_prompt;
 pub mod answer;
 pub mod chord;
 pub mod commands;

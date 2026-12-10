@@ -7,6 +7,7 @@
 //! word, best first, and lights the first stroke of the best one on its keyboard. Esc or Enter
 //! closes it.
 
+use super::add_prompt::AddForm;
 use super::commands::proper_outlines_in;
 use super::layout::Layout;
 use super::notation::Notation;
@@ -32,8 +33,14 @@ const MIN_PREFIX: usize = 2;
 pub enum LookupKey {
     Char(char),
     Backspace,
-    /// Esc or Enter: close the lookup
+    /// Esc: close the lookup
     Close,
+    /// Enter: close the lookup, or save an add form
+    Enter,
+    /// Tab, Up, Down: move around an add form
+    Next,
+    Up,
+    Down,
     /// Any other key does nothing, and is still swallowed
     Ignore,
 }
@@ -81,7 +88,11 @@ impl LookupInput {
             return None;
         }
         match key {
-            KeyCode::KC_ESC | KeyCode::KC_ENT => Some(LookupKey::Close),
+            KeyCode::KC_ESC => Some(LookupKey::Close),
+            KeyCode::KC_ENT => Some(LookupKey::Enter),
+            KeyCode::KC_TAB => Some(LookupKey::Next),
+            KeyCode::KC_UP => Some(LookupKey::Up),
+            KeyCode::KC_DOWN => Some(LookupKey::Down),
             KeyCode::KC_BSPC => Some(LookupKey::Backspace),
             KeyCode::KC_CAPS => {
                 self.caps = !self.caps;
@@ -118,6 +129,8 @@ impl LookupInput {
 pub struct Lookup {
     query: String,
     notation: Notation,
+    /// Set when the window is defining a translation instead of looking one up
+    add: Option<AddForm>,
 }
 
 impl Default for Lookup {
@@ -139,7 +152,53 @@ impl Lookup {
         Self {
             query: String::new(),
             notation,
+            add: None,
         }
+    }
+
+    /// An empty add form.
+    #[must_use]
+    pub fn adding(notation: Notation, form: AddForm) -> Self {
+        Self {
+            add: Some(form),
+            ..Self::with_notation(notation)
+        }
+    }
+
+    /// The add form, when this is one.
+    pub const fn form(&mut self) -> Option<&mut AddForm> {
+        self.add.as_mut()
+    }
+
+    /// The form's outline as strokes, when it reads as one.
+    #[must_use]
+    pub fn form_strokes(&self) -> Option<Vec<u32>> {
+        let outline = self.add.as_ref()?.outline();
+        match reverse::classify_in(&self.notation, outline) {
+            Query::Stroke(strokes) if !outline.is_empty() => Some(strokes),
+            _ => None,
+        }
+    }
+
+    /// `strokes` in Plover notation, as a dictionary key.
+    #[must_use]
+    pub fn key_of(&self, strokes: &[u32]) -> String {
+        self.layout().render_strokes(strokes)
+    }
+
+    /// What `strokes` type today, `None` when nothing but their own notation.
+    #[must_use]
+    pub fn typed_by(&self, base: &Translator, strokes: &[u32]) -> Option<String> {
+        let mut probe = base.clone();
+        for &bits in strokes {
+            probe.stroke(bits);
+        }
+        let text = probe.text().trim().to_string();
+        let untranslated = text
+            .split_whitespace()
+            .map(|word| self.layout().parse_stroke(word))
+            .eq(strokes.iter().map(|&bits| Some(bits)));
+        (!text.is_empty() && !untranslated).then_some(text)
     }
 
     const fn layout(&self) -> &Layout {
@@ -148,13 +207,17 @@ impl Lookup {
 
     /// Apply a key. Returns `false` when the lookup should close.
     pub fn apply(&mut self, key: LookupKey) -> bool {
+        if let Some(form) = &mut self.add {
+            form.apply(key);
+            return key != LookupKey::Close;
+        }
         match key {
             LookupKey::Char(c) => self.query.push(c),
             LookupKey::Backspace => {
                 self.query.pop();
             }
-            LookupKey::Close => return false,
-            LookupKey::Ignore => {}
+            LookupKey::Close | LookupKey::Enter => return false,
+            LookupKey::Next | LookupKey::Up | LookupKey::Down | LookupKey::Ignore => {}
         }
         true
     }
@@ -179,6 +242,9 @@ impl Lookup {
 
     /// What the overlay shows before the search has found anything: the query, no rows.
     fn blank(&self) -> LookupView {
+        if let Some(form) = &self.add {
+            return form.view(None, None);
+        }
         LookupView {
             query: self.query.clone(),
             rows: Vec::new(),
@@ -191,6 +257,16 @@ impl Lookup {
     /// Like [`Self::view`], giving up (`None`) as soon as `cancelled` says so: it is asked
     /// between the steps of the search, so a search for text that has since changed stops early.
     fn view_unless(&self, base: &Translator, cancelled: &dyn Fn() -> bool) -> Option<LookupView> {
+        if let Some(form) = &self.add {
+            form.find_suggestions();
+            if cancelled() {
+                return None;
+            }
+            let strokes = self.form_strokes();
+            let now = strokes.as_ref().and_then(|s| self.typed_by(base, s));
+            let typed = strokes.map(|s| (self.key_of(&s), s));
+            return Some(form.view(typed, now.as_deref()));
+        }
         let query = self.query.trim();
         if query.is_empty() {
             return Some(self.blank());
@@ -309,6 +385,7 @@ impl LookupSearch {
         let query = Lookup {
             query: lookup.query.clone(),
             notation: lookup.notation.clone(),
+            add: lookup.add.clone(),
         };
         let _ = self.jobs.send(Job {
             generation,
@@ -967,14 +1044,14 @@ mod tests {
         input.key(KeyCode::KC_RSFT, false);
         input.key(KeyCode::KC_CAPS, true);
         assert_eq!(press(&mut input, KeyCode::KC_A), Some(LookupKey::Char('A')));
-        // F-keys, arrows and Tab do nothing; a shortcut isn't text; Esc and Enter close
+        // F-keys do nothing; Tab and the arrows move around an add form; a shortcut isn't text
         assert_eq!(press(&mut input, KeyCode::KC_F1), Some(LookupKey::Ignore));
-        assert_eq!(press(&mut input, KeyCode::KC_TAB), Some(LookupKey::Ignore));
+        assert_eq!(press(&mut input, KeyCode::KC_TAB), Some(LookupKey::Next));
         input.key(KeyCode::KC_LCTL, true);
         assert_eq!(press(&mut input, KeyCode::KC_A), Some(LookupKey::Ignore));
         input.key(KeyCode::KC_LCTL, false);
         assert_eq!(press(&mut input, KeyCode::KC_ESC), Some(LookupKey::Close));
-        assert_eq!(press(&mut input, KeyCode::KC_ENT), Some(LookupKey::Close));
+        assert_eq!(press(&mut input, KeyCode::KC_ENT), Some(LookupKey::Enter));
         assert_eq!(
             press(&mut input, KeyCode::KC_BSPC),
             Some(LookupKey::Backspace)

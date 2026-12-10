@@ -94,6 +94,34 @@ pub(crate) fn run_as_user(cmd: &str, config_dir: &Path, uid: Option<u32>) -> Res
         )
 }
 
+/// Like [`run_as_user`], but with `env` set, waiting, and giving back what it printed. An error
+/// is the last line it wrote to stderr.
+pub(crate) fn output_as_user(
+    cmd: &str,
+    config_dir: &Path,
+    uid: Option<u32>,
+    env: &[(&str, &str)],
+) -> Result<String, String> {
+    let user = uid
+        .filter(|uid| *uid != 0)
+        .and_then(user_info)
+        .filter(|(name, _)| name != "root")
+        .ok_or("no non-root user to run it as")?;
+    let (_, mut command) = prepared(cmd, config_dir, Some(&user));
+    let output = command
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr.lines().rev().find(|l| !l.trim().is_empty());
+    Err(line.map_or_else(|| output.status.to_string(), str::to_string))
+}
+
 pub fn emit_cmd(cmd: &str, ctx: &HandleContext<'_>) -> (EmitResult, Option<HeldAction>) {
     let cmd = cmd.to_string();
     let config_dir = ctx.config_dir.to_path_buf();

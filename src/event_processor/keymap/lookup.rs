@@ -86,7 +86,12 @@ impl KeymapProcessor {
             return Some(ProcessResult::None);
         }
 
-        if matches!(keycode, KeyCode::KC_ESC | KeyCode::KC_ENT) {
+        // Enter saves an add form, which closes itself; anywhere else it closes the lookup
+        let adding = self
+            .steno_engines
+            .get_mut(&layer)
+            .is_some_and(|engine| engine.adding());
+        if keycode == KeyCode::KC_ESC || (keycode == KeyCode::KC_ENT && !adding) {
             self.close_lookup(&layer);
             // Swallowed on release too, so it can't leak a stray key event
             self.held_keys.insert(keycode, HeldAction::SwallowedBySteno);

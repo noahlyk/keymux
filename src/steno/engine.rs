@@ -1,6 +1,7 @@
 //! One steno layer's runtime state: which physical keys are stroke keys, the
 //! chord in progress, and the translator that turns strokes into text.
 
+use super::add_prompt::AddForm;
 use super::chord::ChordState;
 use super::dict::Dictionary;
 use super::journal::{MachineId, SharedHistory};
@@ -366,6 +367,10 @@ impl StenoEngine {
     /// A key came out of the layers during an open lookup. It types into the query, edits it,
     /// or closes the lookup, and updates the overlay.
     pub fn lookup_input(&mut self, key: LookupKey) {
+        if key == LookupKey::Enter && self.adding() {
+            self.save_added();
+            return;
+        }
         let Some(lookup) = self.lookup.as_mut() else {
             return;
         };
@@ -374,6 +379,46 @@ impl StenoEngine {
         } else {
             self.close_lookup();
         }
+    }
+
+    /// Whether the open window is defining a translation.
+    pub fn adding(&mut self) -> bool {
+        self.lookup.as_mut().is_some_and(|l| l.form().is_some())
+    }
+
+    /// `Enter` on an add form: save it and close, or stay open when it is not complete or would
+    /// replace something (the next `Enter` does).
+    fn save_added(&mut self) {
+        let base = self.translator.fresh();
+        let Some(lookup) = self.lookup.as_mut() else {
+            return;
+        };
+        let strokes = lookup.form_strokes();
+        let key = strokes.as_ref().map(|s| lookup.key_of(s));
+        let now = strokes.as_ref().and_then(|s| lookup.typed_by(&base, s));
+        let Some(form) = lookup.form() else {
+            return;
+        };
+        match key {
+            Some(key) if !form.text().is_empty() => {
+                let replaces = now.is_some_and(|now| now != form.text());
+                if !replaces || form.confirm() {
+                    form.save(key);
+                    self.close_lookup();
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.publish_lookup();
+    }
+
+    /// `{:add_translation}`: the window, empty.
+    fn open_add(&mut self) {
+        let form = AddForm::new(self.launcher.add_hooks());
+        self.lookup = Some(Lookup::adding(self.notation.clone(), form));
+        self.hub.set_keys(0, 0);
+        self.publish_lookup();
     }
 
     /// Close the lookup, if one is open.
@@ -1406,6 +1451,8 @@ impl StenoEngine {
             "deleted" => {}
             "lookup" if self.lookup.is_none() => self.open_lookup(),
             "lookup" => {}
+            "add_translation" if self.lookup.is_none() => self.open_add(),
+            "add_translation" => {}
             "normal" if args.trim().eq_ignore_ascii_case("next") => self.pass_next = true,
             "normal" => self.normal(),
             "surround" if super::meta::surround_once(args).is_some() => {
@@ -1434,7 +1481,7 @@ impl StenoEngine {
                 let (name, param) = args.split_once(':').unwrap_or((args, ""));
                 self.run_overlay_control(name, param);
             }
-            "add_translation" | "suggestions" | "configure" | "focus" | "quit" => {
+            "suggestions" | "configure" | "focus" | "quit" => {
                 tracing::info!(
                     "steno command `{name}` has no counterpart in keymux, so it does nothing"
                 );
@@ -2663,6 +2710,37 @@ mod tests {
 
     fn stroke_of(text: &str) -> u32 {
         Layout::plover().parse_stroke(text).unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)] // a command, not a format
+    fn the_add_stroke_opens_a_window_that_asks_before_replacing() {
+        let (mut engine, hub) = engine_with_hub(r#"{"PHRUD": "{:add_translation}", "KAT": "cat"}"#);
+        engine.translate(stroke_of("PHRUD"), false);
+        assert!(engine.adding());
+        assert_eq!(
+            hub.snapshot().lookup.unwrap().mode,
+            super::super::overlay::LookupMode::Add
+        );
+        let type_in = |engine: &mut StenoEngine, text: &str| {
+            for c in text.chars() {
+                engine.lookup_input(LookupKey::Char(c));
+            }
+        };
+        // Nothing to save yet: it stays open
+        engine.lookup_input(LookupKey::Enter);
+        assert!(engine.adding());
+        type_in(&mut engine, "kat");
+        engine.lookup_input(LookupKey::Next);
+        type_in(&mut engine, "kit");
+        // `KAT` types "cat": the first Enter says so, the second saves
+        engine.lookup_input(LookupKey::Enter);
+        assert!(engine.adding());
+        let view = hub.snapshot().lookup.unwrap();
+        assert!(view.rows[0].text.contains("replaces"), "{view:?}");
+        engine.lookup_input(LookupKey::Enter);
+        assert!(!engine.lookup_active());
+        assert_eq!(hub.snapshot().lookup, None);
     }
 
     #[test]

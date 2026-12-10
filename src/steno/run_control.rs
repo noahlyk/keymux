@@ -271,6 +271,14 @@ impl Trust {
 pub trait Runner: Send + Sync {
     /// Start `command` (`~` expanded, through a shell when it needs one) and return at once.
     fn run(&self, command: &str);
+
+    /// Run `command` with `env` set, wait, and return what it printed.
+    ///
+    /// # Errors
+    /// When it can't be run or exits with a failure.
+    fn output(&self, command: &str, _env: &[(&str, &str)]) -> Result<String, String> {
+        Err(format!("this runner can't run `{command}` for its output"))
+    }
 }
 
 /// Runs commands as the user with id `uid`, as `CMD` does, each on a thread of its own. With no
@@ -281,6 +289,15 @@ pub struct UserRunner {
 }
 
 impl Runner for UserRunner {
+    fn output(&self, command: &str, env: &[(&str, &str)]) -> Result<String, String> {
+        crate::event_processor::actions::cmd::output_as_user(
+            command,
+            &self.config_dir,
+            self.uid,
+            env,
+        )
+    }
+
     fn run(&self, command: &str) {
         let (command, dir, uid) = (command.to_string(), self.config_dir.clone(), self.uid);
         std::thread::spawn(move || {
@@ -340,6 +357,16 @@ impl Launcher {
     #[cfg(test)]
     pub(crate) fn unknown_count(&self) -> usize {
         self.unknown.len()
+    }
+
+    /// The add form's optional commands (see [`super::add_prompt`]).
+    #[must_use]
+    pub fn add_hooks(&self) -> super::add_prompt::Hooks {
+        super::add_prompt::Hooks {
+            suggest: self.commands.get("steno_add_suggest").cloned(),
+            save: self.commands.get("steno_add_save").cloned(),
+            runner: Arc::clone(&self.runner),
+        }
     }
 
     /// `{:shell:CMD}`: the command line as written.

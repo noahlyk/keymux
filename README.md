@@ -767,7 +767,7 @@ seconds.
 | `untrusted_shell` | warning | An inline shell command (`{:shell:...}`) in a file that is not trusted: ignored. See [Running your own commands from steno](#running-your-own-commands-from-steno) |
 | `shell_command` | info | An inline shell command in a trusted file: it runs as the user |
 | `legacy_alias` | info | A legacy `{PLOVER:...}` spelling of a native command, with the native name as the suggestion (`legacy alias of {:engine:toggle}`). One finding per file, with the count and the first entry. See [Plover compatibility](#plover-compatibility) |
-| `legacy_no_effect` | info | A legacy command keymux has no counterpart for (`resume`, `add_translation`, `suggestions`, `configure`, `focus`, `quit`): `has no effect in keymux (legacy Plover command)`, so the entry can drop it. One finding per file, with the count |
+| `legacy_no_effect` | info | A legacy command keymux has no counterpart for (`resume`, `suggestions`, `configure`, `focus`, `quit`): `has no effect in keymux (legacy Plover command)`, so the entry can drop it. One finding per file, with the count |
 | `misplaced_meta` | warning | A history macro (`{:undo}`, `{:redo}`, `{:undo_or}`, ...) inside other text, where it does nothing; it works as an entry's whole text |
 | `duplicate_outline` | warning | The same outline twice in one file; the last wins |
 | `unreachable_outline` | warning | A multi-stroke outline holding a stroke whose entry is transparent (`{:transparent}`, `{:lookup}`, an overlay control): a transparent stroke never enters the history, so the outline can never match |
@@ -857,7 +857,8 @@ Outlines use Plover's notation, with number keys written as digits (`1-9`, `12K`
 | `{PLOVER:SHELL:cmd}` (the `plover-run-shell` plugin) | `{:shell:cmd}` | run a command line, from a trusted dictionary only |
 | `{plover:deleted}` | `{:deleted}` | an entry's whole value: hide the outline in every later dictionary |
 | `{PLOVER:SET_CONFIG:'start_attached':True}` | none | sets how a session starts (`start_attached`, `start_capitalized`, `space_placement`); legacy only |
-| `{PLOVER:RESUME}`, `ADD_TRANSLATION`, `SUGGESTIONS`, `CONFIGURE`, `FOCUS`, `QUIT` | none | open or control Plover's windows: accepted, do nothing |
+| `{PLOVER:ADD_TRANSLATION}` | `{:add_translation}` | open the add window, see [Adding a translation on the fly](#adding-a-translation-on-the-fly) |
+| `{PLOVER:RESUME}`, `SUGGESTIONS`, `CONFIGURE`, `FOCUS`, `QUIT` | none | open or control Plover's windows: accepted, do nothing |
 
 `{:command:NAME}` is the generic form both spellings parse as (`{PLOVER:TOGGLE}` is `{:command:TOGGLE}`); the tape and overlay write native names, and `{:command:NAME}` for a command that has none.
 
@@ -1207,6 +1208,29 @@ difference below. Every command that takes a query (`lookup`, `keys`, `stroke`) 
   `lyk`, `plover` and `lapwing` columns side by side (and its own `keys (shared vocabulary only…)`
   totals); keymux has the one engine setup, so there is one `outline` column and one total.
 | `keymux steno tape` | Show what each recent stroke typed. `-f` keeps printing new strokes, `-n N` sets how many lines to start with. On a terminal, `-N` counts and what a later stroke took back are dimmed (and redrawn dimmed as you follow) |
+
+### Adding a translation on the fly
+
+An entry of `{:add_translation}` (Plover's `{PLOVER:ADD_TRANSLATION}` does the same) opens the add window in the overlay, so the overlay must be running. As in the lookup, every key goes through your layers and what comes out types into the window.
+
+| Key | What it does |
+|---|---|
+| letters | go into the field on the bottom line; the outline is upper-cased for you (`SRAUZ`, `KAT/TKOG`) |
+| `Tab` | next field: outline, text, and (with a save hook) where it is kept |
+| `Up` / `Down` | take a suggested outline |
+| `Enter` | save and close. On an outline that already types something, press it twice |
+| `Esc` | cancel |
+
+The row above it says whether the outline is free, and what it types now if not. Without a window, use `keymux steno add <stroke> <text>`.
+
+Another tool can plug in through two optional names in the config's `commands`. Both run as your user, and get what you typed only through environment variables:
+
+| Command | Gets | Does |
+|---|---|---|
+| `steno_add_suggest` | `KEYMUX_ADD_TEXT` | prints one `OUTLINE<TAB>note` line per suggestion |
+| `steno_add_save` | `KEYMUX_ADD_OUTLINE`, `KEYMUX_ADD_TEXT` | saves the entry and makes it live. A third field then offers `private`, which writes `00-user.json` instead |
+
+Without them the window saves to `00-user.json`.
 
 ### Running your own commands from steno
 

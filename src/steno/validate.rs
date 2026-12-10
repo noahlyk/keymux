@@ -1417,12 +1417,7 @@ mod tests {
 
     #[test]
     fn legacy_commands_with_no_counterpart_have_no_effect() {
-        for text in [
-            "{PLOVER:FOCUS}",
-            "{plover:quit}",
-            "{PLOVER:ADD_TRANSLATION}",
-            "{:command:resume}",
-        ] {
+        for text in ["{PLOVER:FOCUS}", "{plover:quit}", "{:command:resume}"] {
             let problem = one(text);
             assert_eq!(
                 (problem.kind, problem.severity),

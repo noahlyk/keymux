@@ -274,6 +274,7 @@ pub(crate) fn is_transparent_mapping(text: &str) -> bool {
     text.contains("{:transparent}")
         || text.trim().eq_ignore_ascii_case("{plover:lookup}")
         || text.trim().eq_ignore_ascii_case("{:lookup}")
+        || text.trim().eq_ignore_ascii_case("{:add_translation}")
         || super::overlay_control::is_in(text)
         || super::engine_control::is_transparent(text)
         || super::outline_control::is_in(text)

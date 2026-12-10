@@ -96,6 +96,8 @@ pub enum LookupMode {
     Stroke,
     /// A whole phrase (a query with a space in it), reverse-looked-up word by word
     Phrase,
+    /// Defining a translation (see [`crate::steno::add_prompt`])
+    Add,
 }
 
 /// The live lookup the overlay shows in place of the tape: what is being typed, and what it
