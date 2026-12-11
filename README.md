@@ -1295,7 +1295,7 @@ of but that are still part of the stroke are dimmer. Each finished stroke lands 
 with what it typed: the steno letters as one coloured run (a colour per hand, keys one finger
 plays together underlined, a `-` only where steno order needs it), and the word in larger
 white text. A stroke you hold down to repeat stays on one line with a count (`x12`) instead of filling the tape, in `keymux steno tape` too. **What was taken back is grey.** A stroke that takes characters back first shows the count as `-N` in grey (`-1 ies`), and the characters it took back are greyed where they were typed, on the earlier lines: an undo greys the whole word it took back, a suffix that drops a `y` greys just that `y` (` cit`*`y`*), and a plugin's reading of a whole run, or a late reading that replaces what its stroke typed (a line of its own with no stroke, under the line it greys), greys every line it reached back into. So the text in full colour is exactly what is on screen and grey is what was typed and then removed. A miss (`?`) goes grey once all it typed was taken back. **A plugin's reading is marked.** A line whose text a plugin read (`keymux steno tape` writes `plugin:NAME "reading"` after it), not a dictionary entry, is drawn with a marker before its text and in a colour of its own, so a guess can be told from an entry at a glance: `tape_read_marker` (default `"~"`; an empty string draws none) and `tape_read_color` (RGBA, default a pale blue `Some([150, 205, 235, 255])`; `None` keeps the usual colour). A late reading's own line carries it too. The flag travels on each tape line of the overlay stream (`TapeEntry::read`); the lookup panel lists dictionary results and has no such line. A key press (Enter, an arrow) or typing by hand on a plain layer is a wall: a later backspace is never put down to a line from before it, since the tape can't see what it did to the text. `keymux steno tape` dims the same things on a terminal (the file itself stays plain text). The tape runs up the screen by default (`tape_lines` caps it), set tight (about one text height per line), and stops as far below the top of the screen as the keyboard diagram is above the bottom (`margin_y`, 14 px, one setting for both; it is measured to the first line's ink, and if your screen leaves a bigger gap under the diagram, raise it), so the whole overlay has the same margin at both ends. Every line is at full strength except the last five at the top, which fade out to a faint oldest line (`tape_fade` is that line's strength, `tape_fade_lines` how many lines fade). There is no
-background by default, only the keys and text. The text is slightly transparent (`text_opacity`) on a soft dark shadow, unlit keys are mostly opaque dark glass pads, and every key has a thin dark rim so the diagram reads over light and dark windows alike; over a white window the light text is soft by design. Set `background` for a
+background by default, only the keys and text. The text is slightly transparent (`text_opacity`) on a soft dark shadow, unlit keys are see-through tinted glass pads (frosted where the compositor blurs behind them, see [Colours and frosted glass](#colours-and-frosted-glass)), and every key has a thin dark rim so the diagram reads over light and dark windows alike; over a white window the light text is soft by design. Set `background` for a
 panel if your wallpaper is very busy. A stroke with many keys is set in smaller letters so every
 key fits. The overlay never takes clicks or focus. It costs next to nothing: it only redraws when a key or the tape changes.
 
@@ -1344,6 +1344,8 @@ overlay: (
     tape_read_color: Some([150, 205, 235, 255]), // that line's text colour (RGBA); None = the usual colour
     preview: true,       // the live line shows, dimmed, what the chord held would type if let go now
     font: None,          // path to a .ttf/.otf; None uses the bundled Atkinson Hyperlegible
+    theme: None,         // the colours' theme file; None reads overlay-theme.ron beside this config if there is one (see below)
+    blur: true,          // ask the compositor to blur behind the keys, in their shapes (ext-background-effect-v1)
     layers: [],          // steno layers that show it; empty means all of them
     hide_delay_ms: 40,   // how long it stays up after it would hide by itself (see below); 0 = at once
     // Which keys one finger plays together; the tape underlines each lit group as one. Number
@@ -1369,6 +1371,69 @@ overlay: (
     merges: [],            // [(keys: ["T-", "H-"], label: Some("TH"), bridge: true)]
 ),
 ```
+
+#### Colours and frosted glass
+
+**Theme file.** The overlay's colours come from a theme file when there is one: `theme:
+Some("path")` in the `overlay` section (`~/` is your home folder, a relative path is beside the
+config), or else `overlay-theme.ron` beside `config.ron` (`~/.config/keymux/overlay-theme.ron`).
+The overlay reads it at start and again every time it is written, so a theme tool can restyle a
+running overlay; nothing restarts. Every colour is optional, a `"#rrggbb"` or `"#rrggbbaa"`
+string; one left out, misspelt or unreadable keeps its built-in colour (the overlay's log says
+which), and a file that does not parse at all is the built-in theme.
+
+| Name | What it colours |
+|---|---|
+| `key` | an unlit key's pad (its alpha is how see-through it is) |
+| `outline` | the hairline round an unlit key |
+| `rim`, `rim_lit` | the dark rim round a key at rest, and round a key in the stroke |
+| `label`, `label_lit` | an unlit key's letter, and the letter on a lit key or merged group |
+| `left`, `vowel`, `right`, `misc` | lit keys and the tape's steno letters: left hand, thumb vowels, right hand, and `*`, `#` and extra keys (`extra_colors`) |
+| `words` | what each stroke typed, on the tape and in the lookup |
+| `strokes` | the tape's secondary steno text (the live line's dimmed parts, rules) |
+| `gone` | what a later stroke took back, and `-N` counts |
+| `unmatched` | a stroke with no translation |
+| `hint` | a suggested shorter outline (`>EUPB`) |
+| `resolved` | what a raw-mode stroke resolves to (`=> national`) |
+| `shadow` | the soft outline under light text (alpha ignored: it follows the text's) |
+| `panel` | the panel behind everything when `background` is above 0 (alpha ignored: that is `background`) |
+
+`text_opacity` still applies on top of the tape's colours. `tape_read_color` and the add
+window's verdict colours are not part of the theme.
+
+```ron
+(
+    key: "#1a191f8c",
+    outline: "#77747e70",
+    left: "#f59a60",
+    vowel: "#67a1e5",
+    right: "#9c7de3",
+    misc: "#5ab693",
+)
+```
+
+**Following the wallpaper (matugen).** [`examples/matugen/keymux-overlay-theme.ron`](examples/matugen/keymux-overlay-theme.ron)
+is a [matugen](https://github.com/InioX/matugen) template that writes the theme file from the
+Material palette: see-through surface-tinted unlit keys with a faint outline, lit keys in the
+usual four groups (amber, blue, purple, green) each turned toward the palette's primary colour
+(matugen's `harmonize`, at most 15 degrees, so the four stay clearly apart), and the tape's text
+always light on a dark halo, since it floats over any window. Add it to matugen's config
+(DankMaterialShell runs these user templates on every theme change):
+
+```toml
+[templates.keymux-overlay]
+input_path = "~/.config/matugen/templates/keymux-overlay-theme.ron"
+output_path = "~/.config/keymux/overlay-theme.ron"
+```
+
+**Frosted glass (`blur`).** With `blur: true` (the default) the overlay asks the compositor to
+blur what is behind the **keys**, through the `ext-background-effect-v1` protocol: the region is
+every key's own shape (round ends and all, to one logical pixel), never the tape or the rest of
+the panel, so a see-through `key` reads as frosted glass. It follows the keyboard: nothing is
+blurred while `{:keyboard:hide}` hides it. Where the compositor does not offer the protocol, or
+says it cannot blur, nothing changes and nothing is logged. niri supports it; its `layer-rule {
+background-effect { xray false } }` makes the blur show the windows behind the overlay rather
+than only the wallpaper (match `namespace="^keymux-steno$"` to set it for the overlay alone).
 
 **Where an extra key is drawn (`overlay_overrides`).** An extra key (one of `extra_keys`, such as the join key `+`) has no fixed place on a keyboard, so by default each draws as a small badge in a row above the `#` bar. `overlay_overrides` says otherwise, by the key's character:
 

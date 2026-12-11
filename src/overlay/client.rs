@@ -1,14 +1,17 @@
 //! Keeps a subscription to the daemon open and forwards each frame to the Wayland loop.
 
-use crate::config::OverlayConfig;
+use super::Settings;
 use crate::steno::overlay::OverlaySnapshot;
 use notify::{RecursiveMode, Watcher};
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Send the overlay config again every time the config file is saved. Watches the directory,
-/// since editors often replace the file instead of writing into it.
-pub fn watch_config(updates: Sender<OverlayConfig>) {
+/// Send the settings again every time the config file or the theme file is written. Watches
+/// their folders, since editors (and theme tools) often replace a file instead of writing into it;
+/// a theme file named in a folder that does not exist yet is watched once a config reload names
+/// it again after the folder appears.
+pub fn watch_config(updates: Sender<Settings>) {
     let Some(path) = super::config_path() else {
         return;
     };
@@ -26,16 +29,32 @@ pub fn watch_config(updates: Sender<OverlayConfig>) {
             if let Err(e) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
                 return tracing::warn!("overlay won't reload config: {e}");
             }
-            while let Ok(event) = rx.recv() {
+            let mut watched = vec![dir.clone()];
+            let mut theme = super::theme_path(&super::load_config());
+            loop {
+                // The theme file may be in a folder of its own
+                if let Some(folder) = theme.as_deref().and_then(Path::parent) {
+                    if !watched.iter().any(|w| w == folder)
+                        && watcher.watch(folder, RecursiveMode::NonRecursive).is_ok()
+                    {
+                        watched.push(folder.to_path_buf());
+                    }
+                }
+                let Ok(event) = rx.recv() else { return };
                 // Only writes count: reading the file raises access events of its own
                 let Ok(event) = event else { continue };
                 let wrote = event.kind.is_modify() || event.kind.is_create();
-                if !wrote || !event.paths.iter().any(|changed| changed == &path) {
+                let ours = |changed: &PathBuf| {
+                    changed == &path || theme.as_ref().is_some_and(|theme| changed == theme)
+                };
+                if !wrote || !event.paths.iter().any(ours) {
                     continue;
                 }
-                // An editor save is several events; wait for them to settle
+                // A save is several events; wait for them to settle
                 while rx.recv_timeout(Duration::from_millis(150)).is_ok() {}
-                if updates.send(super::load_config()).is_err() {
+                let settings = super::load_settings();
+                theme = super::theme_path(&settings.config);
+                if updates.send(settings).is_err() {
                     return;
                 }
             }

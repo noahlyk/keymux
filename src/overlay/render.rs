@@ -44,9 +44,6 @@ const OUTLINE: f32 = 1.0;
 /// How far the dark rim round every key reaches out past its edge, logical px: it gives a key
 /// its edge over a light or busy background, where a pale pad or a glow would vanish
 const RIM: f32 = 1.5;
-/// The rim of a key at rest, and the deeper one of a key in the stroke
-const REST_RIM: [u8; 4] = [0, 0, 0, 70];
-const LIT_RIM: [u8; 4] = [0, 0, 0, 90];
 /// Radius of a pad's softened corners relative to its width: a small one, so a key reads as a
 /// pad and not as a pill. The round ends (the bottom of a bottom-row key, a thumb or a tall key)
 /// are not this; they are half the width. A corner that faces another key of the same column
@@ -99,14 +96,19 @@ fn verdict_color(verdict: &str) -> Option<[u8; 4]> {
     }
 }
 
-/// Colours. With no background, everything has to read over any wallpaper: text is bright with
-/// a dark halo, and unlit keys are a mostly opaque dark glass pad with a light hairline and a dark
-/// rim (see [`RIM`]), so they read over white as well as over black.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Theme {
+/// The overlay's colours: built in, and any of them replaced by a theme file ([`super::theme`]).
+///
+/// With no background, everything has to read over any wallpaper: text is bright with a dark
+/// halo, and unlit keys are a see-through dark glass pad with a light hairline and a dark rim
+/// (see [`RIM`]), so they read over white as well as over black.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
     pub panel: [u8; 3],
     pub key: [u8; 4],
     pub outline: [u8; 4],
+    /// The dark rim round a key at rest, and the deeper one round a key in the stroke
+    pub rim: [u8; 4],
+    pub rim_lit: [u8; 4],
     pub label: [u8; 4],
     pub label_lit: [u8; 4],
     /// Lit-key colours by part of the keyboard: left hand amber, thumb vowels blue, right hand
@@ -128,6 +130,9 @@ pub(crate) struct Theme {
     /// What a stroke taken by an outline mode resolves to (`=> national`): a muted purple, apart
     /// from the text it is not, the taken-back grey and the suggestions' teal
     pub resolved: [u8; 4],
+    /// The soft outline under light text, so it reads over a light window (its opacity follows
+    /// the text's)
+    pub shadow: [u8; 3],
 }
 
 impl Default for Theme {
@@ -136,6 +141,8 @@ impl Default for Theme {
             panel: [10, 12, 16],
             key: [20, 20, 22, 46],
             outline: [168, 166, 174, 105],
+            rim: [0, 0, 0, 70],
+            rim_lit: [0, 0, 0, 90],
             // a little quieter than a lit key's letter, so the stroke stands out
             label: [234, 232, 238, 245],
             label_lit: [8, 12, 16, 255],
@@ -149,6 +156,7 @@ impl Default for Theme {
             gone: [128, 136, 150, 255],
             hint: [98, 186, 176, 255],
             resolved: [168, 146, 214, 255],
+            shadow: glyphs::HALO_TINT,
         }
     }
 }
@@ -265,6 +273,9 @@ pub struct Renderer {
     note_shapes: std::collections::HashMap<(u32, String), MergeShape>,
     /// What is drawn once and kept, so a frame redraws only what changed (see [`Layers`])
     layers: Layers,
+    /// Every key's shape as rectangles in logical px, for the compositor's blur (see
+    /// [`Self::blur_rects`])
+    blur_rects: Vec<[i32; 4]>,
 }
 
 /// A picture drawn once and laid onto frames: where its top left goes, and its pixels.
@@ -383,7 +394,7 @@ fn rest_sprite(
         let Some(moved) = shape.clone().transform(Transform::from_translate(dx, dy)) else {
             return;
         };
-        rim(pixmap, &moved, REST_RIM, scale);
+        rim(pixmap, &moved, theme.rim, scale);
         fill(pixmap, &moved, theme.key);
         stroke(pixmap, &moved, theme.outline, &outline);
         let glyph_width = labels.get(label).advance;
@@ -401,10 +412,10 @@ fn rest_sprite(
 }
 
 /// The rim of a lit key.
-fn rim_sprite(shape: &Path, scale: f32) -> Option<Sprite> {
+fn rim_sprite(shape: &Path, color: [u8; 4], scale: f32) -> Option<Sprite> {
     make_sprite(shape.bounds(), RIM.mul_add(scale, 2.0), |pixmap, dx, dy| {
         if let Some(moved) = shape.clone().transform(Transform::from_translate(dx, dy)) {
-            rim(pixmap, &moved, LIT_RIM, scale);
+            rim(pixmap, &moved, color, scale);
         }
     })
 }
@@ -682,7 +693,42 @@ impl Renderer {
             notation: None,
             note_shapes: std::collections::HashMap::new(),
             layers: Layers::default(),
-        })
+            blur_rects: Vec::new(),
+        }
+        .with_blur_rects())
+    }
+
+    fn with_blur_rects(mut self) -> Self {
+        let shapes: Vec<&Path> = self.key_shapes.iter().chain(&self.extra_shapes).collect();
+        self.blur_rects = shape_rects(&shapes, self.scale);
+        self
+    }
+
+    /// The keys' shapes (every key, lit or not, extra keys too) as rectangles `[x, y, width,
+    /// height]` in logical (surface) px, one logical pixel's accuracy, so a compositor can blur
+    /// exactly what is behind the keys: a round end is a stack of ever narrower rectangles.
+    /// Empty without a keyboard.
+    #[must_use]
+    pub fn blur_rects(&self) -> &[[i32; 4]] {
+        &self.blur_rects
+    }
+
+    /// Draw in `theme`'s colours from now on (the tape's text still at `text_opacity`).
+    pub fn set_theme(&mut self, theme: Theme) {
+        let theme = theme.with_text_opacity(self.config.text_opacity);
+        if theme == self.theme {
+            return;
+        }
+        self.theme = theme;
+        for cache in [&mut self.labels, &mut self.strokes, &mut self.words]
+            .into_iter()
+            .chain(self.stroke_tiers.iter_mut())
+        {
+            cache.halo_tint = theme.shadow;
+        }
+        // Keys at rest and the tape lines are pictures in the old colours
+        self.layers.sprites.clear();
+        self.layers.epoch += 1;
     }
 
     /// Write strokes in the steno layer's theory notation from now on: `text` is its notation
@@ -1199,10 +1245,10 @@ impl Renderer {
         // so no rim ever lies over a neighbouring key
         for (slot, shape) in self.key_shapes.iter().enumerate() {
             if fused_bits & (1 << slot) == 0 && lit & (1 << slot) != 0 {
-                let scale = self.scale;
+                let (scale, rim_lit) = (self.scale, self.theme.rim_lit);
                 if let Some(sprite) = self
                     .layers
-                    .sprite(SpriteId::Rim(slot), || rim_sprite(shape, scale))
+                    .sprite(SpriteId::Rim(slot), || rim_sprite(shape, rim_lit, scale))
                 {
                     blit(pixmap, sprite);
                 }
@@ -1210,10 +1256,10 @@ impl Renderer {
         }
         for (i, shape) in self.extra_shapes.iter().enumerate() {
             if lit & Keyboard::extra_bit(&self.layout, i) != 0 {
-                let scale = self.scale;
+                let (scale, rim_lit) = (self.scale, self.theme.rim_lit);
                 if let Some(sprite) = self
                     .layers
-                    .sprite(SpriteId::RimExtra(i), || rim_sprite(shape, scale))
+                    .sprite(SpriteId::RimExtra(i), || rim_sprite(shape, rim_lit, scale))
                 {
                     blit(pixmap, sprite);
                 }
@@ -1254,7 +1300,7 @@ impl Renderer {
                 let moved = |path: &Path| path.clone().transform(Transform::from_translate(dx, dy));
                 for shape in &fused {
                     if let Some(path) = moved(&shape.path) {
-                        rim(layer, &path, LIT_RIM, scale);
+                        rim(layer, &path, self.theme.rim_lit, scale);
                     }
                 }
                 for shape in &fused {
@@ -2370,6 +2416,85 @@ fn stroke(pixmap: &mut PixmapMut, path: &Path, color: [u8; 4], style: &Stroke) {
     pixmap.stroke_path(path, &paint(color), style, Transform::identity(), None);
 }
 
+/// `shapes` (in physical px, `scale` of them per logical one) as rectangles `[x, y, width, height]`
+/// in logical px: a logical pixel is in when the shapes cover the physical pixel at its centre.
+/// Rows with the same runs merge into one rectangle, so a straight-sided key is one rectangle and
+/// only its rounded ends take more.
+fn shape_rects(shapes: &[&Path], scale: f32) -> Vec<[i32; 4]> {
+    let Some(bounds) = shapes.iter().map(|path| path.bounds()).reduce(|a, b| {
+        tiny_skia::Rect::from_ltrb(
+            a.left().min(b.left()),
+            a.top().min(b.top()),
+            a.right().max(b.right()),
+            a.bottom().max(b.bottom()),
+        )
+        .unwrap_or(a)
+    }) else {
+        return Vec::new();
+    };
+    let scale = scale.max(1.0);
+    // Whole logical pixels round the shapes, and the physical ones under them
+    let (left, top) = (
+        (bounds.left() / scale).floor() as i32,
+        (bounds.top() / scale).floor() as i32,
+    );
+    let (right, bottom) = (
+        (bounds.right() / scale).ceil() as i32,
+        (bounds.bottom() / scale).ceil() as i32,
+    );
+    let (columns, rows) = ((right - left).max(0), (bottom - top).max(0));
+    let origin = (left as f32 * scale, top as f32 * scale);
+    let size = (
+        (columns as f32 * scale).ceil() as u32,
+        (rows as f32 * scale).ceil() as u32,
+    );
+    let Some(mut mask) = Mask::new(size.0.max(1), size.1.max(1)) else {
+        return Vec::new();
+    };
+    let shift = Transform::from_translate(-origin.0, -origin.1);
+    for path in shapes {
+        mask.fill_path(path, FillRule::Winding, true, shift);
+    }
+    let covered = |column: i32, row: i32| {
+        let x = ((column as f32 + 0.5) * scale) as u32;
+        let y = ((row as f32 + 0.5) * scale) as u32;
+        x < size.0 && y < size.1 && mask.data()[(y * size.0 + x) as usize] >= 128
+    };
+    let mut rects = Vec::new();
+    // The runs still growing downwards: (first column, past the last, first row)
+    let mut open: Vec<(i32, i32, i32)> = Vec::new();
+    for row in 0..=rows {
+        let mut runs = Vec::new();
+        if row < rows {
+            let mut column = 0;
+            while column < columns {
+                if covered(column, row) {
+                    let start = column;
+                    while column < columns && covered(column, row) {
+                        column += 1;
+                    }
+                    runs.push((start, column));
+                } else {
+                    column += 1;
+                }
+            }
+        }
+        open.retain(|&(x0, x1, y0)| {
+            let goes_on = runs.contains(&(x0, x1));
+            if !goes_on {
+                rects.push([left + x0, top + y0, x1 - x0, row - y0]);
+            }
+            goes_on
+        });
+        for run in runs {
+            if !open.iter().any(|&(x0, x1, _)| (x0, x1) == run) {
+                open.push((run.0, run.1, row));
+            }
+        }
+    }
+    rects
+}
+
 /// Whether a key's bottom is square instead of a round end: the top-row finger keys, `TPH` and
 /// `FPLTD`, which sit on the bottom-row key of their column.
 const fn has_square_bottom(slot: usize) -> bool {
@@ -2564,6 +2689,7 @@ fn draw_char(
     color: [u8; 4],
     scale: f32,
 ) {
+    let tint = glyphs.halo_tint;
     let (glyph, pen) = glyphs.place(c, x.round());
     let (x0, y0) = (pen + glyph.left, baseline.round() as i32 + glyph.top);
     // Light text gets an outline: the glyph grown a pixel and softened, drawn once underneath. A
@@ -2574,12 +2700,8 @@ fn draw_char(
     if light && !glyph.halo.is_empty() {
         let pad = glyphs::HALO_PAD as i32;
         let drop = scale.round().max(1.0) as i32;
-        let shadow = [
-            SHADOW_TINT[0],
-            SHADOW_TINT[1],
-            SHADOW_TINT[2],
-            (u16::from(color[3]) * SHADOW_ALPHA / 255) as u8,
-        ];
+        let [r, g, b] = tint;
+        let shadow = [r, g, b, (u16::from(color[3]) * SHADOW_ALPHA / 255) as u8];
         blend_mask(
             pixmap,
             &glyph.halo,
@@ -2603,8 +2725,6 @@ fn draw_char(
 /// How dark the outline under light text is, out of 255, right next to the letter: nearly opaque,
 /// so the letter keeps its edge over white. The mask already fades out from there.
 const SHADOW_ALPHA: u16 = 175;
-/// The shadow's colour: a very dark blue-grey, softer than pure black
-const SHADOW_TINT: [u8; 3] = [4, 8, 20];
 
 /// Composite a coverage mask `size` pixels big onto the pixmap at `(x0, y0)` (source-over,
 /// premultiplied RGBA).
@@ -2670,6 +2790,106 @@ mod tests {
             split: None,
             outline: None,
         }
+    }
+
+    #[test]
+    fn a_key_blurs_as_its_own_shape_never_as_one_big_rectangle() {
+        let renderer = Renderer::new(&OverlayConfig::default(), 2, 1080).unwrap();
+        let rects = renderer.blur_rects();
+        let keyboard = renderer.keyboard.as_ref().unwrap();
+        let area = |rects: &[[i32; 4]]| rects.iter().map(|r| r[2] * r[3]).sum::<i32>();
+        // In logical px: the keys' own area, within a pixel round each edge
+        let keys: f32 = keyboard.keys.iter().map(|r| r.w * r.h).sum::<f32>() / 4.0;
+        let blurred = area(rects) as f32;
+        assert!(blurred < keys * 1.02, "{blurred} vs keys {keys}");
+        assert!(blurred > keys * 0.8, "{blurred} vs keys {keys}");
+        // Rectangles never overlap, and none spans the gap between two keys of a row
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                let apart = a[0] + a[2] <= b[0]
+                    || b[0] + b[2] <= a[0]
+                    || a[1] + a[3] <= b[1]
+                    || b[1] + b[3] <= a[1];
+                assert!(apart, "{a:?} overlaps {b:?}");
+            }
+        }
+        // and none is wider than the widest key (the `#` bar)
+        let widest = rects.iter().map(|r| r[2]).max().unwrap();
+        let widest_key = keyboard.keys.iter().map(|r| r.w).fold(0.0, f32::max) / 2.0;
+        assert!(
+            widest as f32 <= widest_key + 1.0,
+            "{widest} vs {widest_key}"
+        );
+        // A round end is a stack of rectangles narrowing towards its tip
+        assert!(rects.len() > keyboard.keys.len() * 3, "{}", rects.len());
+    }
+
+    #[test]
+    fn rectangles_follow_the_shape_at_one_logical_pixel() {
+        let square = rounded_rect(
+            Rect {
+                x: 10.0,
+                y: 20.0,
+                w: 40.0,
+                h: 30.0,
+            },
+            0.0,
+            0.0,
+        )
+        .unwrap();
+        // At scale 2 a 40x30 square at (10, 20) is 20x15 logical at (5, 10): one rectangle
+        assert_eq!(shape_rects(&[&square], 2.0), vec![[5, 10, 20, 15]]);
+        let pill = rounded_rect(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 20.0,
+                h: 40.0,
+            },
+            f32::MAX,
+            f32::MAX,
+        )
+        .unwrap();
+        let rects = shape_rects(&[&pill], 1.0);
+        assert!(rects.len() > 4, "{rects:?}");
+        let middle = rects
+            .iter()
+            .find(|r| r[1] <= 20 && r[1] + r[3] > 20)
+            .unwrap();
+        assert_eq!((middle[0], middle[2]), (0, 20), "full width in the middle");
+        let tip = rects.iter().min_by_key(|r| r[1]).unwrap();
+        assert!(tip[2] < 12, "narrow at the round end: {tip:?}");
+        assert_eq!(shape_rects(&[], 1.0), Vec::<[i32; 4]>::new());
+    }
+
+    #[test]
+    fn a_new_theme_redraws_the_keys_and_the_tape_in_its_colours() {
+        let mut renderer = Renderer::new(&OverlayConfig::default(), 1, 600).unwrap();
+        let snapshot = OverlaySnapshot::default();
+        let (width, height) = renderer.size();
+        let mut pixels = Pixmap::new(width, height).unwrap();
+        renderer.draw(&snapshot, &mut pixels.as_mut());
+        let before = pixels.data().to_vec();
+        let epoch = renderer.layers.epoch;
+        let theme = Theme {
+            key: [200, 30, 30, 200],
+            shadow: [250, 250, 250],
+            ..Theme::default()
+        };
+        renderer.set_theme(theme);
+        assert!(renderer.layers.epoch > epoch, "the tape is drawn again");
+        assert_eq!(renderer.labels.halo_tint, [250, 250, 250]);
+        assert_eq!(
+            renderer.theme.words[3],
+            Theme::default().with_text_opacity(0.65).words[3],
+            "the text keeps the configured opacity"
+        );
+        renderer.draw(&snapshot, &mut pixels.as_mut());
+        assert_ne!(pixels.data(), &before[..], "the resting keys are repainted");
+        // The same theme again changes nothing
+        let epoch = renderer.layers.epoch;
+        renderer.set_theme(theme);
+        assert_eq!(renderer.layers.epoch, epoch);
     }
 
     #[test]

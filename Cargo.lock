@@ -1131,6 +1131,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wasmtime",
+ "wayland-protocols",
  "wayland-protocols-misc",
 ]
 

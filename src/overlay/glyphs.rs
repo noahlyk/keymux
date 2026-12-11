@@ -91,7 +91,12 @@ pub struct GlyphCache {
     /// ASCII by `bucket * 128 + char`: no hashing for the characters steno actually uses
     ascii: Vec<Option<Glyph>>,
     other: FxHashMap<(char, usize), Glyph>,
+    /// The colour of the soft outline drawn under this cache's light letters
+    pub halo_tint: [u8; 3],
 }
+
+/// The built-in halo: a very dark blue-grey, softer than pure black
+pub const HALO_TINT: [u8; 3] = [4, 8, 20];
 
 impl GlyphCache {
     #[must_use]
@@ -101,6 +106,7 @@ impl GlyphCache {
             scale: PxScale::from(px),
             ascii: (0..128 * SUBPIXELS).map(|_| None).collect(),
             other: FxHashMap::default(),
+            halo_tint: HALO_TINT,
         }
     }
 

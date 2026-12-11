@@ -1261,6 +1261,15 @@ pub struct OverlayConfig {
     pub preview: bool,
     /// A .ttf/.otf to use instead of the embedded Atkinson Hyperlegible
     pub font: Option<String>,
+    /// The theme file with the overlay's colours (see the README): `~/` is the home folder and a
+    /// relative path is beside this config. `None` reads `overlay-theme.ron` beside this config
+    /// if there is one. Read again whenever it is written; a colour it leaves out or gets wrong
+    /// is the built-in one.
+    pub theme: Option<String>,
+    /// Ask the compositor to blur what is behind the keys (`ext-background-effect-v1`), exactly
+    /// in their shapes, so see-through keys read as frosted glass. A compositor without it
+    /// draws them as before.
+    pub blur: bool,
     /// Steno layers that show the overlay. Empty means every steno layer.
     pub layers: Vec<Layer>,
     /// How long, in milliseconds, the overlay stays on screen after something other than a
@@ -1356,6 +1365,8 @@ impl Default for OverlayConfig {
             merge_defaults: true,
             merges: Vec::new(),
             font: None,
+            theme: None,
+            blur: true,
             layers: Vec::new(),
             hide_delay_ms: 40,
         }

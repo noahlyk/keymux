@@ -45,11 +45,13 @@ tiny-skia = { version = "0.11", default-features = false, features = ["std", "si
 ab_glyph = { version = "0.2", optional = true }
 # The Unicode helper in `keymux overlay`: types characters with no key (zwp_virtual_keyboard_v1)
 wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
+# Frosted keys in `keymux overlay`: the compositor blurs what is behind them (ext-background-effect-v1)
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"], optional = true }
 fancy-regex = "0.14"
 
 [features]
 default = ["overlay"]
-overlay = ["dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ab_glyph", "dep:wayland-protocols-misc"]
+overlay = ["dep:smithay-client-toolkit", "dep:tiny-skia", "dep:ab_glyph", "dep:wayland-protocols-misc", "dep:wayland-protocols"]
 
 [dev-dependencies]
 criterion = "0.8"

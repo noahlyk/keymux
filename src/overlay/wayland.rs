@@ -9,9 +9,12 @@
 //!   each change at once instead of waiting for the compositor's frame callback (up to a
 //!   whole refresh, 3 ms at 320 Hz): a drawing takes well under a millisecond, and of several
 //!   sent within one refresh the compositor shows the newest.
+//! - Frosted keys: where the compositor offers `ext-background-effect-v1` with blur (niri does),
+//!   and `blur` is on, it is asked to blur what is behind the keys, exactly in their shapes
+//!   ([`Renderer::blur_rects`]), never the rest of the panel. Elsewhere nothing changes.
 
-use super::render::Renderer;
-use super::{activity, anim, client, Source, ViewState};
+use super::render::{Renderer, Theme};
+use super::{activity, anim, client, Settings, Source, ViewState};
 use crate::config::OverlayConfig;
 use crate::steno::layout::Layout;
 use crate::steno::overlay::OverlaySnapshot;
@@ -26,7 +29,7 @@ use smithay_client_toolkit::{
         client::{
             globals::registry_queue_init,
             protocol::{wl_output, wl_shm, wl_surface},
-            Connection, QueueHandle,
+            Connection, Dispatch, Proxy, QueueHandle, WEnum,
         },
     },
     registry::{ProvidesRegistryState, RegistryState},
@@ -42,6 +45,10 @@ use smithay_client_toolkit::{
 };
 use std::time::{Duration, Instant};
 use tiny_skia::PixmapMut;
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1::{self, ExtBackgroundEffectManagerV1},
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
 
 /// The layer-shell namespace, so compositor rules can target the overlay
 /// (niri: `layer-rule { match namespace="^keymux-steno$" }`).
@@ -66,7 +73,22 @@ fn layout_for(config: &OverlayConfig) -> Layout {
     })
 }
 
-pub fn run(config: OverlayConfig, source: Source, always: bool) -> Result<()> {
+/// A renderer for `config` in `theme`'s colours, writing in `notation`.
+fn build_renderer(
+    config: &OverlayConfig,
+    theme: Theme,
+    scale: u32,
+    height: u32,
+    notation: Option<&str>,
+) -> Result<Renderer> {
+    let mut renderer = Renderer::with_layout(config, scale, height, layout_for(config))?;
+    renderer.set_theme(theme);
+    renderer.set_notation(notation);
+    Ok(renderer)
+}
+
+pub fn run(settings: Settings, source: Source, always: bool) -> Result<()> {
+    let Settings { config, theme } = settings;
     let conn = Connection::connect_to_env()
         .map_err(|e| super::CannotDraw::error("no Wayland session to draw on", &e))?;
     let (globals, event_queue) = registry_queue_init(&conn)?;
@@ -80,9 +102,13 @@ pub fn run(config: OverlayConfig, source: Source, always: bool) -> Result<()> {
         )
     })?;
     let shm = Shm::bind(&globals, &qh).context("wl_shm missing")?;
+    // Optional: without it the keys are simply not blurred
+    let effects = globals
+        .bind::<ExtBackgroundEffectManagerV1, Overlay, ()>(&qh, 1..=1, ())
+        .ok();
 
     // The real height arrives with the first configure; this is only until then
-    let renderer = Renderer::with_layout(&config, 1, FALLBACK_HEIGHT, layout_for(&config))?;
+    let renderer = build_renderer(&config, theme, 1, FALLBACK_HEIGHT, None)?;
     let (width, height) = renderer.size();
     // Room for two buffers: one the compositor holds, one being drawn
     let pool = SlotPool::new((width * height * 4 * 2) as usize, &shm)?;
@@ -106,13 +132,13 @@ pub fn run(config: OverlayConfig, source: Source, always: bool) -> Result<()> {
         Source::Demo => super::demo::spawn(frames),
     }
 
-    // Edits to the config file arrive here, already parsed
-    let (config_updates, config_source) = channel::channel::<OverlayConfig>();
+    // Edits to the config file or the theme file arrive here, already read
+    let (config_updates, config_source) = channel::channel::<Settings>();
     event_loop
         .handle()
         .insert_source(config_source, |event, (), overlay| {
-            if let channel::Event::Msg(config) = event {
-                overlay.on_config(config);
+            if let channel::Event::Msg(settings) = event {
+                overlay.on_config(settings);
             }
         })
         .map_err(|e| anyhow!("overlay config source: {e}"))?;
@@ -142,6 +168,11 @@ pub fn run(config: OverlayConfig, source: Source, always: bool) -> Result<()> {
         qh,
         renderer,
         config,
+        theme,
+        effects,
+        can_blur: false,
+        effect: None,
+        blurred: None,
         scale: 1,
         height: FALLBACK_HEIGHT,
         surface: None,
@@ -211,6 +242,17 @@ struct Overlay {
     qh: QueueHandle<Self>,
     renderer: Renderer,
     config: OverlayConfig,
+    /// The colours from the theme file (or the built-in ones)
+    theme: Theme,
+    /// The compositor's background effects, when it has them
+    effects: Option<ExtBackgroundEffectManagerV1>,
+    /// It said it can blur (the capability may come and go)
+    can_blur: bool,
+    /// The surface's blur, while it is showing with `blur` on
+    effect: Option<ExtBackgroundEffectSurfaceV1>,
+    /// The blur region last committed on the surface: `None` when none is yet (or it must be
+    /// sent again)
+    blurred: Option<Vec<[i32; 4]>>,
     /// Integer scale of the output the panel is on. The renderer draws at this scale.
     scale: i32,
     /// Height of the surface in logical px, as the compositor last configured it
@@ -531,23 +573,34 @@ impl Overlay {
         self.act(action);
     }
 
-    /// The config file changed. Layout, size and visibility rules may all differ, so rebuild
-    /// the renderer and recreate the surface if it's showing.
-    fn on_config(&mut self, config: OverlayConfig) {
+    /// The config file or the theme file changed. A new theme alone is a redraw in its colours;
+    /// for a new config, layout, size and visibility rules may all differ, so rebuild the
+    /// renderer and recreate the surface if it's showing.
+    fn on_config(&mut self, Settings { config, theme }: Settings) {
         if config == self.config {
+            if theme != self.theme {
+                self.theme = theme;
+                self.renderer.set_theme(theme);
+                self.dirty = true;
+                self.draw();
+            }
             return;
         }
-        match Renderer::with_layout(&config, self.scale as u32, self.height, layout_for(&config)) {
-            Ok(renderer) => {
-                self.renderer = renderer;
-                self.renderer.set_notation(self.notation.text.as_deref());
-            }
+        match build_renderer(
+            &config,
+            theme,
+            self.scale as u32,
+            self.height,
+            self.notation.text.as_deref(),
+        ) {
+            Ok(renderer) => self.renderer = renderer,
             Err(e) => {
                 tracing::warn!("keeping the old overlay settings: {e:#}");
                 return;
             }
         }
         self.config = config;
+        self.theme = theme;
         let showing = self.surface.is_some();
         self.hide();
         if showing {
@@ -581,6 +634,13 @@ impl Overlay {
         // -1: ignore other surfaces' exclusive zones (a bar), so it spans the whole screen
         layer.set_exclusive_zone(-1);
         layer.set_size(self.config.width, 0);
+        // Its region is set with the first frame drawn
+        self.effect = self
+            .effects
+            .as_ref()
+            .filter(|_| self.config.blur)
+            .map(|effects| effects.get_background_effect(layer.wl_surface(), &self.qh, ()));
+        self.blurred = None;
         // The first commit has no buffer; drawing waits for the compositor's configure
         layer.commit();
         self.surface = Some(layer);
@@ -590,6 +650,11 @@ impl Overlay {
     }
 
     fn hide(&mut self) {
+        // The blur goes before its surface (destroying it after would be harmless too)
+        if let Some(effect) = self.effect.take() {
+            effect.destroy();
+        }
+        self.blurred = None;
         // Dropping the last handle destroys the surface
         self.surface = None;
         self.configured = false;
@@ -612,12 +677,14 @@ impl Overlay {
     }
 
     fn draw(&mut self) {
+        if self.surface.is_none() || !self.configured || !self.dirty {
+            return;
+        }
+        // Double-buffered: it lands with this frame's commit
+        self.update_blur();
         let Some(layer) = &self.surface else {
             return;
         };
-        if !self.configured || !self.dirty {
-            return;
-        }
         let (width, height) = self.renderer.size();
         // tiny-skia writes RGBA. Abgr8888 is that byte order on little-endian, so it can
         // draw straight into the buffer; Argb8888 (always available) needs R and B swapped.
@@ -664,6 +731,74 @@ impl Overlay {
         layer.commit();
         self.dirty = false;
     }
+
+    /// Blur behind the keys while the keyboard shows and the compositor can, sent with the
+    /// frame's commit when it differs from what the surface has.
+    fn update_blur(&mut self) {
+        let Some(effect) = &self.effect else {
+            return;
+        };
+        let wanted = if self.can_blur && self.config.keyboard && !self.view.keyboard_hidden {
+            self.renderer.blur_rects()
+        } else {
+            &[]
+        };
+        if self.blurred.as_deref() == Some(wanted) {
+            return;
+        }
+        if wanted.is_empty() {
+            effect.set_blur_region(None);
+        } else {
+            let Ok(region) = Region::new(&self.compositor) else {
+                return;
+            };
+            for &[x, y, width, height] in wanted {
+                region.add(x, y, width, height);
+            }
+            effect.set_blur_region(Some(region.wl_region()));
+        }
+        self.blurred = Some(wanted.to_vec());
+    }
+}
+
+impl Dispatch<ExtBackgroundEffectManagerV1, ()> for Overlay {
+    fn event(
+        overlay: &mut Self,
+        _: &ExtBackgroundEffectManagerV1,
+        event: ext_background_effect_manager_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = event {
+            let can_blur = match flags {
+                WEnum::Value(flags) => {
+                    flags.contains(ext_background_effect_manager_v1::Capability::Blur)
+                }
+                WEnum::Unknown(bits) => bits & 1 != 0,
+            };
+            if can_blur != overlay.can_blur {
+                overlay.can_blur = can_blur;
+                // Sent again with the next frame (a region set while it could not blur is gone)
+                overlay.blurred = None;
+                overlay.dirty = true;
+                overlay.draw();
+            }
+        }
+    }
+}
+
+impl Dispatch<ExtBackgroundEffectSurfaceV1, ()> for Overlay {
+    fn event(
+        _: &mut Self,
+        _: &ExtBackgroundEffectSurfaceV1,
+        _: <ExtBackgroundEffectSurfaceV1 as Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // It has no events
+    }
 }
 
 impl CompositorHandler for Overlay {
@@ -681,16 +816,14 @@ impl CompositorHandler for Overlay {
             return;
         }
         self.scale = new_factor;
-        match Renderer::with_layout(
+        match build_renderer(
             &self.config,
+            self.theme,
             new_factor as u32,
             self.height,
-            layout_for(&self.config),
+            self.notation.text.as_deref(),
         ) {
-            Ok(renderer) => {
-                self.renderer = renderer;
-                self.renderer.set_notation(self.notation.text.as_deref());
-            }
+            Ok(renderer) => self.renderer = renderer,
             Err(e) => return tracing::warn!("overlay scale {new_factor}: {e:#}"),
         }
         if let Some(layer) = &self.surface {
@@ -752,15 +885,15 @@ impl LayerShellHandler for Overlay {
         // The compositor picks the height (the output's); lay the tape out to fill it
         let height = configure.new_size.1;
         if height > 0 && height != self.height {
-            match Renderer::with_layout(
+            match build_renderer(
                 &self.config,
+                self.theme,
                 self.scale as u32,
                 height,
-                layout_for(&self.config),
+                self.notation.text.as_deref(),
             ) {
                 Ok(renderer) => {
                     self.renderer = renderer;
-                    self.renderer.set_notation(self.notation.text.as_deref());
                     self.height = height;
                 }
                 Err(e) => tracing::warn!("overlay layout for height {height}: {e:#}"),

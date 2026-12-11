@@ -575,6 +575,8 @@
     //     tape_read_color: Some([150, 205, 235, 255]), // that line's text colour (RGBA); None = the usual colour
     //     preview: true,      // while keys are held, the live tape line shows, dimmed, what letting go would type (never runs a command)
     //     font: None,         // None = bundled Atkinson Hyperlegible
+    //     theme: None,        // the colours' theme file; None = overlay-theme.ron beside this config, if any (README: Colours and frosted glass)
+    //     blur: true,         // the compositor blurs behind the keys, in their shapes (ext-background-effect-v1); does nothing where unsupported
     //     layers: [],         // empty = every steno layer
     //     hide_delay_ms: 40,  // how long it stays up after leaving the steno layer, a click or a window switch, so a screenshot key on another keyboard still catches it; 0 = hide at once. {:overlay:hide} is never delayed
     //     // Keys one finger plays together, underlined as one on the tape: a number per key

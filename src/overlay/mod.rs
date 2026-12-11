@@ -16,6 +16,7 @@ pub mod geometry;
 pub mod glyphs;
 pub mod merge;
 pub mod render;
+pub mod theme;
 mod wayland;
 
 use crate::config::{Config, OverlayConfig};
@@ -58,6 +59,14 @@ impl std::fmt::Display for CannotDraw {
 
 impl std::error::Error for CannotDraw {}
 
+/// What the overlay is drawn with: the config's `overlay` section and the colours of its theme
+/// file, read together and sent again when either file is written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub config: OverlayConfig,
+    pub theme: render::Theme,
+}
+
 pub fn run(dump: bool, demo: bool, always: bool) -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
     // Before any thread of its own is started, so all of them run ahead of ordinary work
@@ -65,8 +74,8 @@ pub fn run(dump: bool, demo: bool, always: bool) -> Result<()> {
     if dump {
         return dump_frames();
     }
-    let config = load_config();
-    if !config.enabled {
+    let settings = load_settings();
+    if !settings.config.enabled {
         // Drawing is off, but the daemon may still need this session to type characters
         // with no key (`—`, `é`): serve it alone until it goes away, to be restarted with it
         tracing::info!("overlay is disabled in config (overlay: (enabled: false)); only the unicode helper runs");
@@ -76,7 +85,7 @@ pub fn run(dump: bool, demo: bool, always: bool) -> Result<()> {
     if source == Source::Daemon {
         crate::unicode::wayland::spawn();
     }
-    wayland::run(config, source, always)
+    wayland::run(settings, source, always)
 }
 
 /// Whether the overlay should be on screen for a snapshot on `layer`. `always` (the
@@ -145,6 +154,19 @@ fn load_config() -> OverlayConfig {
             tracing::warn!("using default overlay settings: {e:#}");
             OverlayConfig::default()
         })
+}
+
+/// Where `config`'s theme file is, if it can be told (see [`theme::path`]).
+fn theme_path(config: &OverlayConfig) -> Option<std::path::PathBuf> {
+    let dir = config_path().and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+    theme::path(config.theme.as_deref(), dir.as_deref())
+}
+
+/// The config and its theme, read now.
+fn load_settings() -> Settings {
+    let config = load_config();
+    let theme = theme::load(theme_path(&config).as_deref(), config.theme.is_some());
+    Settings { config, theme }
 }
 
 /// `keymux overlay --dump`: print each frame, to check the daemon side without Wayland.
