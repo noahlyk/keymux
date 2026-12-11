@@ -910,8 +910,26 @@ fn check_text_in(text: &str, layout: &Layout, here: &Where) -> Vec<Problem> {
             ));
         }
     }
-    for atom in atoms {
+    for atom in &atoms {
         check_atom(atom, whole.is_some(), layout, here, &mut problems);
+    }
+    // `{:tape:peek}` acts while its stroke is held, which the engine only sees for an entry that
+    // is that meta alone; with anything else it waits for release like any control, and does
+    // nothing there
+    let peek_inside = atoms.iter().any(|atom| {
+        meta::parse_meta(atom).is_some_and(|found| {
+            found.name.eq_ignore_ascii_case("tape")
+                && found.param.trim().eq_ignore_ascii_case("peek")
+        })
+    });
+    if peek_inside && !super::overlay_control::is_peek(text) {
+        problems.push(problem(
+            Severity::Warning,
+            Kind::MisplacedMeta,
+            "`{:tape:peek}` only works as an entry's whole text; with anything else it does nothing"
+                .to_string(),
+            Some("{:tape:peek}".to_string()),
+        ));
     }
     problems
 }
@@ -1197,7 +1215,7 @@ mod tests {
         "STPH-FRPBLGTS": "{:firstup:except=-FRPBLGTS}{^}{#Super_L(1)}{^}",
         "SKWR*U": "{:outline:last}", "SKWR*E": "{:outline:next}", "SKWRA": "{:lookup}",
         "SKWRO": "{:lookup:open}", "SKWRU": "{:lookup:toggle}", "T*PL": "{:firstup}{:transparent}{:tape:toggle}",
-        "TA*PL": "{:tape:clear}", "KWR*PL": "{:overlay:hide}", "KPWR*PL": "{:keyboard:show}",
+        "TA*PL": "{:tape:clear}", "PHRO*T": "{:tape:peek}", "KWR*PL": "{:overlay:hide}", "KPWR*PL": "{:keyboard:show}",
         "PHRO*RPB": "{:outline:last}", "*": "=undo", "*U": "{:undo_or:ctrl+backspace}",
         "*E": "{:undo_or:Control_L(BackSpace)}", "*EU": "{:undo_or_ctrl+backspace}", "*P": "{:undo_or}",
         "R-RB": "{:redo}", "-RB": "{:undo:2}", "SKP": "{:engine:toggle}", "SKPR": "{:engine:suspend}", "SKPRA": "{:deleted}",
@@ -1530,6 +1548,30 @@ mod tests {
         assert!(
             whole.is_empty(),
             "a macro as the whole entry is fine: {whole:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)] // metas, not formats
+    fn a_tape_peek_works_only_as_the_whole_entry() {
+        let whole = check_text(" {:Tape:PEEK} ", &plover());
+        assert!(whole.is_empty(), "{whole:?}");
+        for text in [
+            "{:firstup}{:tape:peek}",
+            "{:tape:peek}{:transparent}",
+            "peek{:tape:peek}",
+        ] {
+            let found = one(text);
+            assert_eq!(
+                (found.kind, found.severity),
+                (Kind::MisplacedMeta, Severity::Warning),
+                "{text}"
+            );
+            assert_eq!(found.suggestion.as_deref(), Some("{:tape:peek}"));
+        }
+        assert_eq!(
+            one("{:tape:peak}").suggestion.as_deref(),
+            Some("{:tape:peek}")
         );
     }
 

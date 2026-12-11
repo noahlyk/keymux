@@ -126,8 +126,8 @@ const fn has_content(config: &OverlayConfig, view: ViewState, snapshot: &Overlay
 
 /// Whether `next` draws the same as `drawn`, so its frame can be skipped (a repeat after a
 /// reconnect, say). Everything the panel draws from a snapshot counts: the layer, the keys, the
-/// lookup, the newest tape line, and the live line's preview, which arrives on a snapshot of its
-/// own after the key that asked for it, with the keys unchanged.
+/// lookup, the newest tape line, the live line's preview, which arrives on a snapshot of its
+/// own after the key that asked for it, with the keys unchanged, and a `{:tape:peek}` held.
 pub(crate) fn same_on_screen(drawn: &OverlaySnapshot, next: &OverlaySnapshot) -> bool {
     drawn.layer == next.layer
         && drawn.chord == next.chord
@@ -137,6 +137,7 @@ pub(crate) fn same_on_screen(drawn: &OverlaySnapshot, next: &OverlaySnapshot) ->
         && drawn.tape.back().map(|e| (e.seq, e.repeats, &e.split))
             == next.tape.back().map(|e| (e.seq, e.repeats, &e.split))
         && drawn.preview == next.preview
+        && drawn.tape_peek == next.tape_peek
 }
 
 fn config_path() -> Option<std::path::PathBuf> {
@@ -214,6 +215,21 @@ mod tests {
             !same_on_screen(&keys, &previewed),
             "the preview comes after its keys, on a frame of its own"
         );
+    }
+
+    #[test]
+    fn a_peek_is_drawn_not_skipped_as_unchanged() {
+        let keys = OverlaySnapshot {
+            chord: 0b110,
+            held: 0b110,
+            ..OverlaySnapshot::default()
+        };
+        let peeking = OverlaySnapshot {
+            tape_peek: true,
+            ..keys.clone()
+        };
+        assert!(!same_on_screen(&keys, &peeking));
+        assert!(!same_on_screen(&peeking, &keys));
     }
 
     #[test]

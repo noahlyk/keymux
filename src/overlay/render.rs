@@ -246,6 +246,10 @@ pub struct Renderer {
     tape_bottom: f32,
     line_height: f32,
     tape_lines: usize,
+    /// `tape_lines` and `line_height` as configured (`capped`) and with the tape at full height
+    /// (`full`, as with no `tape_lines` cap), for a `{:tape:peek}` held to switch between
+    capped: (usize, f32),
+    full: (usize, f32),
     /// Which stroke of an animated lookup is lit right now (see [`anim`]); 0 for everything else
     step: usize,
     /// The paper the steno strokes are set in: its left edge, and the right edge they end at, flush
@@ -574,20 +578,25 @@ impl Renderer {
         let k = words.ascent() + cap_top - words.line_height() / 2.0;
         let area = (tape_bottom - pad_y + k).max(0.0);
         let fits = (area / natural_line + 0.5).floor() as usize;
-        let tape_lines = if config.tape {
-            fits.min(config.tape_lines.unwrap_or(usize::MAX))
-                .min(TAPE_CAPACITY)
-        } else {
-            0
+        let lines_for = |cap: Option<usize>| {
+            let tape_lines = if config.tape {
+                fits.min(cap.unwrap_or(usize::MAX)).min(TAPE_CAPACITY)
+            } else {
+                0
+            };
+            // A tape that fills the height spreads the leftover (under one line) over its lines,
+            // a fraction of a pixel each, so its top ink is exactly the margin. Glyphs snap to
+            // whole pixel rows when drawn, so the text stays crisp.
+            let line_height = if tape_lines > 0 && tape_lines == fits {
+                area / (fits as f32 - 0.5)
+            } else {
+                natural_line
+            };
+            (tape_lines, line_height)
         };
-        // A tape that fills the height spreads the leftover (under one line) over its lines, a
-        // fraction of a pixel each, so its top ink is exactly the margin. Glyphs snap to whole
-        // pixel rows when drawn, so the text stays crisp.
-        let line_height = if tape_lines > 0 && tape_lines == fits {
-            area / (fits as f32 - 0.5)
-        } else {
-            natural_line
-        };
+        let capped = lines_for(config.tape_lines);
+        let full = lines_for(None);
+        let (tape_lines, line_height) = capped;
 
         // Steno pads: a squarish top with slightly softened corners and a fully round bottom.
         // Where two keys of a column go together (`T` over `K`) the corners that face each other
@@ -677,6 +686,8 @@ impl Renderer {
             tape_bottom,
             line_height,
             tape_lines,
+            capped,
+            full,
             step: 0,
             paper_left: pad_x,
             paper_right,
@@ -842,6 +853,16 @@ impl Renderer {
         self.tape_lines
     }
 
+    /// Show the tape at full height (`true`: a `{:tape:peek}` stroke is held) or as configured.
+    /// The tape is drawn again when that changes how many lines it has.
+    fn set_peek(&mut self, on: bool) {
+        let (lines, height) = if on { self.full } else { self.capped };
+        if (lines, height) != (self.tape_lines, self.line_height) {
+            (self.tape_lines, self.line_height) = (lines, height);
+            self.layers.epoch += 1;
+        }
+    }
+
     /// Draw everything. `pixmap` must be [`Self::size`].
     pub fn draw(&mut self, snapshot: &OverlaySnapshot, pixmap: &mut PixmapMut) {
         self.draw_view(snapshot, ViewState::default(), pixmap);
@@ -856,6 +877,7 @@ impl Renderer {
         view: ViewState,
         pixmap: &mut PixmapMut,
     ) {
+        self.set_peek(snapshot.tape_peek);
         let tape_shown = self.tape_lines > 0 && snapshot.lookup.is_none() && !view.tape_hidden;
         // A stroke still being pressed is the newest line, drawn live; the lines above it are
         // the background, redrawn only when they, or where the live line pushes them, change
@@ -1501,7 +1523,9 @@ impl Renderer {
             .preview
             .as_ref()
             .filter(|preview| self.config.preview && preview.chord == snapshot.chord);
-        (snapshot.chord != 0).then(|| TapeEntry {
+        // A `{:tape:peek}` held is going on no tape: no live line for it, so the tape it shows
+        // is only what was written
+        (snapshot.chord != 0 && !snapshot.tape_peek).then(|| TapeEntry {
             seq: 0,
             stroke: snapshot.chord,
             text: preview
@@ -3594,6 +3618,65 @@ mod tests {
             ..OverlayConfig::default()
         };
         assert_eq!(Renderer::new(&off, 1, 1900).unwrap().tape_lines(), 0);
+    }
+
+    #[test]
+    fn a_peek_shows_the_capped_tape_at_full_height_until_it_ends() {
+        let capped = OverlayConfig {
+            tape_lines: Some(6),
+            ..OverlayConfig::default()
+        };
+        let full = Renderer::new(&OverlayConfig::default(), 1, 1900).unwrap();
+        let mut renderer = Renderer::new(&capped, 1, 1900).unwrap();
+        let (w, h) = renderer.size();
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        let resting = OverlaySnapshot::default();
+        let peeking = OverlaySnapshot {
+            tape_peek: true,
+            ..OverlaySnapshot::default()
+        };
+        renderer.draw(&resting, &mut pixmap.as_mut());
+        assert_eq!(renderer.tape_lines(), 6);
+        let epoch = renderer.layers.epoch;
+        renderer.draw(&peeking, &mut pixmap.as_mut());
+        assert_eq!(renderer.tape_lines(), full.tape_lines());
+        assert!((renderer.line_height - full.line_height).abs() < f32::EPSILON);
+        assert!(renderer.layers.epoch > epoch, "the tape is drawn again");
+        // Held on: nothing more to redraw for it
+        let epoch = renderer.layers.epoch;
+        renderer.draw(&peeking, &mut pixmap.as_mut());
+        assert_eq!(renderer.layers.epoch, epoch);
+        renderer.draw(&resting, &mut pixmap.as_mut());
+        assert_eq!(renderer.tape_lines(), 6);
+        assert!(renderer.layers.epoch > epoch);
+
+        // The peek's own chord held draws no live line
+        let held = OverlaySnapshot {
+            chord: 0b110,
+            held: 0b110,
+            ..peeking.clone()
+        };
+        assert!(renderer.live_entry(&held).is_none());
+        assert!(renderer
+            .live_entry(&OverlaySnapshot {
+                tape_peek: false,
+                ..held
+            })
+            .is_some());
+
+        // No tape, no peek; an uncapped tape is already full
+        let off = OverlayConfig {
+            tape: false,
+            ..OverlayConfig::default()
+        };
+        let mut off = Renderer::new(&off, 1, 1900).unwrap();
+        off.draw(&peeking, &mut pixmap.as_mut());
+        assert_eq!(off.tape_lines(), 0);
+        let mut uncapped = Renderer::new(&OverlayConfig::default(), 1, 1900).unwrap();
+        uncapped.draw(&resting, &mut pixmap.as_mut());
+        let epoch = uncapped.layers.epoch;
+        uncapped.draw(&peeking, &mut pixmap.as_mut());
+        assert_eq!(uncapped.layers.epoch, epoch);
     }
 
     #[test]

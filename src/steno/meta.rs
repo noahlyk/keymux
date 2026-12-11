@@ -671,7 +671,7 @@ pub(crate) static KNOWN: &[KnownMeta] = &[
     KnownMeta {
         name: "tape",
         run: |ctx, param| super::overlay_control::meta_action(ctx, "tape", param),
-        verbs: &["show", "hide", "toggle", "clear"],
+        verbs: &["show", "hide", "toggle", "clear", "peek"],
         bare_ok: false,
         whole_entry: false,
         check: fine,

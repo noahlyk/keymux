@@ -874,6 +874,16 @@ impl Translator {
             })
     }
 
+    /// Whether the stroke's own dictionary entry is `{:tape:peek}` (see
+    /// [`super::overlay_control::is_peek`]): asked on every key that goes down, so one lookup.
+    #[must_use]
+    pub fn is_tape_peek(&self, stroke: u32) -> bool {
+        self.dict
+            .as_dictionary()
+            .lookup(&[stroke])
+            .is_some_and(super::overlay_control::is_peek)
+    }
+
     /// What `stroke` on its own would look up to if it were struck now, for
     /// `{:outline:explain}`: one lookup as a stroke makes it (the dictionaries, then a plugin's
     /// reading after the text on screen, then a suffix key folded off), never a longer

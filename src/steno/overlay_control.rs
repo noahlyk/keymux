@@ -1,5 +1,5 @@
 //! Runtime overlay controls a dictionary entry can carry: `{:overlay:hide}`, `{:tape:toggle}`,
-//! `{:keyboard:show}`, `{:tape:clear}`, `{:lookup:toggle}`.
+//! `{:keyboard:show}`, `{:tape:clear}`, `{:tape:peek}`, `{:lookup:toggle}`.
 //!
 //! The bare `{:lookup}` is not one of these: it makes the engine command `lookup`
 //! ([`super::meta`]), the same as the legacy alias `{PLOVER:lookup}`.
@@ -9,6 +9,12 @@
 //! process ([`ViewState`]), so a restart of it goes back to the configured start, and a config
 //! reload leaves it alone. With no overlay running they do nothing. They type nothing: the
 //! meta makes an engine command (see `Engine::run_command`) and no text.
+//!
+//! `{:tape:peek}` is the one that acts while its keys are held rather than when they come up:
+//! the engine sees its stroke complete under the fingers and shows the tape at full height (as
+//! with no `tape_lines` cap) until every key of the chord is up again; the stroke itself is then
+//! swallowed (see `StenoEngine::press`). An entry is a peek only when it is that meta alone
+//! ([`is_peek`]).
 
 use super::action::Action;
 use super::formatter::Context;
@@ -47,6 +53,9 @@ pub enum Control {
     View(ViewCommand),
     /// Empty the overlay's tape (the tape file keeps its lines)
     ClearTape,
+    /// Show the tape at full height while the stroke's keys are held (acted on at press time,
+    /// so running it on release does nothing)
+    PeekTape,
     /// Open, close or toggle the live lookup
     Lookup(Verb),
 }
@@ -71,6 +80,14 @@ pub fn is_in(text: &str) -> bool {
             .any(|name| lower.contains(&format!("{{:{name}:")))
 }
 
+/// Whether an entry is exactly `{:tape:peek}` (any case, spaces around it allowed): the entries
+/// whose stroke shows the full tape while held.
+#[must_use]
+#[allow(clippy::literal_string_with_formatting_args)] // a meta, not a format
+pub fn is_peek(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("{:tape:peek}")
+}
+
 /// The control `name` and `param` mean (`tape`, `clear`), or `None` for anything else.
 #[must_use]
 pub fn parse(name: &str, param: &str) -> Option<Control> {
@@ -86,6 +103,7 @@ pub fn parse(name: &str, param: &str) -> Option<Control> {
         "overlay" => view(Part::Overlay),
         "keyboard" => view(Part::Keyboard),
         "tape" if param == "clear" => Some(Control::ClearTape),
+        "tape" if param == "peek" => Some(Control::PeekTape),
         "tape" => view(Part::Tape),
         "lookup" => match param.as_str() {
             "open" => Some(Control::Lookup(Verb::Show)),
@@ -158,6 +176,7 @@ mod tests {
         assert_eq!(parse("tape", "hide"), view(Part::Tape, Verb::Hide));
         assert_eq!(parse("tape", "toggle"), view(Part::Tape, Verb::Toggle));
         assert_eq!(parse("tape", "clear"), Some(Control::ClearTape));
+        assert_eq!(parse("tape", "peek"), Some(Control::PeekTape));
         assert_eq!(parse("keyboard", "show"), view(Part::Keyboard, Verb::Show));
         assert_eq!(parse("keyboard", "hide"), view(Part::Keyboard, Verb::Hide));
         assert_eq!(
@@ -172,6 +191,17 @@ mod tests {
         );
         // Case does not matter, as with every other meta
         assert_eq!(parse("Overlay", "HIDE"), view(Part::Overlay, Verb::Hide));
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)] // metas, not formats
+    fn only_the_peek_meta_alone_is_a_peek() {
+        assert!(is_peek("{:tape:peek}"));
+        assert!(is_peek(" {:TAPE:Peek} "));
+        assert!(!is_peek("{:tape:toggle}"));
+        assert!(!is_peek("{:tape:peek}cat"));
+        assert!(!is_peek("peek"));
+        assert!(is_in("{:tape:peek}"), "a command that never repeats");
     }
 
     #[test]

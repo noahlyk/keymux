@@ -179,6 +179,10 @@ pub struct OverlaySnapshot {
     /// preview as what the stroke resolves to, written that way
     #[serde(default)]
     pub outline: Option<bool>,
+    /// A `{:tape:peek}` stroke is held: the tape shows at full height, uncapped by
+    /// `tape_lines`, until its keys are all up
+    #[serde(default)]
+    pub tape_peek: bool,
     /// The tape replayed: which characters of each line are still on screen. The daemon's own
     /// bookkeeping for `TapeEntry::gone`; never sent to an overlay.
     #[serde(skip)]
@@ -243,6 +247,7 @@ impl OverlayHub {
             state.last = 0;
             state.lookup = None;
             state.preview = None;
+            state.tape_peek = false;
             true
         });
     }
@@ -381,6 +386,16 @@ impl OverlayHub {
             }
             state.preview = Some(preview);
             true
+        });
+    }
+
+    /// A `{:tape:peek}` stroke went down (`true`) or all its keys came up (`false`): see
+    /// [`OverlaySnapshot::tape_peek`]. Wakes the overlay only on a change.
+    pub fn set_peek(&self, on: bool) {
+        self.update(|state| {
+            let changed = state.tape_peek != on;
+            state.tape_peek = on;
+            changed
         });
     }
 
@@ -624,6 +639,26 @@ mod tests {
         assert_eq!(state.controls.back().unwrap().0, state.control_seq);
         // Each one wakes the overlay, even though the toggle is the same again
         assert_eq!(state.generation, CONTROLS_KEPT as u64 + 2);
+    }
+
+    #[test]
+    fn a_peek_wakes_the_overlay_once_and_leaving_the_layer_ends_it() {
+        let hub = OverlayHub::default();
+        hub.set_layer(Some("steno"));
+        hub.set_peek(true);
+        let on = hub.snapshot();
+        assert!(on.tape_peek);
+        hub.set_peek(true);
+        assert_eq!(
+            hub.snapshot().generation,
+            on.generation,
+            "no change, no wake"
+        );
+        hub.set_peek(false);
+        assert!(!hub.snapshot().tape_peek);
+        hub.set_peek(true);
+        hub.set_layer(None);
+        assert!(!hub.snapshot().tape_peek);
     }
 
     #[test]

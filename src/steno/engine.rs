@@ -150,6 +150,9 @@ pub struct StenoEngine {
     launcher: Launcher,
     /// Shows on the overlay what the chord held would type (see [`super::preview`])
     preview: Preview,
+    /// A `{:tape:peek}` stroke went down in the chord held: the overlay shows the full tape
+    /// until every key of the chord is up, and the stroke types nothing
+    peeking: bool,
 }
 
 /// Whether and where the chord held is previewed.
@@ -321,6 +324,7 @@ impl StenoEngine {
             source: Some(source),
             launcher: runtime.launcher,
             preview: Preview::Off,
+            peeking: false,
         })
     }
 
@@ -601,7 +605,29 @@ impl StenoEngine {
         self.chord.clear();
         self.arming = None;
         self.repeating = None;
+        self.end_peek();
         self.publish_keys();
+    }
+
+    /// The chord held is a `{:tape:peek}` stroke (its own entry, keys landing in any order): show
+    /// the full tape from now until every key is up. Once on it stays on, whatever other keys join.
+    /// Not while the dictionaries load (the stroke waits in the backlog like any other), nor while
+    /// a lookup or the add window takes the keys.
+    fn start_peek(&mut self) {
+        if self.peeking || self.loading || self.lookup.is_some() || !self.chord.is_fresh() {
+            return;
+        }
+        if self.translator.is_tape_peek(self.chord.pending()) {
+            self.peeking = true;
+            self.hub.set_peek(true);
+        }
+    }
+
+    /// Back to the configured tape height.
+    fn end_peek(&mut self) {
+        if std::mem::take(&mut self.peeking) {
+            self.hub.set_peek(false);
+        }
     }
 
     /// A stroke key went down.
@@ -621,18 +647,24 @@ impl StenoEngine {
             }
             self.publish_keys();
             if self.chord.pending() != pending {
+                self.start_peek();
                 self.request_preview();
             }
         }
     }
 
     /// Preview what the chord held would type if let go now (see [`super::preview`]): only
-    /// with the preview on, an overlay subscribed to see it showing the tape (no lookup open),
-    /// the dictionaries in, and a stroke of its own in progress (not one already sent early, nor
-    /// one following an outline, which types notation instead).
+    /// with the preview on, no `{:tape:peek}` held (it types nothing and has no live line), an
+    /// overlay subscribed to see it showing the tape (no lookup open), the dictionaries in, and a
+    /// stroke of its own in progress (not one already sent early, nor one following an outline,
+    /// which types notation instead).
     fn request_preview(&mut self) {
         let chord = self.chord.pending();
-        let wanted = chord != 0 && self.chord.is_fresh() && self.lookup.is_none() && !self.loading;
+        let wanted = chord != 0
+            && self.chord.is_fresh()
+            && self.lookup.is_none()
+            && !self.loading
+            && !self.peeking;
         let base = Self::preview_base(&self.outline, self.raw_shadow.as_ref(), &self.translator);
         match (&mut self.preview, base) {
             (Preview::Off, _) => {}
@@ -763,15 +795,27 @@ impl StenoEngine {
         self.arming = None;
         self.repeating = None;
         let released = bit & !still_held;
+        // A peek holds the stroke whole until its last key is up: nothing is sent early
         let finished = self
             .chord
             .release(released)
-            .or_else(|| self.sent_early(released));
+            .or_else(|| (!self.peeking).then(|| self.sent_early(released)).flatten());
         let Some(stroke) = finished else {
             self.publish_keys();
             return None;
         };
         self.cancel_preview();
+        if self.peeking {
+            self.end_peek();
+            // The peek did its work while held: it types nothing, takes no place in the history
+            // or on the tape, and is not a stroke to double tap. The keyboard shows it struck and
+            // cleared, as for any other control.
+            if self.translator.is_tape_peek(stroke) {
+                self.hub.set_keys(stroke, self.chord.held());
+                self.hub.clear_keys();
+                return None;
+            }
+        }
         self.last = Some((stroke, now));
         // Say the keys are up before translating, not after: the overlay lights the finished
         // stroke the moment the last key leaves
@@ -1567,6 +1611,9 @@ impl StenoEngine {
         match parse(name, param) {
             Some(Control::View(command)) => self.hub.control(command),
             Some(Control::ClearTape) => self.hub.clear_tape(),
+            // Acted on while its keys were held (see `start_peek`); a peek stroke that reaches
+            // here (struck while the dictionaries loaded) has nothing left to do
+            Some(Control::PeekTape) => {}
             Some(Control::Lookup(verb)) => match (verb, self.lookup.is_some()) {
                 (Verb::Show | Verb::Toggle, false) => self.open_lookup(),
                 (Verb::Hide | Verb::Toggle, true) => self.close_lookup(),
@@ -1726,6 +1773,7 @@ impl StenoEngine {
                 }),
             ),
             preview: Preview::Off,
+            peeking: false,
         }
     }
 
@@ -3046,6 +3094,95 @@ mod tests {
             1,
             "only the lookup stroke itself"
         );
+    }
+
+    /// The keys of the stroke written `text`, in steno order.
+    fn keys_of(engine: &StenoEngine, text: &str) -> Vec<KeyCode> {
+        let bits = Layout::plover().parse_stroke(text).unwrap();
+        (0..32)
+            .filter(|bit| bits & (1 << bit) != 0)
+            .map(|bit| key_for(engine, 1 << bit))
+            .collect()
+    }
+
+    #[allow(clippy::literal_string_with_formatting_args)] // a meta, not a format
+    const PEEK_DICT: &str = r#"{"PHRO*T": "{:tape:peek}", "KAT": "cat", "PHRO": "plo", "PHRO*TS": "plots", "*": "=undo"}"#;
+
+    #[test]
+    fn a_peek_shows_the_full_tape_while_held_and_types_nothing() {
+        let (mut engine, hub) = engine_with_hub(PEEK_DICT);
+        strike(&mut engine, "KAT");
+        let now = Instant::now();
+        let keys = keys_of(&engine, "PHRO*T");
+        // The keys land one by one: on the moment the chord is the peek, not before
+        for (i, &key) in keys.iter().enumerate() {
+            assert!(!hub.snapshot().tape_peek, "on before key {i}");
+            engine.press(key, now);
+        }
+        assert!(
+            hub.snapshot().tape_peek,
+            "on with every key down, before any is up"
+        );
+        assert_eq!(
+            hub.snapshot().held,
+            stroke_of("PHRO*T"),
+            "the keys light as ever"
+        );
+        // And come up one by one: still on until the last
+        let (last, rest) = keys.split_last().unwrap();
+        for &key in rest {
+            assert_eq!(engine.release_at(key, now), None);
+            assert!(hub.snapshot().tape_peek, "off before every key is up");
+        }
+        assert_eq!(engine.release_at(*last, now), None, "it types nothing");
+        let state = hub.snapshot();
+        assert!(!state.tape_peek);
+        assert_eq!(state.tape.len(), 1, "never on the tape");
+        assert_eq!((state.chord, state.held), (0, 0));
+        assert_eq!(state.control_seq, 0, "not a view command");
+        assert_eq!(engine.translator.text(), "cat");
+        // Not in the history: undo takes back the word before it
+        strike(&mut engine, "*");
+        assert_eq!(engine.translator.text(), "");
+    }
+
+    #[test]
+    fn a_peek_stays_on_when_another_key_joins_and_that_stroke_is_translated() {
+        let (mut engine, hub) = engine_with_hub(PEEK_DICT);
+        let now = Instant::now();
+        for key in keys_of(&engine, "PHRO*T") {
+            engine.press(key, now);
+        }
+        let s = key_for(&engine, stroke_of("-S"));
+        engine.press(s, now);
+        assert!(hub.snapshot().tape_peek, "once on, it stays on");
+        let mut out = None;
+        for key in keys_of(&engine, "PHRO*TS") {
+            out = engine.release_at(key, now).or(out);
+        }
+        assert!(!hub.snapshot().tape_peek);
+        assert_eq!(engine.translator.text(), "plots");
+        assert!(out.is_some());
+    }
+
+    #[test]
+    fn a_peek_held_never_repeats_and_letting_go_of_the_layer_ends_it() {
+        let (mut engine, hub) = engine_with_hub(PEEK_DICT);
+        let keys = keys_of(&engine, "PHRO*T");
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        // A double tap held: no repeat, no text
+        strike_keys(&mut engine, &keys, t0);
+        for &key in &keys {
+            engine.press(key, t0 + ms(150));
+        }
+        assert!(hub.snapshot().tape_peek);
+        assert_eq!(engine.tick(t0 + ms(900)), None);
+        assert!(engine.repeating.is_none());
+        engine.discard_chord();
+        assert!(!hub.snapshot().tape_peek, "a discarded chord ends it");
+        assert_eq!(engine.translator.text(), "");
+        assert!(hub.snapshot().tape.is_empty());
     }
 
     /// Strike the stroke written `text`, all its keys down and up together.
