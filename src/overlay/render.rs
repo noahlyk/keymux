@@ -5331,8 +5331,13 @@ mod tests {
         let bits = parse_stroke(stroke).unwrap();
         let snapshot = OverlaySnapshot {
             layer: Some("steno".into()),
-            held: if held { bits } else { 0 },
-            chord: bits,
+            // Not `held`: these keys are up while another of the stroke is still down
+            held: if held {
+                bits
+            } else {
+                parse_stroke("-Z").unwrap()
+            },
+            chord: bits | parse_stroke("-Z").unwrap(),
             ..OverlaySnapshot::default()
         };
         renderer.draw(&snapshot, &mut pixmap.as_mut());
