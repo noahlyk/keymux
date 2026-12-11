@@ -773,6 +773,9 @@ impl StenoEngine {
         };
         self.cancel_preview();
         self.last = Some((stroke, now));
+        // Say the keys are up before translating, not after: the overlay lights the finished
+        // stroke the moment the last key leaves
+        self.hub.set_keys(stroke, self.chord.held());
         self.on_stroke(stroke, false)
     }
 

@@ -314,6 +314,13 @@ impl OverlayHub {
     /// A stroke key went down or up. A preview for other keys goes.
     pub fn set_keys(&self, chord: u32, held: u32) {
         self.update(|state| {
+            // Keys still coming up from a stroke already sent: the keyboard keeps showing that
+            // stroke whole, not what is left of it
+            let held = if chord == 0 && held & !state.last == 0 {
+                0
+            } else {
+                held
+            };
             let changed = state.chord != chord || state.held != held;
             if chord != 0 {
                 state.last = chord;
@@ -893,5 +900,18 @@ mod tests {
             hub.wake();
             assert_eq!(waiter.join().unwrap(), None);
         });
+    }
+
+    #[test]
+    fn keys_left_down_from_a_sent_stroke_do_not_redraw_it_piece_by_piece() {
+        let hub = OverlayHub::default();
+        hub.set_keys(0b11, 0b11);
+        hub.clear_keys();
+        hub.set_keys(0, 0b01);
+        let state = hub.snapshot();
+        assert_eq!((state.chord, state.held, state.last), (0, 0, 0b11));
+        // A key outside it is a new stroke
+        hub.set_keys(0b100, 0b100);
+        assert_eq!(hub.snapshot().held, 0b100);
     }
 }

@@ -173,7 +173,7 @@ pub fn run(config: OverlayConfig, source: Source, always: bool) -> Result<()> {
 
 /// How long a part-released stroke waits before it is drawn so: a stroke's keys come up within
 /// a few tens of milliseconds, and each in-between frame would flicker.
-const RELEASE_SETTLE: Duration = Duration::from_millis(25);
+const RELEASE_SETTLE: Duration = Duration::from_millis(70);
 
 /// A multi-stroke lookup outline playing on the keyboard
 struct Animation {
@@ -392,7 +392,9 @@ impl Overlay {
         let on_layer = super::is_visible(&self.config, self.always, snapshot.layer.as_deref());
         let has_content = super::has_content(&self.config, self.view, &snapshot);
         // Keys come up one after another: draw a part-released stroke only if it stays that way
+        // (All keys up is the finished stroke, and is drawn at once.)
         let releasing = snapshot.chord != 0
+            && snapshot.held != 0
             && snapshot.chord == self.latest.chord
             && snapshot.held != self.latest.held
             && snapshot.held & !self.latest.held == 0;
