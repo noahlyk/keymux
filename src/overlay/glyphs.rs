@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 
 pub const BOLD: &[u8] = include_bytes!("../../assets/fonts/AtkinsonHyperlegible-Bold.ttf");
 
-/// Letters a theory's notation may use that the main font may lack (`Ō`, `Ʊ`, `Ŋ`...): a subset
+/// Letters a theory's notation may use that the main font may lack (`Ō`, `Ʊ`, `Ŋ`, `ə`...): a subset
 /// of Noto Sans Bold, drawn only for a character the main font has no glyph for.
 pub const FALLBACK: &[u8] = include_bytes!("../../assets/fonts/NotoSans-Bold-Notation.ttf");
 
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn every_letter_a_notation_may_use_draws_a_glyph() {
         let mut cache = GlyphCache::new(load_font(None, BOLD).unwrap(), 16.0);
-        for c in "ĀĒĪŌŪÔƱŠČŽŊÞāēīōūôʊšážŋþ".chars() {
+        for c in "ĀĒĪŌŪÔƱŠČŽŊÞəāēīōūôʊšážŋþ".chars() {
             let glyph = cache.get(c);
             assert!(
                 glyph.width > 0 && glyph.mask.iter().any(|&a| a > 0) && glyph.advance > 0.0,
