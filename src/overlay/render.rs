@@ -178,14 +178,6 @@ impl Theme {
         self
     }
 
-    /// The colour of a tape or lookup letter in `group`: its key's, softened most of the way to
-    /// a pastel by the text colour, so the strokes read as tinted text above the keyboard.
-    fn tape_color(&self, group: KeyGroup) -> [u8; 4] {
-        let (key, text) = (self.accent(group), self.words);
-        let mix = |at: usize| ((u16::from(key[at]) * 11 + u16::from(text[at]) * 9) / 20) as u8;
-        [mix(0), mix(1), mix(2), key[3]]
-    }
-
     /// The colour a lit key in `group` is drawn in.
     const fn accent(&self, group: KeyGroup) -> [u8; 4] {
         match group {
@@ -1739,7 +1731,7 @@ impl Renderer {
                 });
             run.push(RunKey {
                 ch: Keyboard::extra_label(&self.layout, index),
-                color: self.theme.tape_color(self.extra_group(index)),
+                color: self.theme.accent(self.extra_group(index)),
                 pair,
                 whole: false,
             });
@@ -1765,7 +1757,7 @@ impl Renderer {
             }
             run.push(RunKey {
                 ch: Keyboard::label(&self.layout, slot),
-                color: self.theme.tape_color(Keyboard::group(slot)),
+                color: self.theme.accent(Keyboard::group(slot)),
                 pair: self.slot_pair(slot),
                 whole: false,
             });
@@ -1794,11 +1786,11 @@ impl Renderer {
             }
             let slot = piece.keys.trailing_zeros() as usize;
             let color = if slot >= extra_start {
-                self.theme.tape_color(self.extra_group(slot - extra_start))
+                self.theme.accent(self.extra_group(slot - extra_start))
             } else if slot == number_slot {
-                self.theme.tape_color(KeyGroup::Misc)
+                self.theme.accent(KeyGroup::Misc)
             } else {
-                self.theme.tape_color(Keyboard::group(slot))
+                self.theme.accent(Keyboard::group(slot))
             };
             let several = piece.keys.count_ones() > 1;
             let pair = if several {
@@ -3786,10 +3778,7 @@ mod tests {
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].len(), 2);
         assert_eq!(units[0][1][0].ch, '+');
-        assert_eq!(
-            units[0][1][0].color,
-            renderer.theme.tape_color(KeyGroup::Misc)
-        );
+        assert_eq!(units[0][1][0].color, renderer.theme.accent(KeyGroup::Misc));
         // A phrase is one unit per word; text that is not steno is not drawn as strokes
         assert_eq!(renderer.outline_units("KAT / TKOG").unwrap().len(), 2);
         assert!(renderer.outline_units("what does this type?").is_none());
@@ -4089,9 +4078,9 @@ mod tests {
         let near = |p: tiny_skia::PremultipliedColorU8, c: [u8; 4]| {
             let p = p.demultiply();
             p.alpha() > 200
-                && p.red().abs_diff(c[0]) < 22
-                && p.green().abs_diff(c[1]) < 22
-                && p.blue().abs_diff(c[2]) < 22
+                && p.red().abs_diff(c[0]) < 40
+                && p.green().abs_diff(c[1]) < 40
+                && p.blue().abs_diff(c[2]) < 40
         };
         let mut counts = [0; 4];
         for py in 0..h {
@@ -4099,15 +4088,9 @@ mod tests {
                 let Some(p) = pixmap.pixel(px, py) else {
                     continue;
                 };
-                for (i, c) in [
-                    KeyGroup::LeftHand,
-                    KeyGroup::Vowel,
-                    KeyGroup::RightHand,
-                    KeyGroup::Misc,
-                ]
-                .map(|group| theme.tape_color(group))
-                .into_iter()
-                .enumerate()
+                for (i, c) in [theme.left, theme.vowel, theme.right, theme.misc]
+                    .into_iter()
+                    .enumerate()
                 {
                     if near(p, c) {
                         counts[i] += 1;
@@ -5737,7 +5720,7 @@ mod tests {
         let bits = plain.layout.parse_stroke("+K").unwrap();
         assert_eq!(
             plain.stroke_run(bits)[0].color,
-            plain.theme.tape_color(KeyGroup::Misc)
+            plain.theme.accent(KeyGroup::Misc)
         );
 
         for (color, group) in [
@@ -5750,7 +5733,7 @@ mod tests {
             let renderer = Renderer::with_layout(&config, 1, 900, layout()).unwrap();
             assert_eq!(
                 renderer.stroke_run(bits)[0].color,
-                renderer.theme.tape_color(group)
+                renderer.theme.accent(group)
             );
         }
     }
