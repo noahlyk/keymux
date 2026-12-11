@@ -1,0 +1,35 @@
+// keymux overlay theme, written by matugen from the Material palette of the wallpaper.
+// Template: examples/matugen/keymux-overlay-theme.ron in the keymux repository (see the README,
+// "Colours and frosted glass"). Edit the template, not the file it writes: it is written again
+// on every theme change, and the overlay reads it again each time.
+//
+// - Unlit keys: the palette's surface, see-through, so the compositor's blur behind them reads
+//   as frosted glass tinted like the rest of the desktop; a faint outline and a soft dark rim.
+// - Lit keys: the usual four groups (left hand amber, vowels blue, right hand purple, star / # /
+//   join green), each turned toward the palette's primary colour (harmonize moves a hue at most
+//   15 degrees), so they sit in the palette and stay four clearly different colours whatever the
+//   wallpaper is. Their letters are the palette's darkest primary tone.
+// - The tape's text and the letters on unlit keys (nearly clear) float over any window, so they
+//   are always the dark scheme's light text on a dark halo, in light mode too.
+(
+    key: "{{ colors.surface_container.default.hex }}38",
+    outline: "{{ colors.outline.default.hex }}a0",
+    rim: "{{ colors.shadow.default.hex }}46",
+    rim_lit: "{{ colors.shadow.default.hex }}5a",
+    label: "{{ colors.on_surface.dark.hex }}f0",
+    label_lit: "{{ colors.on_primary_fixed.default.hex }}",
+
+    left: "{{ "#eba04e" | to_color | harmonize: {{ colors.primary.default.hex }} }}",
+    vowel: "{{ "#4ea6dc" | to_color | harmonize: {{ colors.primary.default.hex }} }}",
+    right: "{{ "#a47bdf" | to_color | harmonize: {{ colors.primary.default.hex }} }}",
+    misc: "{{ "#6db57f" | to_color | harmonize: {{ colors.primary.default.hex }} }}",
+
+    words: "{{ colors.on_surface.dark.hex }}",
+    strokes: "{{ colors.on_surface_variant.dark.hex }}",
+    gone: "{{ colors.outline.dark.hex }}",
+    unmatched: "{{ colors.error.dark.hex }}",
+    hint: "{{ "#62bab0" | to_color | harmonize: {{ colors.primary.default.hex }} }}",
+    resolved: "{{ colors.tertiary.dark.hex }}",
+    shadow: "{{ colors.surface.dark.hex }}",
+    panel: "{{ colors.surface.default.hex }}",
+)

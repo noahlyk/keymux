@@ -1403,8 +1403,8 @@ window's verdict colours are not part of the theme.
 
 ```ron
 (
-    key: "#1a191f8c",
-    outline: "#77747e70",
+    key: "#1a191f38",
+    outline: "#77747ea0",
     left: "#f59a60",
     vowel: "#67a1e5",
     right: "#9c7de3",
@@ -1417,7 +1417,7 @@ is a [matugen](https://github.com/InioX/matugen) template that writes the theme 
 Material palette: see-through surface-tinted unlit keys with a faint outline, lit keys in the
 usual four groups (amber, blue, purple, green) each turned toward the palette's primary colour
 (matugen's `harmonize`, at most 15 degrees, so the four stay clearly apart), and the tape's text
-always light on a dark halo, since it floats over any window. Add it to matugen's config
+and the unlit keys' letters always light on a dark halo, since they float over any window. Add it to matugen's config
 (DankMaterialShell runs these user templates on every theme change):
 
 ```toml
