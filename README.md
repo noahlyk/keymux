@@ -1075,7 +1075,7 @@ already has it as `PHRUP` and `PHR*UP`, and you can add your own to any dictiona
   the `{:firstup}` and `{:transparent}` markers. A query that looks like an entry and finds
   entries (`^ing`, `{.}`) is not fingerspelled. Words that start with what you've typed
   follow them. The best one is played on the overlay's keyboard:
-  its first stroke is lit, and an outline of several strokes (`ED/+-D`) steps through them one
+  its first stroke is lit at full strength, exactly as a held stroke is drawn, and an outline of several strokes (`ED/+-D`) steps through them one
   at a time (about a second each, looping), the stroke being shown at full strength in the
   outline's text and the others dimmed. A one-stroke outline just stays lit. The overlay does no
   work (no timer, no redraws) unless a several-stroke outline is showing.

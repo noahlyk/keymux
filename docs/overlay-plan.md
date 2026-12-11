@@ -313,7 +313,9 @@ keys are plain QWERTY input to a query buffer, all swallowed so nothing reaches 
   which is fine for a CLI command and not for every key press.
 - **Overlay.** The lookup replaces the tape, bottom-up like it: a `LOOKUP` label and the query
   with a caret sit just above the keyboard, the results above them with the best nearest, and
-  the best result's outline is played on the keyboard, dimly lit like a stroke in progress. One
+  the best result's outline is played on the keyboard, lit at full strength like a held stroke
+  and grouped as that outline is written (keys held meanwhile take over, and the hint is then
+  dim beside them). One
   stroke stays lit. Several take turns (`anim.rs`: 900 ms each, looping, from when that outline
   appeared; a new best outline starts over, typing more of the same one carries on), and the
   outline's text keeps the stroke being shown at full strength and dims the rest to half instead of

@@ -1066,8 +1066,8 @@ impl Renderer {
         let Some(keyboard) = &self.keyboard else {
             return;
         };
-        // A lookup lights a stroke of its best result, dimly, like a stroke in progress: the first
-        // for a single stroke, and for several the one whose turn it is (see `anim`)
+        // A lookup lights a stroke of its best result: the first for a single stroke, and for
+        // several the one whose turn it is (see `anim`)
         let mut hint = snapshot.lookup.as_ref().map_or(0, |lookup| {
             let strokes = Self::lookup_strokes(lookup);
             if strokes.is_empty() {
@@ -1077,11 +1077,22 @@ impl Renderer {
             }
         });
         // Let go, the keyboard keeps the last stroke, drawn exactly as when its keys were held:
-        // full strength and the same groups. In the add window that is its outline; a lookup's
-        // own hint is left dim. The next keys down take over, dimming as they ever do.
+        // full strength and the same groups. In the add window that is its outline; in a lookup
+        // it is the stroke of the best result being shown, also at full strength, grouped as
+        // that outline is written. The next keys down take over, dimming as they ever do (with a
+        // lookup open, its hint is then drawn dim beside them).
         let pinned;
+        let lookup_hint = matches!(&snapshot.lookup, Some(lookup) if lookup.mode != LookupMode::Add)
+            && hint != 0
+            && snapshot.chord == 0;
         let shown = match &snapshot.lookup {
-            Some(lookup) if lookup.mode != LookupMode::Add => 0,
+            Some(lookup) if lookup.mode != LookupMode::Add => {
+                if lookup_hint {
+                    hint
+                } else {
+                    0
+                }
+            }
             Some(_) if hint != 0 => hint,
             _ if snapshot.chord != 0 => snapshot.chord,
             _ => snapshot.last,
@@ -1105,7 +1116,7 @@ impl Renderer {
         // is drawn as its keys, each with the group's label.
         let note_groups = match &self.notation {
             Some(notation) if self.config.merge_keys && lit != 0 => {
-                let split = if snapshot.chord == 0 && hint != 0 {
+                let split = if lookup_hint || (snapshot.chord == 0 && hint != 0) {
                     self.hint_split(snapshot)
                 } else {
                     self.chord_split(lit)
@@ -4824,16 +4835,12 @@ mod tests {
         };
         assert_ne!(region(&tape_pixels), region(&lookup_pixels));
 
-        // The hinted key (T-) is lit in the accent, dimmer than a held key
+        // The hinted key (T-) is lit in the accent at full strength, as a held key is
         let t = renderer.keyboard.as_ref().unwrap().keys[1];
         let pixel = lookup_pixels
             .pixel((t.x + 2.0) as u32, (t.y + t.h / 2.0) as u32)
             .unwrap();
-        assert!(
-            pixel.alpha() > 100 && pixel.alpha() < 200,
-            "{}",
-            pixel.alpha()
-        );
+        assert_eq!(pixel.alpha(), 255);
         assert!(
             pixel.red() > pixel.blue(),
             "the left hand's amber accent, not the unlit key"
