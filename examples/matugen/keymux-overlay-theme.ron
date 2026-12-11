@@ -19,10 +19,10 @@
     label: "{{ colors.on_surface.dark.hex }}f0",
     label_lit: "{{ colors.on_primary_fixed.default.hex }}",
 
-    left: "{{ "#eba04e" | to_color | harmonize: {{ colors.primary.default.hex }} }}",
-    vowel: "{{ "#4ea6dc" | to_color | harmonize: {{ colors.primary.default.hex }} }}",
-    right: "{{ "#a47bdf" | to_color | harmonize: {{ colors.primary.default.hex }} }}",
-    misc: "{{ "#6db57f" | to_color | harmonize: {{ colors.primary.default.hex }} }}",
+    left: "{{ colors.secondary.dark.hex | blend: {{ "#ff8040" | to_color }}, 0.3 | set_saturation: 80.0 | set_lightness: 68.0 }}",
+    vowel: "{{ colors.tertiary.dark.hex | blend: {{ "#ff8040" | to_color }}, 0.3 | set_saturation: 80.0 | set_lightness: 84.0 }}",
+    right: "{{ colors.primary.dark.hex | set_saturation: 85.0 | set_lightness: 72.0 }}",
+    misc: "#5fe0b0",
 
     words: "{{ colors.on_surface.dark.hex }}",
     strokes: "{{ colors.on_surface_variant.dark.hex }}",
