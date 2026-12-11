@@ -91,6 +91,8 @@ pub struct StenoEngine {
     hub: &'static OverlayHub,
     /// The lookup that is open right now. While it is, keys are QWERTY input to it.
     lookup: Option<Lookup>,
+    /// The history's length when a one-shot wrap was armed (see [`Self::drop_undone_wrap`])
+    once_armed_at: Option<usize>,
     /// Finds the open lookup's rows off this thread; tests, which look at the result at once,
     /// have none and find them here
     lookup_search: Option<LookupSearch>,
@@ -295,6 +297,7 @@ impl StenoEngine {
             disabled_in_game_mode,
             hub: OverlayHub::global(),
             lookup: None,
+            once_armed_at: None,
             lookup_search: (!cfg!(test)).then(|| LookupSearch::new(OverlayHub::global())),
             notation: Notation::plain(layout.clone()),
             layout,
@@ -381,6 +384,20 @@ impl StenoEngine {
         }
     }
 
+    /// A one-shot wrap (`{:surround:once:...}`) is not in the history, so taking back what it
+    /// wrapped would arm it again for the next word: once undo is back where it was armed, it
+    /// goes too. `before` is the history's length before the stroke.
+    fn drop_undone_wrap(&mut self, before: Option<usize>) {
+        let (Some(armed_at), Some(before)) = (self.once_armed_at, before) else {
+            return;
+        };
+        let now = self.translator.history_len();
+        if now < before && now <= armed_at {
+            self.translator.disarm_surround();
+            self.once_armed_at = None;
+        }
+    }
+
     /// Whether the open window is defining a translation.
     pub fn adding(&mut self) -> bool {
         self.lookup.as_mut().is_some_and(|l| l.form().is_some())
@@ -448,7 +465,8 @@ impl StenoEngine {
         };
         let strokes = lookup.form_strokes();
         let key = strokes.as_ref().map(|s| lookup.key_of(s));
-        let now = strokes.as_ref().and_then(|s| lookup.typed_by(&base, s));
+        // Only a dictionary's own entry is replaced: what a plugin makes of it is no loss
+        let now = strokes.as_ref().and_then(|s| Lookup::entry_of(&base, s));
         let Some(form) = lookup.form() else {
             return;
         };
@@ -1031,6 +1049,7 @@ impl StenoEngine {
         // Armed by `{:outline:next}` or `{:outline:explain}`, or following the outline one
         // started: the stroke types notation instead of translating or acting
         // The wrap mode wraps each word: armed afresh before each stroke
+        let history = self.once_armed_at.map(|_| self.translator.history_len());
         if let Some(wrap) = &self.wrap_each {
             self.translator.arm_surround(wrap);
         }
@@ -1055,6 +1074,7 @@ impl StenoEngine {
             }
             super::outline_control::Mode::Raw(style) => self.raw_stroke(style, stroke),
         };
+        self.drop_undone_wrap(history);
         // What an outline mode made of this stroke is for its own tape line only
         let (resolution, line_style) = (self.resolution.take(), self.line_style.take());
         // A transparent stroke is on the tape (dimmed, marked `~` in the file) but not part of
@@ -1518,6 +1538,7 @@ impl StenoEngine {
                 // nothing (a transparent one): armed now, for the next text typed
                 if let Some(once) = super::meta::surround_once(args) {
                     self.translator.arm_surround(&once);
+                    self.once_armed_at = Some(self.translator.history_len());
                 }
             }
             "surround" => {
@@ -1684,6 +1705,7 @@ impl StenoEngine {
             disabled_in_game_mode: true,
             hub: OverlayHub::global(),
             lookup: None,
+            once_armed_at: None,
             lookup_search: None,
             notation: Notation::plain(Layout::plover()),
             layout: Layout::plover(),
@@ -2826,6 +2848,23 @@ mod tests {
         engine.lookup_input(LookupKey::Char('x'));
         engine.lookup_input(LookupKey::Enter);
         assert!(!engine.lookup_active());
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)] // commands, not formats
+    fn undoing_what_a_one_shot_wrap_wrapped_drops_the_wrap() {
+        let (mut engine, _hub) = engine_with_hub(
+            r#"{"WR*P": "{:transparent}{:surround:once:`}", "KAT": "cat", "TKOG": "dog", "*": "=undo"}"#,
+        );
+        let typed = |engine: &mut StenoEngine, strokes: &str| {
+            for stroke in strokes.split(' ') {
+                engine.translate(stroke_of(stroke), false);
+            }
+            engine.translator.text()
+        };
+        assert_eq!(typed(&mut engine, "KAT WR*P TKOG"), "cat `dog`");
+        assert_eq!(typed(&mut engine, "*"), "cat");
+        assert_eq!(typed(&mut engine, "TKOG"), "cat dog");
     }
 
     #[test]

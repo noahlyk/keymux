@@ -7,7 +7,7 @@
 //! word, best first, and lights the first stroke of the best one on its keyboard. Esc or Enter
 //! closes it.
 
-use super::add_prompt::AddForm;
+use super::add_prompt::{AddForm, Outlook};
 use super::commands::proper_outlines_in;
 use super::layout::Layout;
 use super::notation::Notation;
@@ -27,6 +27,8 @@ const MAX_ROWS: usize = TAPE_CAPACITY;
 /// Words that merely start with the query are only suggested from this length on: a scan
 /// of the whole dictionary per key press isn't worth it for a single letter.
 const MIN_PREFIX: usize = 2;
+/// Most other outlines an add form lists for the word an outline already types.
+const MAX_OTHERS: usize = 4;
 
 /// What a key press means inside a lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,27 +188,36 @@ impl Lookup {
         self.layout().render_strokes(strokes)
     }
 
-    /// What `strokes` type today, `None` when that is nothing but their own notation, or, for
-    /// several strokes, nothing but what each types by itself (no outline of theirs).
+    /// What a dictionary has for exactly these strokes.
     #[must_use]
-    pub fn typed_by(&self, base: &Translator, strokes: &[u32]) -> Option<String> {
-        let read = |strokes: &[u32]| {
-            let mut probe = base.clone();
-            for &bits in strokes {
-                probe.stroke(bits);
-            }
-            probe.text().trim().to_string()
-        };
-        let text = read(strokes);
-        let apart: Vec<String> = strokes.iter().map(|&bits| read(&[bits])).collect();
-        if strokes.len() > 1 && text == apart.join(" ") {
-            return None;
+    pub fn entry_of(base: &Translator, strokes: &[u32]) -> Option<String> {
+        base.dictionary().lookup(strokes).map(command_text)
+    }
+
+    /// What is known about an outline: its entry, with the other ways to type that word, or
+    /// else what it reads as anyway (a plugin's answer).
+    fn outlook(&self, base: &Translator, strokes: &[u32]) -> Outlook {
+        if let Some(entry) = Self::entry_of(base, strokes) {
+            let others = proper_outlines_in(base, &entry)
+                .into_iter()
+                .filter(|other| other != strokes)
+                .take(MAX_OTHERS)
+                .map(|other| self.layout().render_strokes(&other))
+                .collect();
+            return Outlook::Taken { entry, others };
         }
+        let mut probe = base.clone();
+        for &bits in strokes {
+            probe.stroke(bits);
+        }
+        let text = probe.text().trim().to_string();
         let untranslated = text
             .split_whitespace()
             .map(|word| self.layout().parse_stroke(word))
             .eq(strokes.iter().map(|&bits| Some(bits)));
-        (!text.is_empty() && !untranslated).then_some(text)
+        Outlook::Free {
+            reads: (!text.is_empty() && !untranslated).then_some(text),
+        }
     }
 
     const fn layout(&self) -> &Layout {
@@ -251,7 +262,7 @@ impl Lookup {
     /// What the overlay shows before the search has found anything: the query, no rows.
     fn blank(&self) -> LookupView {
         if let Some(form) = &self.add {
-            return form.view(None, None);
+            return form.view(None);
         }
         LookupView {
             query: self.query.clone(),
@@ -271,9 +282,11 @@ impl Lookup {
                 return None;
             }
             let strokes = self.form_strokes();
-            let now = strokes.as_ref().and_then(|s| self.typed_by(base, s));
-            let typed = strokes.map(|s| (self.key_of(&s), s));
-            return Some(form.view(typed, now.as_deref()));
+            let typed = strokes.map(|s| {
+                let outlook = self.outlook(base, &s);
+                (self.key_of(&s), s, outlook)
+            });
+            return Some(form.view(typed));
         }
         let query = self.query.trim();
         if query.is_empty() {

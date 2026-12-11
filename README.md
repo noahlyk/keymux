@@ -1228,7 +1228,7 @@ An entry of `{:add_translation}` (Plover's `{PLOVER:ADD_TRANSLATION}` does the s
 | `Enter` | save and close. On an outline that already types something, press it twice |
 | `Esc` | cancel, from any field |
 
-The row above it says whether the outline is free, and what it types now if not. Without a window, use `keymux steno add <stroke> <text>`.
+The row above the field says whether the outline is free. It is taken only when a dictionary has an entry for it (a plugin's guess is shown, and does not count); the other outlines of that word are then listed, so you can see whether replacing it loses the word's only one. Without a window, use `keymux steno add <stroke> <text>`.
 
 Another tool can plug in through two optional names in the config's `commands`. Both run as your user, and get what you typed only through environment variables:
 

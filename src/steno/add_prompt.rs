@@ -18,6 +18,15 @@ use super::overlay::{LookupMode, LookupRow, LookupView};
 use super::run_control::Runner;
 use std::sync::{Arc, Mutex};
 
+/// What the form's outline types today.
+#[derive(Debug, Clone)]
+pub enum Outlook {
+    /// A dictionary has an entry for it; `others` are further outlines of that word
+    Taken { entry: String, others: Vec<String> },
+    /// No entry; `reads` is what a plugin makes of it anyway
+    Free { reads: Option<String> },
+}
+
 /// The config commands a form may call, and what runs them.
 #[derive(Clone)]
 pub struct Hooks {
@@ -238,10 +247,10 @@ impl AddForm {
         });
     }
 
-    /// The window: `typed` is the outline in Plover notation when it reads as one, `now` what
-    /// it types today.
+    /// The window: `typed` is the outline in Plover notation, its strokes and what it types
+    /// today, when it reads as one.
     #[must_use]
-    pub fn view(&self, typed: Option<(String, Vec<u32>)>, now: Option<&str>) -> LookupView {
+    pub fn view(&self, typed: Option<(String, Vec<u32>, Outlook)>) -> LookupView {
         // The panel is narrow: the query line holds only the field being typed in, and the
         // others are rows of their own
         let keep = if self.private { "private" } else { "theory" };
@@ -250,20 +259,42 @@ impl AddForm {
             Field::Text => format!("types {}_", self.text),
             Field::Keep => format!("keep {keep}_"),
         };
-        let (outline, strokes) = typed.clone().unwrap_or_default();
-        let status = match (typed, now) {
-            _ if self.outline.is_empty() => None,
-            (None, _) => Some("not an outline yet".to_string()),
-            (Some(_), Some(now)) if now != self.text && self.confirmed => {
-                Some(format!("Enter replaces {now}"))
-            }
-            (Some(_), Some(now)) => Some(format!("taken: {now}")),
-            (Some(_), None) => Some("free".to_string()),
-        };
         let row = |text: String, outline: String| LookupRow { text, outline };
         // Nearest the query line first
         let mut rows = Vec::new();
-        rows.extend(status.map(|status| row(status, outline)));
+        let mut strokes = Vec::new();
+        match typed {
+            None if self.outline.is_empty() => {}
+            None => rows.push(row("not an outline yet".to_string(), String::new())),
+            Some((outline, bits, outlook)) => {
+                strokes = bits;
+                match outlook {
+                    Outlook::Taken { entry, others } if entry != self.text => {
+                        let status = if self.confirmed {
+                            format!("Enter replaces {entry}")
+                        } else {
+                            format!("taken: {entry}")
+                        };
+                        rows.push(row(status, outline));
+                        if others.is_empty() {
+                            rows.push(row(format!("{entry}: no other way"), String::new()));
+                        }
+                        rows.extend(
+                            others
+                                .into_iter()
+                                .map(|other| row(format!("also {entry}"), other)),
+                        );
+                    }
+                    Outlook::Taken { entry, .. } => {
+                        rows.push(row(format!("already {entry}"), outline));
+                    }
+                    Outlook::Free { reads: Some(reads) } => {
+                        rows.push(row(format!("free (guess: {reads})"), outline));
+                    }
+                    Outlook::Free { reads: None } => rows.push(row("free".to_string(), outline)),
+                }
+            }
+        }
         if self.field != Field::Text && !self.text.is_empty() {
             rows.push(row(format!("types {}", self.text), String::new()));
         }
@@ -275,11 +306,6 @@ impl AddForm {
                 .into_iter()
                 .map(|(outline, note)| row(note, outline)),
         );
-        let help = match self.field {
-            Field::Outline => "R-R next · * undo",
-            Field::Text | Field::Keep => "Enter save · Esc",
-        };
-        rows.push(row(help.to_string(), String::new()));
         LookupView {
             query,
             rows,
@@ -397,12 +423,17 @@ mod tests {
             lookup.form_strokes().map(|s| lookup.key_of(&s)),
             Some("KAT".to_string())
         );
+        let taken = Outlook::Taken {
+            entry: "cat".into(),
+            others: vec!["KAT/KAT".into()],
+        };
         let view = lookup
             .form()
             .unwrap()
-            .view(Some(("KAT".into(), vec![1])), Some("cat"));
+            .view(Some(("KAT".into(), vec![1], taken)));
         assert_eq!(view.mode, LookupMode::Add);
         assert_eq!(view.rows[0].text, "taken: cat");
+        assert_eq!(view.rows[1].outline, "KAT/KAT");
         assert_eq!(view.query, "stroke KAT_");
     }
 }

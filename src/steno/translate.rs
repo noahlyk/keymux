@@ -721,6 +721,12 @@ impl Translator {
         drop(history);
     }
 
+    /// How many translations the history holds.
+    #[must_use]
+    pub fn history_len(&self) -> usize {
+        journal::lock(&self.shared).state.translations.len()
+    }
+
     /// Arm `surround` for the next text, as `{:surround:next:...}` would, unless something is
     /// armed already: the wrap mode does this before every stroke (see
     /// `StenoEngine::run_command`). Nothing typed yet, nothing to arm it on.
