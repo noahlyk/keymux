@@ -37,7 +37,9 @@
 //! largest set of keys that starts at it, is all down and is contiguous among the keys still to
 //! write (no such key between its lowest and highest key that is not part of it), write its
 //! spelling, and carry on; a key no entry covers is written as its own letter. So with `SR`
-//! written `V`, `SR` is `V` but `STR` stays `STR`.
+//! written `V`, `SR` is `V` but `STR` stays `STR`. An entry spelled with one letter may also wrap
+//! around keys that, written alone, are all one-letter entries, where that takes fewer letters:
+//! with `KP` written `X` too, `SKPR` is `VX`, not `SXR`.
 //!
 //! Reading ([`Notation::parse_stroke`]): text that is exactly Plover's notation of what it
 //! parses to is Plover's; otherwise the short form (extra keys and `#` anywhere, the hands split
