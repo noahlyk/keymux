@@ -386,9 +386,62 @@ impl StenoEngine {
         self.lookup.as_mut().is_some_and(|l| l.form().is_some())
     }
 
+    /// Whether steno keys still make strokes although a window is open: the add window's outline
+    /// is being struck.
+    pub fn takes_strokes(&mut self) -> bool {
+        self.lookup
+            .as_mut()
+            .and_then(Lookup::form)
+            .is_some_and(|form| form.takes_strokes())
+    }
+
+    /// A stroke while the outline is being filled in: one that types a new line or presses a key
+    /// the window knows controls it, `*` takes a stroke back, anything else is the outline.
+    fn add_stroke(&mut self, stroke: u32) {
+        let control = self
+            .layout
+            .parse_stroke("*")
+            .filter(|&star| star == stroke)
+            .map(|_| LookupKey::Backspace)
+            .or_else(|| {
+                let output = self.translator.fresh().stroke(stroke)?;
+                window_key(&output)
+            });
+        match control {
+            // Moving on needs something to move on from
+            Some(LookupKey::Enter | LookupKey::Next) => {
+                if self
+                    .lookup
+                    .as_mut()
+                    .and_then(Lookup::form)
+                    .is_some_and(|form| !form.outline().is_empty())
+                {
+                    self.lookup_input(LookupKey::Next);
+                }
+            }
+            Some(key) => self.lookup_input(key),
+            None => {
+                let text = self.layout.render_stroke(stroke);
+                if let Some(form) = self.lookup.as_mut().and_then(Lookup::form) {
+                    form.push_stroke(&text);
+                }
+                self.publish_lookup();
+            }
+        }
+    }
+
     /// `Enter` on an add form: save it and close, or stay open when it is not complete or would
     /// replace something (the next `Enter` does).
     fn save_added(&mut self) {
+        if self
+            .lookup
+            .as_mut()
+            .and_then(Lookup::form)
+            .is_some_and(|form| form.wants_text() && form.takes_strokes())
+        {
+            self.lookup_input(LookupKey::Next);
+            return;
+        }
         let base = self.translator.fresh();
         let Some(lookup) = self.lookup.as_mut() else {
             return;
@@ -970,6 +1023,11 @@ impl StenoEngine {
 
     /// Translate a stroke. A repeat counts on the stroke's tape line instead of adding lines.
     fn translate(&mut self, stroke: u32, repeated: bool) -> Option<StenoOutput> {
+        // The add window is filling in its outline: the stroke goes there, not to the text
+        if self.takes_strokes() {
+            self.add_stroke(stroke);
+            return None;
+        }
         // Armed by `{:outline:next}` or `{:outline:explain}`, or following the outline one
         // started: the stroke types notation instead of translating or acting
         // The wrap mode wraps each word: armed afresh before each stroke
@@ -1539,6 +1597,37 @@ impl StenoEngine {
             }
             self.loading = false;
         }
+    }
+}
+
+/// What an output means to a window that is taking strokes, when it is one of its controls.
+fn window_key(output: &StenoOutput) -> Option<LookupKey> {
+    let in_text = |text: &str| {
+        let blank = text.trim_matches(' ');
+        match blank {
+            "\n" => Some(LookupKey::Enter),
+            "\t" => Some(LookupKey::Next),
+            _ => None,
+        }
+    };
+    let in_keys = |keys: &[(KeyCode, bool)]| {
+        keys.iter().find_map(|&(key, _)| match key {
+            KeyCode::KC_ENT => Some(LookupKey::Enter),
+            KeyCode::KC_TAB => Some(LookupKey::Next),
+            KeyCode::KC_ESC => Some(LookupKey::Close),
+            KeyCode::KC_UP => Some(LookupKey::Up),
+            KeyCode::KC_DOWN => Some(LookupKey::Down),
+            KeyCode::KC_BSPC => Some(LookupKey::Backspace),
+            _ => None,
+        })
+    };
+    match output {
+        StenoOutput::Type(text) | StenoOutput::Retype { text, .. } => in_text(text),
+        StenoOutput::Ops(ops) => ops.iter().find_map(|op| match op {
+            OutputOp::Text(text) => in_text(text),
+            OutputOp::Keys(keys) => in_keys(keys),
+            _ => None,
+        }),
     }
 }
 
@@ -2710,6 +2799,33 @@ mod tests {
 
     fn stroke_of(text: &str) -> u32 {
         Layout::plover().parse_stroke(text).unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)] // commands, not formats
+    fn the_outline_is_struck_and_a_new_line_stroke_moves_on_to_the_text() {
+        let (mut engine, hub) = engine_with_hub(
+            r#"{"PHRUD": "{:add_translation}", "R-R": "{^~|\n^}", "*": "=undo", "KAT": "cat"}"#,
+        );
+        engine.translate(stroke_of("PHRUD"), false);
+        assert!(engine.takes_strokes());
+        let query = |hub: &OverlayHub| hub.snapshot().lookup.unwrap().query;
+        // Nothing struck yet: R-R has nothing to move on from
+        engine.translate(stroke_of("R-R"), false);
+        assert!(engine.takes_strokes());
+        for outline in ["KAT", "TKOG", "-T"] {
+            assert!(engine.translate(stroke_of(outline), false).is_none());
+        }
+        engine.translate(stroke_of("*"), false);
+        assert_eq!(query(hub), "stroke KAT/TKOG_");
+        engine.translate(stroke_of("R-R"), false);
+        assert!(!engine.takes_strokes());
+        assert_eq!(query(hub), "types _");
+        // None of it reached the text
+        assert_eq!(engine.translator.text(), "");
+        engine.lookup_input(LookupKey::Char('x'));
+        engine.lookup_input(LookupKey::Enter);
+        assert!(!engine.lookup_active());
     }
 
     #[test]

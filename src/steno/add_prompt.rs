@@ -1,9 +1,10 @@
 //! Define a translation on the fly: the lookup window's second form (`{:add_translation}`).
 //!
-//! Three fields, `Tab` moves between them: the outline (typed as notation, upper-cased for you),
-//! the text it types, and where it is kept. The rows under them say what the outline types now
-//! and offer free outlines; `Up`/`Down` takes one. `Enter` saves (twice to replace something),
-//! `Esc` cancels.
+//! The outline is **struck**: while that field is open the steno keys stay steno, and each stroke
+//! goes into it (`*` takes the last one back). The stroke that types a new line (or `Return`, or
+//! `Tab`) moves on to the text, which is typed on the plain keyboard as in the lookup. `Enter`
+//! saves (twice to replace something), `Esc` cancels. The rows say what the outline types now and
+//! offer free outlines; `Up`/`Down` takes one.
 //!
 //! Two optional commands of the config's `commands` let another tool plug in. Both run as the
 //! user, and get the typed text only through the environment, never as part of a command line:
@@ -79,6 +80,27 @@ impl AddForm {
         }
     }
 
+    /// Whether strokes go into the form now: the outline is the field being filled in.
+    #[must_use]
+    pub fn takes_strokes(&self) -> bool {
+        self.field == Field::Outline
+    }
+
+    /// A struck stroke, in notation, added to the outline.
+    pub fn push_stroke(&mut self, stroke: &str) {
+        if !self.outline.is_empty() {
+            self.outline.push('/');
+        }
+        self.outline.push_str(stroke);
+        self.confirmed = false;
+    }
+
+    /// `Enter` before there is any text only moves on to it.
+    #[must_use]
+    pub const fn wants_text(&self) -> bool {
+        self.text.is_empty() && !self.outline.is_empty()
+    }
+
     #[must_use]
     pub fn outline(&self) -> &str {
         self.outline.trim()
@@ -110,7 +132,11 @@ impl AddForm {
                 Field::Keep => self.private = !self.private,
             },
             LookupKey::Backspace => match self.field {
-                Field::Outline => drop(self.outline.pop()),
+                // A whole stroke at a time
+                Field::Outline => {
+                    let end = self.outline.rfind('/').unwrap_or(0);
+                    self.outline.truncate(end);
+                }
                 Field::Text => drop(self.text.pop()),
                 Field::Keep => self.private = !self.private,
             },
@@ -220,7 +246,7 @@ impl AddForm {
         // others are rows of their own
         let keep = if self.private { "private" } else { "theory" };
         let query = match self.field {
-            Field::Outline => format!("outline {}_", self.outline),
+            Field::Outline => format!("stroke {}_", self.outline),
             Field::Text => format!("types {}_", self.text),
             Field::Keep => format!("keep {keep}_"),
         };
@@ -249,7 +275,11 @@ impl AddForm {
                 .into_iter()
                 .map(|(outline, note)| row(note, outline)),
         );
-        rows.push(row("Tab · Enter · Esc".to_string(), String::new()));
+        let help = match self.field {
+            Field::Outline => "R-R next · * undo",
+            Field::Text | Field::Keep => "Enter save · Esc",
+        };
+        rows.push(row(help.to_string(), String::new()));
         LookupView {
             query,
             rows,
@@ -311,8 +341,10 @@ mod tests {
         assert_eq!((form.outline(), form.text()), ("KAT", "Cat"));
         // No save hook: there is no "keep" field, so Tab goes round to the outline
         form.apply(LookupKey::Next);
+        form.push_stroke("TKOG");
+        assert_eq!(form.outline(), "KAT/TKOG");
         form.apply(LookupKey::Backspace);
-        assert_eq!(form.outline(), "KA");
+        assert_eq!(form.outline(), "KAT");
     }
 
     #[test]
@@ -371,6 +403,6 @@ mod tests {
             .view(Some(("KAT".into(), vec![1])), Some("cat"));
         assert_eq!(view.mode, LookupMode::Add);
         assert_eq!(view.rows[0].text, "taken: cat");
-        assert_eq!(view.query, "outline KAT_");
+        assert_eq!(view.query, "stroke KAT_");
     }
 }

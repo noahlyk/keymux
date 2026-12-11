@@ -77,6 +77,16 @@ impl KeymapProcessor {
             return None;
         }
 
+        // The add window's outline is struck: its stroke keys stay steno
+        if pressed
+            && self
+                .steno_engines
+                .get_mut(&layer)
+                .is_some_and(|engine| engine.takes_strokes() && engine.owns(keycode))
+        {
+            return None;
+        }
+
         if !pressed {
             if !self.lookup.keys.remove(&keycode) {
                 return None;

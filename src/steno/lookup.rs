@@ -186,14 +186,22 @@ impl Lookup {
         self.layout().render_strokes(strokes)
     }
 
-    /// What `strokes` type today, `None` when nothing but their own notation.
+    /// What `strokes` type today, `None` when that is nothing but their own notation, or, for
+    /// several strokes, nothing but what each types by itself (no outline of theirs).
     #[must_use]
     pub fn typed_by(&self, base: &Translator, strokes: &[u32]) -> Option<String> {
-        let mut probe = base.clone();
-        for &bits in strokes {
-            probe.stroke(bits);
+        let read = |strokes: &[u32]| {
+            let mut probe = base.clone();
+            for &bits in strokes {
+                probe.stroke(bits);
+            }
+            probe.text().trim().to_string()
+        };
+        let text = read(strokes);
+        let apart: Vec<String> = strokes.iter().map(|&bits| read(&[bits])).collect();
+        if strokes.len() > 1 && text == apart.join(" ") {
+            return None;
         }
-        let text = probe.text().trim().to_string();
         let untranslated = text
             .split_whitespace()
             .map(|word| self.layout().parse_stroke(word))

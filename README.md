@@ -1211,15 +1211,22 @@ difference below. Every command that takes a query (`lookup`, `keys`, `stroke`) 
 
 ### Adding a translation on the fly
 
-An entry of `{:add_translation}` (Plover's `{PLOVER:ADD_TRANSLATION}` does the same) opens the add window in the overlay, so the overlay must be running. As in the lookup, every key goes through your layers and what comes out types into the window.
+An entry of `{:add_translation}` (Plover's `{PLOVER:ADD_TRANSLATION}` does the same) opens the add window in the overlay, so the overlay must be running. You **strike** the outline, then type the text on the plain keyboard (as in the lookup, every key goes through your layers there).
 
-| Key | What it does |
+| In the outline field | What it does |
 |---|---|
-| letters | go into the field on the bottom line; the outline is upper-cased for you (`SRAUZ`, `KAT/TKOG`) |
-| `Tab` | next field: outline, text, and (with a save hook) where it is kept |
+| any stroke | goes into the outline; more strokes make a multi-stroke outline |
+| `*` | takes the last stroke back |
+| a stroke that types a new line, `Return` or `Tab` (`R-R`) | on to the text |
+| a stroke that presses `Escape` | cancel |
+
+| In the text field | What it does |
+|---|---|
+| keys | type the text |
+| `Tab` | next field (back to the outline, or where it is kept, with a save hook) |
 | `Up` / `Down` | take a suggested outline |
 | `Enter` | save and close. On an outline that already types something, press it twice |
-| `Esc` | cancel |
+| `Esc` | cancel, from any field |
 
 The row above it says whether the outline is free, and what it types now if not. Without a window, use `keymux steno add <stroke> <text>`.
 
