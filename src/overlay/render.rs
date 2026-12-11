@@ -646,10 +646,11 @@ impl Renderer {
             k.extra
                 .iter()
                 .zip(&k.splits)
-                .zip(&k.columns)
-                .filter_map(|((r, split), &column)| match split {
-                    // A tall key of its own, shaped like `*`: soft on top, round at the bottom
-                    None if column => rounded_rect(*r, soft, f32::MAX),
+                .zip(k.columns.iter().zip(&k.belows))
+                .filter_map(|((r, split), (&column, &below))| match split {
+                    // A tall key of its own, shaped like `*`, or a key under a standard one,
+                    // shaped like a thumb key: soft on top, round at the bottom
+                    None if column || below => rounded_rect(*r, soft, f32::MAX),
                     Some((slot, half)) => {
                         let (top, bottom) = half_radii(*slot, *half, soft);
                         rounded_rect(*r, top, bottom)

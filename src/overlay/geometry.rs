@@ -79,6 +79,22 @@ const THUMB_DROP: f32 = 0.35;
 /// scale as the `#` bar, since it is the same kind of marker row.
 const EXTRA_ROW: f32 = 0.5;
 
+/// Whether an extra key placed `Below` a standard slot has a free spot in the thumb row under it.
+///
+/// It does under a finger or star key (not a thumb or the `#` bar) whose column no thumb key
+/// overlaps: on Plover's shape, the outer two columns of each hand.
+#[must_use]
+pub fn below_free(slot: usize) -> bool {
+    let Some(&(column, row, _)) = PLACES.get(slot) else {
+        return false;
+    };
+    matches!(row, Row::Top | Row::Bottom)
+        && PLACES
+            .iter()
+            .filter(|(_, row, _)| matches!(row, Row::Thumb))
+            .all(|&(thumb, _, _)| thumb + 1.0 <= column || thumb >= column + 1.0)
+}
+
 /// The keyboard's key rectangles at one size.
 ///
 /// The grid itself (`PLACES`) only knows Plover's own 23-key shape. `Keyboard::new` panics if
@@ -100,6 +116,9 @@ pub struct Keyboard {
     /// For each of `extra`, whether it is a tall key in a column of its own (`ColumnBefore`,
     /// `ColumnAfter`), drawn like `*`: soft on top, round at the bottom.
     pub columns: Vec<bool>,
+    /// For each of `extra`, whether it is a key of its own in the thumb row under a standard key
+    /// (`Below`), drawn like a thumb key: soft on top, round at the bottom.
+    pub belows: Vec<bool>,
     /// Where the number key is drawn when `overlay_overrides` puts it over half of a standard
     /// key (`"#": SplitKey(..)`): that key's slot and the half the number key took. `None` is
     /// the default full-width bar above the keys.
@@ -166,10 +185,21 @@ impl Keyboard {
             column + inserts.iter().filter(|(_, edge)| *edge <= column).count() as f32
         };
         let columns = COLUMNS + inserts.len() as f32;
+        // The slot an extra key sits under (`Below`), or `None` if it has none (not a `Below`, or
+        // one naming a slot whose column has no free thumb-row spot, which draws as a badge).
+        let below_slot = |i: usize| -> Option<usize> {
+            match placement(i) {
+                OverlayPlacement::Below(name) => {
+                    layout.slot_by_name(name).filter(|&idx| below_free(idx))
+                }
+                _ => None,
+            }
+        };
         // The badge row is only there for an extra key that still wants it; one entirely
         // reassigned onto an existing key (`SplitKey`) or given a column needs no space of its own.
-        let needs_badge_row =
-            (0..extra_keys.len()).any(|i| resolved_slot(i).is_none() && column_edge(i).is_none());
+        let needs_badge_row = (0..extra_keys.len()).any(|i| {
+            resolved_slot(i).is_none() && column_edge(i).is_none() && below_slot(i).is_none()
+        });
         // The number key over half of a standard finger, thumb or star key instead of the bar
         // (`"#": SplitKey(..)`): no bar row then. Not over a key an extra key already split,
         // which has no half left to give, nor while an extra key is split over the bar itself;
@@ -249,6 +279,15 @@ impl Keyboard {
                         h: key_h.mul_add(2.0, pair_gap),
                     };
                 }
+                if let Some(slot) = below_slot(i) {
+                    // The slot's own column (after any inserted columns), in the thumb row
+                    return Rect {
+                        x: keys[slot].x,
+                        y: thumb,
+                        w: unit,
+                        h: thumb_h,
+                    };
+                }
                 resolved_slot(i).map_or_else(
                     || {
                         let r = badge_rect(x, y, step, unit, extra_h, badge_slots);
@@ -290,12 +329,16 @@ impl Keyboard {
         let tall = (0..extra_keys.len())
             .map(|i| column_edge(i).is_some())
             .collect();
+        let belows = (0..extra_keys.len())
+            .map(|i| below_slot(i).is_some())
+            .collect();
         let height = thumb + thumb_h - y;
         Self {
             keys,
             extra,
             splits,
             columns: tall,
+            belows,
             number_split,
             size: (width, height),
         }
@@ -797,6 +840,99 @@ mod tests {
 
     fn kb_with(layout: &Layout, overrides: &HashMap<String, OverlayPlacement>) -> Keyboard {
         Keyboard::new(0.0, 0.0, 250.0, layout, overrides)
+    }
+
+    #[test]
+    fn a_key_below_a_slot_sits_in_the_thumb_row_under_it_and_moves_nothing() {
+        let layout = Layout::plover_with(&['+', '\'']).unwrap();
+        let columns = HashMap::from([
+            (
+                "+".to_string(),
+                OverlayPlacement::ColumnBefore("*".to_string()),
+            ),
+            (
+                "#".to_string(),
+                OverlayPlacement::SplitKey {
+                    slot: "S-".to_string(),
+                    half: Half::Top,
+                },
+            ),
+        ]);
+        let plain = kb_with(&layout, &columns);
+        let mut overrides = columns;
+        overrides.insert("'".to_string(), OverlayPlacement::Below("S-".to_string()));
+        let keyboard = kb_with(&layout, &overrides);
+        // `plain` drew `'` as a badge, in a row of its own above the keys
+        assert!(keyboard.keys[0].y < plain.keys[0].y);
+        let shift = plain.keys[0].y - keyboard.keys[0].y;
+        for (with, without) in keyboard.keys.iter().zip(&plain.keys) {
+            assert!((with.x - without.x).abs() < 0.01 && (with.y + shift - without.y).abs() < 0.01);
+            assert!((with.w - without.w).abs() < 0.01 && (with.h - without.h).abs() < 0.01);
+        }
+        let (below, s, a) = (keyboard.extra[1], keyboard.keys[0], keyboard.keys[7]);
+        assert!(
+            (below.x - s.x).abs() < 0.01 && (below.w - s.w).abs() < 0.01,
+            "under S-"
+        );
+        assert!(
+            (below.y - a.y).abs() < 0.01 && (below.h - a.h).abs() < 0.01,
+            "in the thumb row"
+        );
+        assert_eq!(
+            keyboard
+                .extra
+                .iter()
+                .chain(&keyboard.keys)
+                .filter(|r| overlaps(r, &below))
+                .count(),
+            1,
+            "it overlaps only itself"
+        );
+        assert_eq!(keyboard.belows, vec![false, true]);
+        assert_eq!(keyboard.columns, vec![true, false]);
+        let without = kb_with(
+            &layout,
+            &HashMap::from([
+                (
+                    "+".to_string(),
+                    OverlayPlacement::ColumnBefore("*".to_string()),
+                ),
+                (
+                    "#".to_string(),
+                    OverlayPlacement::SplitKey {
+                        slot: "S-".to_string(),
+                        half: Half::Top,
+                    },
+                ),
+                (
+                    "'".to_string(),
+                    OverlayPlacement::SplitKey {
+                        slot: "NOPE".to_string(),
+                        half: Half::Top,
+                    },
+                ),
+            ]),
+        );
+        assert!(without.keys[0].y > keyboard.keys[0].y);
+    }
+
+    #[test]
+    fn only_the_outer_columns_have_a_free_spot_below() {
+        let plover = Layout::plover();
+        let free: Vec<String> = (0..23)
+            .filter(|&s| below_free(s))
+            .map(|s| plover.key_at(s).unwrap().name.clone())
+            .collect();
+        assert_eq!(free, vec!["S-", "T-", "K-", "-T", "-S", "-D", "-Z"]);
+        // Under a vowel's column, or naming no key: a badge
+        let layout = Layout::plover_with(&['\'']).unwrap();
+        for slot in ["P-", "*", "-F", "A-", "#", "'", "NOPE"] {
+            let keyboard = kb_with(
+                &layout,
+                &HashMap::from([("'".to_string(), OverlayPlacement::Below(slot.to_string()))]),
+            );
+            assert_eq!(keyboard.belows, vec![false], "{slot}");
+        }
     }
 
     #[test]

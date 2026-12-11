@@ -1205,6 +1205,12 @@ pub enum OverlayPlacement {
     ColumnBefore(String),
     /// Like `ColumnBefore`, but just right of the named slot's column.
     ColumnAfter(String),
+    /// A key of its own in the thumb row, directly under the named standard key, in its column:
+    /// for an extra key on the physical key below that finger's (`Below("S-")` for a key on the
+    /// row under `S-`). The column's thumb-row spot must be free: only the outer two columns of
+    /// each hand have one, so a slot over a thumb key, a thumb key itself, `#` or another extra
+    /// key draws as a badge.
+    Below(String),
 }
 
 /// How `keymux overlay` looks. Every field has a default, so `overlay: ()` is enough.
@@ -2339,6 +2345,12 @@ impl Config {
                             "overlay: override for \"{key}\" names no extra key, so it does nothing"
                         ));
                     }
+                    if let OverlayPlacement::Below(slot) = placement {
+                        if let Some(problem) = below_problem(overlay, &layout, key, slot) {
+                            check.warnings.push(problem);
+                        }
+                        continue;
+                    }
                     let (OverlayPlacement::SplitKey { slot, .. }
                     | OverlayPlacement::ColumnBefore(slot)
                     | OverlayPlacement::ColumnAfter(slot)) = placement
@@ -2363,6 +2375,35 @@ impl Config {
     }
 }
 
+/// What is wrong with an extra key's `Below(slot)` placement, if anything: `slot` must be a
+/// standard key (not `#`, not an extra key) with a free spot in the thumb row under it (see
+/// [`crate::overlay::geometry::below_free`]); otherwise the key draws as a badge.
+fn below_problem(
+    overlay: &OverlayConfig,
+    layout: &crate::steno::layout::Layout,
+    key: &str,
+    slot: &str,
+) -> Option<String> {
+    let index = layout
+        .slot_by_name(slot)
+        .filter(|&idx| idx < layout.number_slot())
+        .filter(|_| !overlay.extra_keys.iter().any(|ch| ch.to_string() == *slot));
+    let Some(index) = index else {
+        return Some(format!(
+            "overlay: \"{key}\" is placed on \"{slot}\", which is no standard key there, so it draws as a badge"
+        ));
+    };
+    #[cfg(feature = "overlay")]
+    if !crate::overlay::geometry::below_free(index) {
+        return Some(format!(
+            "overlay: \"{key}\" is placed below \"{slot}\", which has no free spot in the thumb row under it, so it draws as a badge"
+        ));
+    }
+    #[cfg(not(feature = "overlay"))]
+    let _ = index;
+    None
+}
+
 /// What is wrong with the number key's own `overlay_overrides` entry (`"#"`), if anything. It
 /// takes only `Badge` (the bar, the default) or `SplitKey` over a standard key other than itself
 /// that no extra key is already split over; anything else draws the bar.
@@ -2375,7 +2416,9 @@ fn number_override_problem(
     let number_slot = layout.number_slot();
     match placement {
         OverlayPlacement::Badge => None,
-        OverlayPlacement::ColumnBefore(_) | OverlayPlacement::ColumnAfter(_) => Some(format!(
+        OverlayPlacement::ColumnBefore(_)
+        | OverlayPlacement::ColumnAfter(_)
+        | OverlayPlacement::Below(_) => Some(format!(
             "overlay: \"{key}\" is the number key, which takes only SplitKey, so it draws as the bar"
         )),
         OverlayPlacement::SplitKey { slot, .. } => {
@@ -2595,6 +2638,99 @@ mod tests {
         assert_eq!(
             config.overlay.overlay_overrides["+"],
             OverlayPlacement::ColumnBefore("*".to_string())
+        );
+    }
+
+    #[test]
+    fn a_weak_vowel_key_below_s_config_parses_and_checks() {
+        let config = parse(
+            r##"(
+                layers: { "steno": (kind: Steno((
+                    extra_keys: ['+', '\''],
+                    layout_overrides: {
+                        "+": Key(KC_T),
+                        "+|G": Key(KC_G),
+                        "'": Key(KC_Z),
+                        "*": Key(KC_Y),
+                        "#|Q": Key(KC_Q),
+                    },
+                ))) },
+                overlay: (
+                    extra_keys: ['+', '\''],
+                    overlay_overrides: {
+                        "+": ColumnBefore("*"),
+                        "#": SplitKey(slot: "S-", half: Top),
+                        "'": Below("S-"),
+                    },
+                ),
+            )"##,
+        );
+        let report = config.validate(None);
+        assert!(report.is_ok(), "{:?}", report.errors().collect::<Vec<_>>());
+        assert_eq!(
+            report.warnings().count(),
+            0,
+            "{:?}",
+            report.warnings().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            config.overlay.overlay_overrides["'"],
+            OverlayPlacement::Below("S-".to_string())
+        );
+        let LayerKind::Steno(steno) = &config.layers.values().next().unwrap().kind else {
+            panic!("a steno layer")
+        };
+        let layout =
+            crate::steno::layout::Layout::plover_with_joins(&steno.extra_keys, &steno.join_keys)
+                .unwrap();
+        let map = layout
+            .build_key_map(
+                &crate::steno::layout::preset("qwerty").unwrap(),
+                &steno.layout_overrides,
+            )
+            .unwrap();
+        assert_eq!(
+            map[&KeyCode::KC_Z],
+            1 << 24,
+            "the second extra key is bit 24"
+        );
+        assert_eq!(map[&KeyCode::KC_T], 1 << 23);
+        assert_eq!(layout.slot_by_name("'"), Some(24));
+        let strokes = layout.parse_strokes("'TABG/+-S").unwrap();
+        assert_eq!(strokes[0] & (1 << 24), 1 << 24);
+        assert_eq!(strokes[1] & (1 << 23), 1 << 23);
+        assert_eq!(layout.render_strokes(&strokes), "'TABG/+-S");
+        // Plover's notation: `'TAK` is lyk's short form, raw it is `'TABG`
+        assert_eq!(layout.parse_strokes("'TAK"), None);
+    }
+
+    #[test]
+    fn a_below_placement_it_cannot_take_is_a_warning() {
+        for (slot, why) in [
+            ("P-", "thumb row"),
+            ("A-", "thumb row"),
+            ("*", "thumb row"),
+            ("#", "no standard key"),
+            ("+", "no standard key"),
+            ("NOPE", "no standard key"),
+        ] {
+            let config = parse(&format!(
+                r#"(overlay: (extra_keys: ['+', '^'], overlay_overrides: {{ "^": Below("{slot}") }}))"#
+            ));
+            let report = config.validate(None);
+            assert!(report.is_ok(), "{slot}");
+            let warnings: Vec<&str> = report.warnings().collect();
+            assert!(
+                warnings.len() == 1 && warnings[0].contains(why) && warnings[0].contains("badge"),
+                "{slot}: {warnings:?}"
+            );
+        }
+        let number = parse(r##"(overlay: (overlay_overrides: { "#": Below("S-") }))"##);
+        let report = number.validate(None);
+        let warnings: Vec<&str> = report.warnings().collect();
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("bar"),
+            "{warnings:?}"
         );
     }
 

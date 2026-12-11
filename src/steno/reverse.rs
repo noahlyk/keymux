@@ -261,6 +261,16 @@ mod tests {
     use super::*;
     use crate::steno::layout::Layout;
 
+    #[test]
+    fn a_query_led_by_an_apostrophe_extra_key_is_a_stroke() {
+        let layout = Layout::plover_with(&['+', '\'']).unwrap();
+        assert!(
+            matches!(classify_with(&layout, "'TABG/+-S"), Query::Stroke(s) if s[0] & (1 << 24) != 0)
+        );
+        // A word with an apostrophe is still a word
+        assert!(matches!(classify_with(&layout, "'cause"), Query::Text(_)));
+    }
+
     fn translator_and_dict() -> (Translator, Dictionary) {
         let mut dict = Dictionary::default();
         dict.merge_json(
