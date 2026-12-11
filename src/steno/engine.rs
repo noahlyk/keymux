@@ -485,7 +485,7 @@ impl StenoEngine {
             }
             self.hub.set_lookup(None);
             // Whatever was lit on the keyboard went with the window
-            self.hub.set_keys(0, 0);
+            self.hub.forget_keys();
         }
     }
 
@@ -579,6 +579,7 @@ impl StenoEngine {
     pub fn escape(&mut self) {
         self.discard_chord();
         self.normal();
+        self.hub.forget_keys();
     }
 
     /// Whether leaving the layer abandons a stroke in progress.
@@ -2881,7 +2882,8 @@ mod tests {
         engine.translate(stroke_of("KAT"), false);
         assert_eq!(engine.translator.text(), "kit");
         let after = hub.snapshot();
-        assert_eq!((after.lookup, after.chord, after.held), (None, 0, 0));
+        assert_eq!(after.lookup, None);
+        assert_eq!((after.chord, after.held), (0, 0));
     }
 
     #[test]

@@ -146,6 +146,9 @@ pub struct OverlaySnapshot {
     pub chord: u32,
     /// Stroke bits whose keys are down right now, a subset of `chord`
     pub held: u32,
+    /// The last stroke struck, which stays on the keyboard while nothing is down (0: none)
+    #[serde(default)]
+    pub last: u32,
     /// Recent strokes, oldest first
     pub tape: VecDeque<TapeEntry>,
     /// Set while a live lookup is open: shown instead of the tape
@@ -312,6 +315,9 @@ impl OverlayHub {
     pub fn set_keys(&self, chord: u32, held: u32) {
         self.update(|state| {
             let changed = state.chord != chord || state.held != held;
+            if chord != 0 {
+                state.last = chord;
+            }
             state.chord = chord;
             state.held = held;
             let stale = state
@@ -420,6 +426,16 @@ impl OverlayHub {
     /// it greys.
     pub fn push_late(&self, text: String, unmatched: bool) {
         self.push_entry(0, text, unmatched, false, true);
+    }
+
+    /// Nothing lit on the keyboard, the last stroke included: `Esc`, and a window closing.
+    pub fn forget_keys(&self) {
+        self.update(|state| {
+            let changed = state.chord != 0 || state.held != 0 || state.last != 0;
+            (state.chord, state.held, state.last) = (0, 0, 0);
+            state.preview = None;
+            changed
+        });
     }
 
     /// A stroke finished that belongs on no tape (an engine command): clear the lit keys without

@@ -123,6 +123,7 @@ pub(crate) fn same_on_screen(drawn: &OverlaySnapshot, next: &OverlaySnapshot) ->
     drawn.layer == next.layer
         && drawn.chord == next.chord
         && drawn.held == next.held
+        && drawn.last == next.last
         && drawn.lookup == next.lookup
         && drawn.tape.back().map(|e| (e.seq, e.repeats, &e.split))
             == next.tape.back().map(|e| (e.seq, e.repeats, &e.split))

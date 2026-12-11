@@ -150,6 +150,7 @@ pub fn run(config: OverlayConfig, source: Source, always: bool) -> Result<()> {
         dirty: false,
         latest: OverlaySnapshot::default(),
         animation: None,
+        settle: None,
         exit: false,
         always,
         presence: Presence::default(),
@@ -169,6 +170,10 @@ pub fn run(config: OverlayConfig, source: Source, always: bool) -> Result<()> {
     }
     Ok(())
 }
+
+/// How long a part-released stroke waits before it is drawn so: a stroke's keys come up within
+/// a few tens of milliseconds, and each in-between frame would flicker.
+const RELEASE_SETTLE: Duration = Duration::from_millis(60);
 
 /// A multi-stroke lookup outline playing on the keyboard
 struct Animation {
@@ -204,6 +209,8 @@ struct Overlay {
     /// (it has more than one stroke), and when that started. `None` when nothing animates, which
     /// is what lets the loop sleep.
     animation: Option<Animation>,
+    /// When a frame held back for a partly released stroke is due (see [`RELEASE_SETTLE`])
+    settle: Option<Instant>,
     exit: bool,
     /// `--always`: show on every layer, not only steno ones
     always: bool,
@@ -384,6 +391,11 @@ impl Overlay {
         }
         let on_layer = super::is_visible(&self.config, self.always, snapshot.layer.as_deref());
         let has_content = super::has_content(&self.config, self.view, &snapshot);
+        // Keys come up one after another: draw a part-released stroke only if it stays that way
+        let releasing = snapshot.chord != 0
+            && snapshot.chord == self.latest.chord
+            && snapshot.held != self.latest.held
+            && snapshot.held & !self.latest.held == 0;
         // Skip frames that change nothing on screen, such as a repeat after a reconnect
         let unchanged =
             !view_changed && !notation_changed && super::same_on_screen(&self.latest, &snapshot);
@@ -399,7 +411,13 @@ impl Overlay {
             self.hide_delay(),
             Instant::now(),
         );
-        self.act(action);
+        if releasing && matches!(action, Action::Redraw) {
+            self.settle
+                .get_or_insert_with(|| Instant::now() + RELEASE_SETTLE);
+        } else {
+            self.settle = None;
+            self.act(action);
+        }
     }
 
     fn act(&mut self, action: Action) {
@@ -449,10 +467,10 @@ impl Overlay {
             self.surface.as_ref()?;
             anim::until_next_step(animation.strokes, animation.started.elapsed())
         });
-        match (hide, step) {
-            (Some(hide), Some(step)) => Some(hide.min(step)),
-            (hide, step) => hide.or(step),
-        }
+        let settle = self
+            .settle
+            .map(|due| due.saturating_duration_since(Instant::now()));
+        [hide, step, settle].into_iter().flatten().min()
     }
 
     /// Carry out a hide whose delay ran out, and light the stroke whose turn it is, redrawing
@@ -460,6 +478,10 @@ impl Overlay {
     fn tick(&mut self) {
         let due = self.presence.on_tick(Instant::now());
         self.act(due);
+        if self.settle.is_some_and(|due| due <= Instant::now()) {
+            self.settle = None;
+            self.act(Action::Redraw);
+        }
         let Some(animation) = &self.animation else {
             return;
         };

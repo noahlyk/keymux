@@ -1057,7 +1057,7 @@ impl Renderer {
         };
         // A lookup lights a stroke of its best result, dimly, like a stroke in progress: the first
         // for a single stroke, and for several the one whose turn it is (see `anim`)
-        let hint = snapshot.lookup.as_ref().map_or(0, |lookup| {
+        let mut hint = snapshot.lookup.as_ref().map_or(0, |lookup| {
             let strokes = Self::lookup_strokes(lookup);
             if strokes.is_empty() {
                 0
@@ -1065,29 +1065,21 @@ impl Renderer {
                 strokes[self.step % strokes.len()]
             }
         });
-        // Let go, the keyboard keeps the last stroke at full strength, as keys held: the add
-        // window's outline, else the newest tape line's stroke (a lookup's own hint is left
-        // dim). The next keys down take over, dimming as they ever do.
+        // Let go, the keyboard keeps the last stroke, drawn exactly as when its keys were held:
+        // full strength and the same groups. In the add window that is its outline; a lookup's
+        // own hint is left dim. The next keys down take over, dimming as they ever do.
         let pinned;
-        let last = match &snapshot.lookup {
-            Some(lookup) if lookup.mode == LookupMode::Add => hint,
-            Some(_) => 0,
-            None => snapshot
-                .tape
-                .iter()
-                .rev()
-                .map(|entry| entry.stroke)
-                .find(|&stroke| stroke != 0)
-                .unwrap_or(0),
+        let shown = match &snapshot.lookup {
+            Some(lookup) if lookup.mode != LookupMode::Add => 0,
+            Some(_) if hint != 0 => hint,
+            _ if snapshot.chord != 0 => snapshot.chord,
+            _ => snapshot.last,
         };
-        let snapshot = if last != 0 && snapshot.held == 0 {
+        let snapshot = if snapshot.held == 0 && shown != 0 {
+            hint = 0;
             pinned = OverlaySnapshot {
-                held: last,
-                chord: if snapshot.lookup.is_some() {
-                    snapshot.chord
-                } else {
-                    0
-                },
+                chord: shown,
+                held: shown,
                 ..snapshot.clone()
             };
             &pinned
