@@ -15,6 +15,7 @@ use super::plugin::Chain;
 use super::reverse::{self, Query};
 use super::setup::{cache_dir, default_dictionaries};
 use super::source::{expand, is_plugin_file};
+use super::symbols;
 use super::translate::Translator;
 use crate::config::{Config, KeyAction, KeyColor, LayerKind};
 use crate::keycode::KeyCode;
@@ -268,6 +269,9 @@ pub enum Mark {
     Forward,
     /// An entry one key or two from the stroke asked for
     Nearby,
+    /// A symbol or key command the query names or is (`em dash`, `escape`, `—`); the row's
+    /// word is the symbol, or the command as written
+    Symbol,
 }
 
 /// One line of an answer: a word and one outline that types it.
@@ -463,6 +467,7 @@ fn reverse_rows(base: &Translator, text: &str, ask: Ask, cancelled: &dyn Fn() ->
             }
         }
     }
+    let completions_from = rows.len();
     if let [word] = words.as_slice() {
         if !ask.fast && word.chars().count() >= MIN_PREFIX && !cancelled() {
             let mut added = 0;
@@ -483,10 +488,67 @@ fn reverse_rows(base: &Translator, text: &str, ask: Ask, cancelled: &dyn Fn() ->
             }
         }
     }
+    add_symbols(
+        base,
+        text,
+        ask,
+        &mut rows,
+        words.len() == 1,
+        completions_from,
+        cancelled,
+    );
     Answer {
         rows,
         problem: None,
     }
+}
+
+/// The symbols and key commands `text` names or is (see [`symbols`]), placed so that a word is
+/// never pushed down: after a word's own outlines (before the words that start with it), and
+/// first when the query is no word (`ellip`, `em dash`, `—`, whose "no stroke" row they replace).
+/// `fast` keeps the best outline of each.
+fn add_symbols(
+    base: &Translator,
+    text: &str,
+    ask: Ask,
+    rows: &mut Vec<Row>,
+    single: bool,
+    completions_from: usize,
+    cancelled: &dyn Fn() -> bool,
+) {
+    let Some(hits) = symbols::find(base, text, ask.extra.max(1), cancelled) else {
+        return;
+    };
+    let mut found: Vec<Row> = Vec::new();
+    let mut last: Option<String> = None;
+    for hit in hits {
+        if rows.iter().any(|row| row.strokes == hit.strokes) {
+            continue;
+        }
+        // A symbol's second and later outlines, like a word's, leave the word column empty
+        let again = last.as_deref() == Some(hit.text.as_str());
+        if ask.fast && again {
+            continue;
+        }
+        last = Some(hit.text.clone());
+        found.push(Row {
+            word: if again { String::new() } else { hit.text },
+            strokes: hit.strokes,
+            mark: Mark::Symbol,
+        });
+    }
+    if found.is_empty() {
+        return;
+    }
+    let at = match rows.first().map(|row| &row.mark) {
+        Some(Mark::Missing) if rows.len() == 1 => {
+            rows.clear();
+            0
+        }
+        Some(Mark::Entry) if single => completions_from,
+        _ => 0,
+    };
+    rows.splice(at..at, found);
 }
 
 #[cfg(test)]
@@ -608,6 +670,61 @@ mod tests {
         let rows = outlines(&ask("cat the", ALL));
         let shown: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(shown, ["cat", "the"]);
+    }
+
+    #[test]
+    fn symbols_are_found_by_name_or_character_after_a_word_of_that_name() {
+        let mut dict = Dictionary::default();
+        dict.merge_json(
+            r#"{
+                "-T": "the",
+                "TKARB": "dash",
+                "TKARBD": "dashed",
+                "EPL": "em",
+                "PH-RB": "{^}—{^}",
+                "PH*RB": "{~|—^}",
+                "TPH-RB": "{^}–{^}"
+            }"#,
+            &Layout::plover(),
+        )
+        .unwrap();
+        let base = Translator::new(dict);
+        let ask = |query: &str, how: Ask| {
+            let found = answer(&Layout::plover(), &base.fresh(), query, how, &|| false);
+            outlines(&found)
+        };
+        let symbol =
+            |word: &str, outline: &str| (word.to_string(), outline.to_string(), Mark::Symbol);
+        // The character: every entry that types it, no "no stroke"
+        assert_eq!(ask("—", ALL), [symbol("—", "PH-RB"), symbol("", "PH*RB")]);
+        // Its name, a phrase: the symbol first, then the words
+        let rows = ask("em dash", ALL);
+        assert_eq!(rows[..2], [symbol("—", "PH-RB"), symbol("", "PH*RB")]);
+        assert_eq!(rows[2].0, "em");
+        // A word of that name keeps first place; the symbols come before the longer words
+        let rows = ask("dash", ALL);
+        let shown: Vec<(&str, &str)> = rows.iter().map(|r| (r.0.as_str(), r.1.as_str())).collect();
+        assert_eq!(
+            shown,
+            [
+                ("dash", "TKARB"),
+                ("—", "PH-RB"),
+                ("", "PH*RB"),
+                ("–", "TPH-RB"),
+                ("dashed", "TKARBD")
+            ]
+        );
+        // Fast: one outline each
+        let fast = Ask { fast: true, ..ALL };
+        assert_eq!(ask("em dash", fast)[..1], [symbol("—", "PH-RB")]);
+        assert_eq!(ask("em dash", fast)[1].0, "em");
+        // A symbol's outline is no word's: the totals count the words
+        assert_eq!(
+            answer(&Layout::plover(), &base.fresh(), "—", ALL, &|| false)
+                .totals()
+                .0,
+            0
+        );
     }
 
     #[test]

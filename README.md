@@ -1079,6 +1079,20 @@ already has it as `PHRUP` and `PHR*UP`, and you can add your own to any dictiona
   at a time (about a second each, looping), the stroke being shown at full strength in the
   outline's text and the others dimmed. A one-stroke outline just stays lit. The overlay does no
   work (no timer, no redraws) unless a several-stroke outline is showing.
+- **Symbols and key commands by name, or by the character.** `em dash`, `en dash`,
+  `ellipsis`, `at sign`, `left bracket`, `tilde`, `degree`, `new line`, `escape`, `enter`,
+  `ctrl c` (or `ctrl+c`), `shift left`, `f5`, `capitalize next`: the lookup lists every entry
+  that produces it, the symbol (or the command as written) and its outline, fewest strokes
+  first. Half a name works from 3 letters (`ellip`, `em d`, `left br`), and so does a word of
+  it (`dash` finds the em dash, the en dash and the hyphen, in that order; `bracket` both
+  brackets). Typing the character itself (`—`, `@`, `°`) finds every entry that types it,
+  named or not. The names are keymux's own table (`src/steno/symbols.rs`), so this works for
+  any theory: an entry counts when, typed on its own, it gives exactly that symbol, however it
+  attaches or glues (`{^}—{^}`, `{~|(^}`, `{&°}`, a raw `–`), or presses exactly that key
+  combination (`{#Control_L(c)}`, with or without `{^}` and `{:firstup}`). A word never loses
+  its place to them: `dash` lists the word `dash` first, the symbols after its best outline;
+  they lead only when the query is no word (`ellip`, `—`) or is a phrase (`em dash`, which is
+  no use typed word by word). At most 8 of them.
 - A query with a space is a phrase. It does not wait for the last word to be finished: while
   you are still typing it (`I wan`), the rows are the dictionary's own phrase entries that start
   with the query (`I want` as one outline, fewest strokes first), then the phrase with its last
@@ -1132,6 +1146,7 @@ same lookup live in a terminal: see [Interactive lookup](#interactive-lookup).
 | `keymux steno lookup` | **Interactive lookup**: type a word, phrase or stroke and the answer follows as you type |
 | `keymux steno lookup cat` | Print that answer for `cat`: every outline that types it, best first, then longer words that start with it |
 | `keymux steno lookup "tell me how"` | A phrase: each word's outlines, one after another |
+| `keymux steno lookup "em dash"` | A symbol or key command by its name (`ellipsis`, `at sign`, `escape`, `ctrl c`) or the character itself (`—`): every entry that produces it |
 | `keymux steno lookup KAT/-D` | A stroke (capitals, valid notation) is read forward: what it types, then the entries nearest to it |
 | `keymux steno lookup cat --fast` | Only the fewest-stroke outline of each word |
 | `keymux steno lookup cat --show-keys` | Also show the physical keys that press each stroke |
@@ -1173,6 +1188,11 @@ difference below. Every command that takes a query (`lookup`, `keys`, `stroke`) 
   - A single word of two letters or more also lists the commands whose text contains it
     (`{:tape:toggle}`) right after the word's best outline, and is followed by words that start
     with it, dimmed, each with its best outline.
+  - A symbol or key command the query names or is (`em dash`, `ellipsis`, `escape`, `ctrl c`,
+    `—`) lists every entry that produces it, the symbol or the command in the `word` column,
+    exactly as in the [live lookup](#live-lookup): after a word's own outlines (before the
+    words that start with it), first for a phrase or a query that is no word, in place of the
+    `no stroke` row a character got before. `--fast` keeps one outline of each.
   - A word with no entry is **composed** from entries when that takes no more strokes than
     spelling it, with a note under the table: `everybody's was not a whole entry - composed
     (everybody + 's)`. Otherwise it is **fingerspelled**: the word is in quotes and a note says

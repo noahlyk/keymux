@@ -13,6 +13,7 @@ use super::layout::Layout;
 use super::notation::Notation;
 use super::overlay::{LookupMode, LookupRow, LookupView, OverlayHub, TAPE_CAPACITY};
 use super::reverse::{self, Query};
+use super::symbols;
 use super::translate::Translator;
 use super::typing::TypingLayout;
 use crate::keycode::KeyCode;
@@ -29,6 +30,8 @@ const MAX_ROWS: usize = TAPE_CAPACITY;
 const MIN_PREFIX: usize = 2;
 /// Most other outlines an add form lists for the word an outline already types.
 const MAX_OTHERS: usize = 4;
+/// Most rows of symbols and key commands a query lists by their name (see [`symbols`]).
+const MAX_SYMBOLS: usize = 8;
 
 /// What a key press means inside a lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,9 +312,13 @@ impl Lookup {
                 .and_then(|stroke| self.layout().parse_stroke(stroke))
                 .unwrap_or(0)
         });
-        // A phrase's outline is one group per word, not one stroke sequence to play through
+        // A phrase's outline is one group per word, not one stroke sequence to play through; a
+        // symbol it names, or a phrase entry, is one
         let strokes = match (mode, rows.first()) {
-            (LookupMode::Phrase, _) | (_, None) => Vec::new(),
+            (_, None) => Vec::new(),
+            (LookupMode::Phrase, Some(row)) if row.outline.contains(char::is_whitespace) => {
+                Vec::new()
+            }
             (_, Some(row)) => self
                 .layout()
                 .parse_strokes_trimmed(&row.outline)
@@ -478,7 +485,9 @@ fn phrase_rows(
     if cancelled() {
         return None;
     }
-    let mut rows: Vec<LookupRow> = Vec::new();
+    // A symbol or key command the phrase names (`em dash`, `ctrl c`) leads: typed word by word
+    // its name is no use
+    let mut rows: Vec<LookupRow> = symbol_rows(layout, base, phrase, cancelled)?;
     let add = |rows: &mut Vec<LookupRow>, row: LookupRow| {
         if rows.len() < MAX_ROWS && !rows.iter().any(|seen| seen.text == row.text) {
             rows.push(row);
@@ -550,11 +559,29 @@ fn phrase_row_unless(
     }
 }
 
+/// The symbols and key commands `query` names or is (see [`symbols`]), each outline a row.
+fn symbol_rows(
+    layout: &Layout,
+    base: &Translator,
+    query: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<LookupRow>> {
+    Some(
+        symbols::find(base, query, MAX_SYMBOLS, cancelled)?
+            .into_iter()
+            .map(|hit| LookupRow {
+                text: hit.text,
+                outline: layout.render_strokes(&hit.strokes),
+            })
+            .collect(),
+    )
+}
+
 /// A command as the lookup shows it: the entry's text without the markers that only say how it
 /// repeats or joins (`{:firstup}`, `{:firstup:except=KEYS}`, `{:transparent}`), which are not what it does.
 // The markers are dictionary metas, not format strings.
 #[allow(clippy::literal_string_with_formatting_args)]
-fn command_text(text: &str) -> String {
+pub(crate) fn command_text(text: &str) -> String {
     let shown = super::meta::strip_first_up(text).replace("{:transparent}", "");
     if shown.is_empty() {
         text.to_string()
@@ -581,6 +608,8 @@ fn word_rows(
     // written as, with or without their braces and markers: `^ing`, `{^ing}` and `ing` all find
     // the suffix. They type nothing as words, and "what was that stroke" is asked of them just
     // as often. A short plain query is not worth the scan.
+    // Symbols and key commands by their names (`em dash`, `escape`) or the character (`—`)
+    let symbols = symbol_rows(layout, base, query, cancelled)?;
     let entries: Vec<LookupRow> = if query.chars().count() >= MIN_PREFIX || !plain {
         if cancelled() {
             return None;
@@ -598,7 +627,7 @@ fn word_rows(
     };
     if exact.is_empty() {
         // Written like an entry that was found, it is not a word to fingerspell
-        let missing = if plain || entries.is_empty() {
+        let missing = if plain || (entries.is_empty() && symbols.is_empty()) {
             reverse::missing_word(base, base.dictionary(), query, cancelled)
         } else {
             None
@@ -630,6 +659,13 @@ fn word_rows(
     // listed behind them would be off the screen
     let at = rows.len().min(1);
     rows.splice(at..at, entries);
+    // The symbols go after the word's best outline too, and first when the query is no word
+    // (`ellip`, `—`): the word itself is never pushed down
+    let at = if exact.is_empty() { 0 } else { at };
+    rows.splice(at..at, symbols);
+    // An entry found both ways is listed once, where it ranks best
+    let mut seen = HashSet::new();
+    rows.retain(|row| seen.insert(row.outline.clone()));
     if query.chars().count() >= MIN_PREFIX {
         // Ask for extra: a word with no outline that types it properly is skipped
         if cancelled() {
@@ -755,6 +791,60 @@ mod tests {
         assert_eq!(rows.len(), 150, "every completion is a row");
         let rows = typed("many").view(&base).rows;
         assert_eq!(rows.len(), 20, "every outline of the word is a row");
+    }
+
+    fn symbol_translator() -> Translator {
+        let mut dict = Dictionary::default();
+        dict.merge_json(
+            r#"{
+                "-T": "the",
+                "TKARB": "dash",
+                "TKARBD": "dashed",
+                "EPL": "em",
+                "PH-RB": "{^}—{^}",
+                "TPH-RB": "{^}–{^}",
+                "AT": "{^@^}",
+                "EFBG": "{#Escape}"
+            }"#,
+            &Layout::plover(),
+        )
+        .unwrap();
+        Translator::new(dict)
+    }
+
+    fn texts_of(rows: &[LookupRow]) -> Vec<(&str, &str)> {
+        rows.iter()
+            .map(|row| (row.text.as_str(), row.outline.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_symbol_named_or_typed_is_found_and_a_word_keeps_first_place() {
+        let base = symbol_translator();
+        // A word that is also a symbol's name: the word first, then the symbols, then the words
+        // that start with it
+        let rows = typed("dash").view(&base).rows;
+        assert_eq!(
+            texts_of(&rows),
+            [
+                ("dash", "TKARB"),
+                ("—", "PH-RB"),
+                ("–", "TPH-RB"),
+                ("dashed", "TKARBD")
+            ]
+        );
+        // A name with a space is not typed word by word first
+        let view = typed("em dash").view(&base);
+        assert_eq!(texts_of(&view.rows)[0], ("—", "PH-RB"));
+        assert_eq!(view.hint, Layout::plover().parse_stroke("PH-RB").unwrap());
+        // Half a name, and the character itself: no fingerspelling ahead of it, the entry once
+        assert_eq!(texts_of(&typed("em d").view(&base).rows)[0], ("—", "PH-RB"));
+        let rows = typed("—").view(&base).rows;
+        assert_eq!(texts_of(&rows), [("—", "PH-RB")]);
+        assert_eq!(
+            texts_of(&typed("esc").view(&base).rows)[0],
+            ("{#Escape}", "EFBG")
+        );
     }
 
     // The entries are dictionary metas, not format strings.

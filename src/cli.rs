@@ -310,7 +310,8 @@ pub enum StenoAction {
     /// stroke that types it, best first, then longer words that start with it; `keymux steno
     /// lookup "tell me how"` does each word of a phrase, or one outline for the words a phrase entry writes together; and `keymux steno lookup KAT/-D` (all
     /// caps, valid notation) finds what that stroke types instead. A word with no entry is
-    /// composed from entries or fingerspelled, and marked (quotes, or a note). It resolves
+    /// composed from entries or fingerspelled, and marked (quotes, or a note). A symbol or key
+    /// command is found by its name or the character (`"em dash"`, `escape`, `—`). It resolves
     /// against the steno layer you run: its dictionaries, plugin, extra keys and join key.
     /// With no query, opens the interactive lookup: type, and the answer follows live.
     Lookup {
