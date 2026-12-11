@@ -586,6 +586,17 @@ impl Dictionary {
             .unwrap_or_else(|| NONE.get_or_init(Orthography::default))
     }
 
+    /// This dictionary with `first` in front of it: where both have an outline, `first` wins.
+    #[must_use]
+    pub fn under(&self, first: &Self) -> Self {
+        let mut trusted = vec![false; first.tables.len()];
+        trusted.extend_from_slice(&self.trusted);
+        Self {
+            tables: first.tables.iter().chain(&self.tables).cloned().collect(),
+            trusted,
+        }
+    }
+
     /// The length in strokes of the longest outline.
     #[must_use]
     pub fn longest_key(&self) -> usize {

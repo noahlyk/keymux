@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 /// How long the files must stay unchanged before they are read again
-const QUIET: Duration = Duration::from_millis(300);
+const QUIET: Duration = Duration::from_millis(50);
 
 /// Niceness of the worker thread: loading a big dictionary mustn't compete with typing
 const WORKER_NICE: libc::c_int = 10;
@@ -366,7 +366,7 @@ fn refresh(key: &Key) {
     let files = expand(&key.roots, &key.cache_dir);
     let notation = notation_stamp(key);
     let hub = hub();
-    let (mut parts, built_from, first_time) = {
+    let (mut parts, built_from, first_time, previous) = {
         let mut state = lock(&hub.state);
         if !state.entries.contains_key(key) {
             return;
@@ -390,6 +390,7 @@ fn refresh(key: &Key) {
             std::mem::take(&mut entry.parts),
             entry.built_from,
             first_time,
+            entry.latest.clone(),
         );
         drop(state);
         taken
@@ -433,12 +434,13 @@ fn refresh(key: &Key) {
     let ignored = parts.ignored_shells(&files, &key.trust);
     let candidate = Candidate::from_reload(&report.problems, &findings, keep_old);
     let dict = (!up_to_date && !keep_old).then(|| {
-        Arc::new(Chain::from_parts(
+        Arc::new(Chain::from_parts_keeping(
             &files,
             &parts,
             &key.cache_dir,
             &key.layout,
             &key.trust,
+            previous.as_deref(),
         ))
     });
     if let Some(dict) = &dict {

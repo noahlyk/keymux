@@ -456,6 +456,7 @@ impl Plugin {
                 }
             };
             return PluginStep {
+                stamp: PluginStamp::new(),
                 name,
                 mods,
                 reader: None,
@@ -482,6 +483,7 @@ impl Plugin {
             Box::new(move || Self::reader(reader_name, module, theirs)),
         );
         PluginStep {
+            stamp: PluginStamp::new(),
             name,
             mods,
             reader,
@@ -677,6 +679,8 @@ fn load_one(source: &Path, cache_dir: &Path) -> Result<Plugin> {
 /// A plugin at its place in a chain.
 struct PluginStep {
     name: String,
+    /// What it was loaded from, so a reload can keep it
+    stamp: PluginStamp,
     /// The instance asked `joins` and `send_early`, if the plugin has either
     mods: Option<Mutex<Plugin>>,
     /// The thread reading words, for a plugin that reads them
@@ -752,9 +756,34 @@ pub(crate) struct Before<'a> {
 }
 
 /// One step of a lookup: a run of dictionary files merged together, or one plugin.
+#[derive(Clone)]
 enum Step {
     Dict(Arc<Dictionary>),
-    Plugin(Box<PluginStep>),
+    Plugin(Arc<PluginStep>),
+}
+
+/// What a plugin was loaded from: its source and the files beside it that share its name (the
+/// data it reads), with their sizes and times.
+type PluginStamp = Vec<(PathBuf, u64, Option<std::time::SystemTime>)>;
+
+fn plugin_stamp(source: &Path) -> PluginStamp {
+    let (Some(folder), Some(stem)) = (source.parent(), source.file_stem()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut stamp: PluginStamp = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.file_stem() == Some(stem))
+        .filter_map(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            Some((path, meta.len(), meta.modified().ok()))
+        })
+        .collect();
+    stamp.sort();
+    stamp
 }
 
 /// A dictionary lookup pipeline built from one priority-ordered file list.
@@ -816,7 +845,7 @@ impl Chain {
         Self {
             steps: vec![
                 Step::Dict(Arc::clone(&dict)),
-                Step::Plugin(Box::new(plugin.into_step())),
+                Step::Plugin(Arc::new(plugin.into_step())),
             ],
             dict,
             layout: Layout::plover(),
@@ -845,7 +874,8 @@ impl Chain {
         Self {
             steps: vec![
                 Step::Dict(Arc::clone(&dict)),
-                Step::Plugin(Box::new(PluginStep {
+                Step::Plugin(Arc::new(PluginStep {
+                    stamp: PluginStamp::new(),
                     name: "reader".into(),
                     mods: None,
                     reader: Worker::spawn("reader", read),
@@ -894,6 +924,20 @@ impl Chain {
         layout: &Layout,
         trust: &Trust,
     ) -> Self {
+        Self::from_parts_keeping(files, parts, cache_dir, layout, trust, None)
+    }
+
+    /// [`Self::from_parts`], keeping `previous`'s plugins whose files have not changed: starting
+    /// one is far the slowest part of a reload.
+    #[must_use]
+    pub fn from_parts_keeping(
+        files: &[PathBuf],
+        parts: &Parts,
+        cache_dir: &Path,
+        layout: &Layout,
+        trust: &Trust,
+        previous: Option<&Self>,
+    ) -> Self {
         let dict_only: Vec<PathBuf> = files
             .iter()
             .filter(|p| !is_plugin_file(p))
@@ -920,8 +964,18 @@ impl Chain {
                     )));
                     pending.clear();
                 }
+                let stamp = plugin_stamp(path);
+                let kept = previous.and_then(|chain| chain.plugin_from(&stamp));
+                if let Some(kept) = kept {
+                    steps.push(Step::Plugin(kept));
+                    continue;
+                }
                 match load_one(path, &plugin_cache) {
-                    Ok(plugin) => steps.push(Step::Plugin(Box::new(plugin.into_step()))),
+                    Ok(plugin) => {
+                        let mut step = plugin.into_step();
+                        step.stamp = stamp;
+                        steps.push(Step::Plugin(Arc::new(step)));
+                    }
                     Err(e) => tracing::warn!("plugin {} not loaded: {e:#}", path.display()),
                 }
             } else {
@@ -954,6 +1008,34 @@ impl Chain {
             steps,
             layout: layout.clone(),
         }
+    }
+
+    fn plugin_from(&self, stamp: &PluginStamp) -> Option<Arc<PluginStep>> {
+        self.steps.iter().find_map(|step| match step {
+            Step::Plugin(plugin) if !stamp.is_empty() && &plugin.stamp == stamp => {
+                Some(Arc::clone(plugin))
+            }
+            _ => None,
+        })
+    }
+
+    /// This chain with one entry in front of everything, plugins included: what a new
+    /// definition is until its file has been read. `None` when `outline` does not parse.
+    #[must_use]
+    pub fn with_entry(&self, outline: &str, text: &str) -> Option<Self> {
+        let mut one = Dictionary::default();
+        let json = serde_json::json!({ outline: text }).to_string();
+        let stats = one.merge_json(&json, &self.layout).ok()?;
+        if stats.loaded == 0 {
+            return None;
+        }
+        let mut steps = vec![Step::Dict(Arc::new(one.clone()))];
+        steps.extend(self.steps.iter().cloned());
+        Some(Self {
+            dict: Arc::new(self.dict.under(&one)),
+            steps,
+            layout: self.layout.clone(),
+        })
     }
 
     /// How a plugin split the strokes of an outline it read as `text` into sound groups, if it

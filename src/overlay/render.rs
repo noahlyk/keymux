@@ -698,7 +698,13 @@ impl Renderer {
         let strokes = notation.parse_strokes_trimmed(&row.outline)?;
         let split = notation.outline_split(&strokes)?;
         let lit = Self::lookup_strokes(lookup);
-        split.get(self.step % lit.len().max(1)).cloned()
+        // One stroke lit of several is the last one struck (the add window's outline page)
+        let at = if lit.len() == 1 {
+            split.len().saturating_sub(1)
+        } else {
+            self.step % lit.len().max(1)
+        };
+        split.get(at).cloned()
     }
 
     /// How a stroke being pressed splits: the notation file's own way for that one stroke as a
@@ -1059,6 +1065,22 @@ impl Renderer {
                 strokes[self.step % strokes.len()]
             }
         });
+        // The add window's outline stays on the keyboard at full strength, as keys held, until
+        // the next keys go down
+        let pinned;
+        let adding = snapshot
+            .lookup
+            .as_ref()
+            .is_some_and(|lookup| lookup.mode == LookupMode::Add);
+        let snapshot = if adding && hint != 0 && snapshot.held | snapshot.chord == 0 {
+            pinned = OverlaySnapshot {
+                held: hint,
+                ..snapshot.clone()
+            };
+            &pinned
+        } else {
+            snapshot
+        };
         // A lit key glows: a soft halo of its own colour, painted for every lit key before any
         // key is drawn, so no glow ever lies over a neighbouring key
         let lit_strength = |bit: u32| {

@@ -459,8 +459,11 @@ impl StenoEngine {
             return;
         };
         if !form.text().is_empty() {
-            form.save(key);
+            let text = form.text().to_string();
+            form.save(key.clone());
             self.close_lookup();
+            // Strikeable at once; the saved file takes over when it has been read
+            self.translator.define(&key, &text);
         } else if form.takes_strokes() {
             self.lookup_input(LookupKey::Next);
         }
@@ -2874,6 +2877,9 @@ mod tests {
         hub.set_keys(stroke_of("R-R"), 0);
         engine.lookup_input(LookupKey::Enter);
         assert!(!engine.lookup_active());
+        // The new entry types at once, over the one it replaced
+        engine.translate(stroke_of("KAT"), false);
+        assert_eq!(engine.translator.text(), "kit");
         let after = hub.snapshot();
         assert_eq!((after.lookup, after.chord, after.held), (None, 0, 0));
     }

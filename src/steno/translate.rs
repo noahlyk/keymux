@@ -761,6 +761,13 @@ impl Translator {
         drop(history);
     }
 
+    /// Translate with one more entry, ahead of all the others, from the next stroke on.
+    pub fn define(&mut self, outline: &str, text: &str) {
+        if let Some(next) = self.dict.with_entry(outline, text) {
+            self.set_shared(Arc::new(next));
+        }
+    }
+
     /// Swap in a dictionary chain that other translators share. What is already typed is
     /// untouched, so `*` still takes it back; only the strokes from now on use the new one.
     pub fn set_shared(&mut self, dict: Arc<Chain>) {

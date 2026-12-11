@@ -172,7 +172,6 @@ impl AddForm {
         let mut rows = Vec::new();
         let (verdict, title, played) = match self.field {
             Field::Outline => {
-                // The keyboard shows only what is being struck here
                 let verdict = match outlook {
                     Some(Outlook::Taken { entry, others }) if entry != self.text => {
                         rows.push(row(&entry, &outline));
@@ -185,7 +184,9 @@ impl AddForm {
                     }
                     None => "",
                 };
-                (verdict, STROKE_TITLE, Vec::new())
+                // The stroke just struck stays on the keyboard
+                let last = strokes.last().copied().into_iter().collect();
+                (verdict, STROKE_TITLE, last)
             }
             Field::Text => {
                 rows.push(row(&format!("{}_", self.text), &outline));
