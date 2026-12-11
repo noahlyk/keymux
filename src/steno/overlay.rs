@@ -236,9 +236,11 @@ impl OverlayHub {
                 return false;
             }
             state.layer = layer.map(str::to_owned);
-            // Leaving steno mid-stroke must not leave keys lit for next time, nor a lookup open
+            // Leaving steno wipes the keyboard, as Esc does: nothing lit for next time, nor a
+            // lookup open
             state.chord = 0;
             state.held = 0;
+            state.last = 0;
             state.lookup = None;
             state.preview = None;
             true
@@ -913,5 +915,16 @@ mod tests {
         // A key outside it is a new stroke
         hub.set_keys(0b100, 0b100);
         assert_eq!(hub.snapshot().held, 0b100);
+    }
+
+    #[test]
+    fn leaving_the_layer_wipes_the_keyboard() {
+        let hub = OverlayHub::default();
+        hub.set_layer(Some("steno"));
+        hub.set_keys(0b11, 0);
+        hub.set_layer(None);
+        hub.set_layer(Some("steno"));
+        let state = hub.snapshot();
+        assert_eq!((state.chord, state.held, state.last), (0, 0, 0));
     }
 }
