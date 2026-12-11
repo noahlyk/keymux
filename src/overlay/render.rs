@@ -28,7 +28,8 @@ use anyhow::Result;
 use rustc_hash::{FxHashMap, FxHasher};
 use std::hash::{Hash, Hasher};
 use tiny_skia::{
-    Color, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform,
+    BlendMode, Color, FillRule, Mask, Paint, Path, PathBuilder, Pixmap, PixmapMut, PixmapPaint,
+    Stroke, Transform,
 };
 
 /// Space between the content and the left/right edge of the overlay, logical px
@@ -38,8 +39,14 @@ const SECTION_GAP: f32 = 20.0;
 /// The least `margin_y` that is used, in logical pixels, so the keyboard never touches the
 /// screen edge and the tape never starts right at it.
 const MIN_MARGIN_Y: f32 = 6.0;
-/// Outline of an unlit key, logical px
-const OUTLINE: f32 = 1.5;
+/// The light hairline round an unlit key, logical px
+const OUTLINE: f32 = 1.0;
+/// How far the dark rim round every key reaches out past its edge, logical px: it gives a key
+/// its edge over a light or busy background, where a pale pad or a glow would vanish
+const RIM: f32 = 1.5;
+/// The rim of a key at rest, and the deeper one of a key in the stroke
+const REST_RIM: [u8; 4] = [0, 0, 0, 70];
+const LIT_RIM: [u8; 4] = [0, 0, 0, 90];
 /// Radius of a pad's softened corners relative to its width: a small one, so a key reads as a
 /// pad and not as a pill. The round ends (the bottom of a bottom-row key, a thumb or a tall key)
 /// are not this; they are half the width. A corner that faces another key of the same column
@@ -93,7 +100,8 @@ fn verdict_color(verdict: &str) -> Option<[u8; 4]> {
 }
 
 /// Colours. With no background, everything has to read over any wallpaper: text is bright with
-/// a dark halo, and unlit keys are a faint dark glass pad with a light outline.
+/// a dark halo, and unlit keys are a mostly opaque dark glass pad with a light hairline and a dark
+/// rim (see [`RIM`]), so they read over white as well as over black.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Theme {
     pub panel: [u8; 3],
@@ -126,9 +134,10 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             panel: [10, 12, 16],
-            key: [16, 20, 30, 46],
-            outline: [140, 154, 190, 105],
-            label: [226, 232, 242, 245],
+            key: [18, 21, 30, 185],
+            outline: [190, 202, 230, 70],
+            // a little quieter than a lit key's letter, so the stroke stands out
+            label: [226, 232, 242, 185],
             label_lit: [8, 12, 16, 255],
             left: [232, 162, 74, 255],
             vowel: [91, 155, 213, 255],
@@ -265,14 +274,13 @@ struct Sprite {
     pixmap: Pixmap,
 }
 
-/// Which sprite: a resting key or the glow of a lit one (at a strength, as its bits), by slot,
-/// or the same of an extra key.
+/// Which sprite: a resting key or the rim of a lit one, by slot, or the same of an extra key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SpriteId {
     Key(usize),
     Extra(usize),
-    Glow(usize, u32),
-    GlowExtra(usize, u32),
+    Rim(usize),
+    RimExtra(usize),
 }
 
 /// What a frame is made of that rarely changes, drawn when it does.
@@ -280,7 +288,7 @@ enum SpriteId {
 /// Drawing the panel, every finished tape line and every resting key again for each key press
 /// is most of a redraw (3 ms of it at 1x on a full tape), so they are kept as pictures and
 /// laid down: the background (panel and finished tape lines) as one copy, each key and each
-/// glow as a sprite. A pixel is the same as when it was drawn live, give or take a rounding
+/// rim as a sprite. A pixel is the same as when it was drawn live, give or take a rounding
 /// in the last bit.
 #[derive(Default)]
 struct Layers {
@@ -357,7 +365,7 @@ fn blit(pixmap: &mut PixmapMut, sprite: &Sprite) {
     }
 }
 
-/// A key at rest: its pad, outline and letter.
+/// A key at rest: its rim, pad, hairline and letter.
 fn rest_sprite(
     shape: &Path,
     rect: Rect,
@@ -370,11 +378,12 @@ fn rest_sprite(
         width: OUTLINE * scale,
         ..Stroke::default()
     };
-    let margin = OUTLINE.mul_add(scale, glyphs::HALO_PAD as f32 + 3.0);
+    let margin = RIM.mul_add(scale, glyphs::HALO_PAD as f32 + 3.0);
     make_sprite(shape.bounds(), margin, |pixmap, dx, dy| {
         let Some(moved) = shape.clone().transform(Transform::from_translate(dx, dy)) else {
             return;
         };
+        rim(pixmap, &moved, REST_RIM, scale);
         fill(pixmap, &moved, theme.key);
         stroke(pixmap, &moved, theme.outline, &outline);
         let glyph_width = labels.get(label).advance;
@@ -391,17 +400,13 @@ fn rest_sprite(
     })
 }
 
-/// The glow of a lit key at `strength`.
-fn glow_sprite(shape: &Path, accent: [u8; 4], strength: f32, scale: f32) -> Option<Sprite> {
-    make_sprite(
-        shape.bounds(),
-        GLOW_REACH.mul_add(scale, 2.0),
-        |pixmap, dx, dy| {
-            if let Some(moved) = shape.clone().transform(Transform::from_translate(dx, dy)) {
-                glow(pixmap, &moved, accent, strength, scale);
-            }
-        },
-    )
+/// The rim of a lit key.
+fn rim_sprite(shape: &Path, scale: f32) -> Option<Sprite> {
+    make_sprite(shape.bounds(), RIM.mul_add(scale, 2.0), |pixmap, dx, dy| {
+        if let Some(moved) = shape.clone().transform(Transform::from_translate(dx, dy)) {
+            rim(pixmap, &moved, LIT_RIM, scale);
+        }
+    })
 }
 
 /// A lookup row laid out: its outline in lines of units (empty when the outline is not steno and
@@ -1092,17 +1097,6 @@ impl Renderer {
         } else {
             snapshot
         };
-        // A lit key glows: a soft halo of its own colour, painted for every lit key before any
-        // key is drawn, so no glow ever lies over a neighbouring key
-        let lit_strength = |bit: u32| {
-            if snapshot.held & bit != 0 {
-                Some(1.0)
-            } else if (snapshot.chord | hint) & bit != 0 {
-                Some(GLOW_DIM)
-            } else {
-                None
-            }
-        };
         let lit = snapshot.held | snapshot.chord | hint;
         // With a theory notation, the groups are how the stroke is written: its entry's own split
         // when known, else the table's, or (a file that lists its known splits) none, every key
@@ -1190,51 +1184,100 @@ impl Renderer {
             let held = snapshot.held & merge.bits == merge.bits;
             (accent, held)
         };
-        for shape in &fused {
-            let (accent, held) = fused_look(shape);
-            let strength = if held { 1.0 } else { GLOW_DIM };
-            glow(pixmap, &shape.path, accent, strength, self.scale);
-        }
+        // A lit key has a crisp dark rim, painted for every lit key before any key is filled,
+        // so no rim ever lies over a neighbouring key
         for (slot, shape) in self.key_shapes.iter().enumerate() {
-            if fused_bits & (1 << slot) != 0 {
-                continue;
-            }
-            if let Some(strength) = lit_strength(1u32 << slot) {
-                let accent = self.theme.accent(Keyboard::group(slot));
+            if fused_bits & (1 << slot) == 0 && lit & (1 << slot) != 0 {
                 let scale = self.scale;
-                let id = SpriteId::Glow(slot, strength.to_bits());
                 if let Some(sprite) = self
                     .layers
-                    .sprite(id, || glow_sprite(shape, accent, strength, scale))
+                    .sprite(SpriteId::Rim(slot), || rim_sprite(shape, scale))
                 {
                     blit(pixmap, sprite);
                 }
             }
         }
         for (i, shape) in self.extra_shapes.iter().enumerate() {
-            if let Some(strength) = lit_strength(Keyboard::extra_bit(&self.layout, i)) {
-                let accent = self.theme.accent(self.extra_group(i));
+            if lit & Keyboard::extra_bit(&self.layout, i) != 0 {
                 let scale = self.scale;
-                let id = SpriteId::GlowExtra(i, strength.to_bits());
                 if let Some(sprite) = self
                     .layers
-                    .sprite(id, || glow_sprite(shape, accent, strength, scale))
+                    .sprite(SpriteId::RimExtra(i), || rim_sprite(shape, scale))
                 {
                     blit(pixmap, sprite);
                 }
             }
         }
-        for shape in &fused {
-            let (accent, held) = fused_look(shape);
-            fill(
-                pixmap,
-                &shape.path,
-                if held {
-                    accent
-                } else {
-                    with_alpha(accent, 150)
-                },
-            );
+        // The fused shapes, rims and all, on a layer of their own with every unlit key cut out
+        // of it, so a connector between the pieces of a group runs under the keys it crosses
+        // and shows only in the gaps between them
+        if let Some(bounds) = fused
+            .iter()
+            .map(|shape| shape.path.bounds())
+            .reduce(|a, b| {
+                tiny_skia::Rect::from_ltrb(
+                    a.left().min(b.left()),
+                    a.top().min(b.top()),
+                    a.right().max(b.right()),
+                    a.bottom().max(b.bottom()),
+                )
+                .unwrap_or(a)
+            })
+        {
+            let scale = self.scale;
+            let unlit: Vec<&Path> = self
+                .key_shapes
+                .iter()
+                .enumerate()
+                .filter(|&(slot, _)| lit & (1 << slot) == 0)
+                .map(|(_, shape)| shape)
+                .chain(
+                    self.extra_shapes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| lit & Keyboard::extra_bit(&self.layout, i) == 0)
+                        .map(|(_, shape)| shape),
+                )
+                .collect();
+            let layer = make_sprite(bounds, RIM.mul_add(scale, 2.0), |layer, dx, dy| {
+                let moved = |path: &Path| path.clone().transform(Transform::from_translate(dx, dy));
+                for shape in &fused {
+                    if let Some(path) = moved(&shape.path) {
+                        rim(layer, &path, LIT_RIM, scale);
+                    }
+                }
+                for shape in &fused {
+                    let (accent, held) = fused_look(shape);
+                    if let Some(path) = moved(&shape.path) {
+                        fill(
+                            layer,
+                            &path,
+                            if held {
+                                accent
+                            } else {
+                                with_alpha(accent, 150)
+                            },
+                        );
+                    }
+                }
+                let cut = Paint {
+                    blend_mode: BlendMode::Clear,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                // and the rim's width round each, where the key's own rim goes
+                let edge = Stroke {
+                    width: RIM * 2.0 * scale,
+                    ..Stroke::default()
+                };
+                for path in unlit.iter().filter_map(|path| moved(path)) {
+                    layer.fill_path(&path, &cut, FillRule::Winding, Transform::identity(), None);
+                    layer.stroke_path(&path, &cut, &edge, Transform::identity(), None);
+                }
+            });
+            if let Some(layer) = layer {
+                blit(pixmap, &layer);
+            }
         }
         for (slot, shape) in self.key_shapes.iter().enumerate() {
             let bit = 1u32 << slot;
@@ -2289,34 +2332,28 @@ fn fill(pixmap: &mut PixmapMut, path: &Path, color: [u8; 4]) {
     );
 }
 
-/// The glow of a lit key: the key's own outline stroked several times, each wider and fainter
-/// than the one before, which stacks up to a soft falloff reaching about [`GLOW_REACH`] logical
-/// pixels out from the key. `strength` scales it (a key already let go glows less).
-fn glow(pixmap: &mut PixmapMut, path: &Path, accent: [u8; 4], strength: f32, scale: f32) {
-    for (reach, alpha) in GLOW_LAYERS {
-        let style = Stroke {
-            width: reach * 2.0 * scale,
-            line_join: tiny_skia::LineJoin::Round,
-            ..Stroke::default()
-        };
-        let a = (alpha * strength).clamp(0.0, 1.0);
-        stroke(pixmap, path, with_alpha(accent, (a * 255.0) as u8), &style);
-    }
+/// A crisp dark rim [`RIM`] logical px wide just outside `path`, and nothing inside it, so a
+/// see-through key over it is not darkened at its edge. `pixmap` should be small (a sprite's):
+/// the shape's mask is made at its size.
+fn rim(pixmap: &mut PixmapMut, path: &Path, color: [u8; 4], scale: f32) {
+    let Some(mut outside) = Mask::new(pixmap.width(), pixmap.height()) else {
+        return;
+    };
+    outside.fill_path(path, FillRule::Winding, true, Transform::identity());
+    outside.invert();
+    let style = Stroke {
+        width: RIM * 2.0 * scale,
+        line_join: tiny_skia::LineJoin::Round,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(
+        path,
+        &paint(color),
+        &style,
+        Transform::identity(),
+        Some(&outside),
+    );
 }
-
-/// How far a lit key's glow reaches past its edge, logical px
-const GLOW_REACH: f32 = 6.0;
-/// The layers of the glow, outermost first: how far each reaches past the key's edge (logical
-/// px) and its alpha
-const GLOW_LAYERS: [(f32, f32); 5] = [
-    (GLOW_REACH, 0.05),
-    (GLOW_REACH * 0.75, 0.08),
-    (GLOW_REACH * 0.5, 0.12),
-    (GLOW_REACH * 0.3, 0.17),
-    (GLOW_REACH * 0.15, 0.24),
-];
-/// How much of the full glow a key shows that is in the stroke but no longer held
-const GLOW_DIM: f32 = 0.5;
 
 fn stroke(pixmap: &mut PixmapMut, path: &Path, color: [u8; 4], style: &Stroke) {
     pixmap.stroke_path(path, &paint(color), style, Transform::identity(), None);
@@ -4008,14 +4045,15 @@ mod tests {
         let alpha_at = |dx: f32, y: f32| pixmap.pixel((t.x + dx) as u32, y as u32).unwrap().alpha();
 
         // Just inside each corner of K-'s bounding box: the top is nearly square, so that
-        // spot is part of the pad; the bottom is fully round, so it is empty
+        // spot is part of the pad; the bottom is fully round, so it has no pad, at most the
+        // faint rim round it
         let top_corner = alpha_at(2.0, t.y + 2.0);
         let bottom_corner = alpha_at(2.0, t.bottom() - 3.0);
         assert!(
             top_corner > 0,
             "top corner faces the key above, so it is square"
         );
-        assert_eq!(bottom_corner, 0, "bottom is a round end");
+        assert!(bottom_corner < 80, "bottom is a round end");
         assert!(alpha_at(2.0, t.y + t.h / 2.0) > 0, "body of the pad");
     }
 
@@ -4036,7 +4074,11 @@ mod tests {
         }
         // The rest keep their round ends: K W R, -R -B -G -S -Z, and the tall S and *
         for slot in [0, 2, 4, 6, 9, 13, 15, 17, 19, 21] {
-            assert_eq!(alpha_at(slot, keys[slot].bottom() - 3.0), 0, "slot {slot}");
+            // no pad there, at most the faint rim round it
+            assert!(
+                alpha_at(slot, keys[slot].bottom() - 3.0) < 80,
+                "slot {slot}"
+            );
         }
     }
 
@@ -4572,13 +4614,20 @@ mod tests {
         pixmap
     }
 
-    /// Whether the key for `slot` is lit (a lit key is filled; an unlit one is nearly clear)
+    /// Whether `pixel` is a lit key's colour (an unlit pad is a dark grey, even dimmed a lit
+    /// key is a bright colour)
+    fn lit_pixel(pixel: tiny_skia::PremultipliedColorU8) -> bool {
+        pixel.red().max(pixel.green()).max(pixel.blue()) > 60
+    }
+
+    /// Whether the key for `slot` is lit
     fn key_lit(renderer: &Renderer, pixmap: &Pixmap, slot: usize) -> bool {
         let key = renderer.keyboard.as_ref().unwrap().keys[slot];
-        let pixel = pixmap
-            .pixel((key.x + 2.0) as u32, (key.y + key.h / 2.0) as u32)
-            .unwrap();
-        pixel.alpha() > 100
+        lit_pixel(
+            pixmap
+                .pixel((key.x + 2.0) as u32, (key.y + key.h / 2.0) as u32)
+                .unwrap(),
+        )
     }
 
     #[test]
@@ -4634,10 +4683,11 @@ mod tests {
         assert_eq!(Renderer::lookup_strokes(&view).len(), 2);
         let join_lit = |renderer: &Renderer, pixmap: &Pixmap| {
             let rect = renderer.keyboard.as_ref().unwrap().extra[0];
-            let pixel = pixmap
-                .pixel((rect.x + 2.0) as u32, (rect.y + rect.h / 2.0) as u32)
-                .unwrap();
-            pixel.alpha() > 100
+            lit_pixel(
+                pixmap
+                    .pixel((rect.x + 2.0) as u32, (rect.y + rect.h / 2.0) as u32)
+                    .unwrap(),
+            )
         };
         let e = crate::steno::layout::slot_by_name("-E").unwrap();
         let first = drawn(&mut renderer, &view);
@@ -5634,7 +5684,7 @@ mod tests {
         // The outer bottom corners are rounded off
         assert!(
             alpha_at(&pixmap, a.x + 1.0, bottom - 2.0) < 100,
-            "only the glow reaches it"
+            "only the rim reaches it"
         );
         assert!(alpha_at(&pixmap, o.x + o.w - 2.0, bottom - 2.0) < 100);
         // Unmerged, the paddles each have their own round end and a dip between them

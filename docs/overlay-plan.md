@@ -182,11 +182,18 @@ sized to its letter, and the letter is centred in it. Steno lines still align.
     `tape_fade_lines` (default 5) at the top, which fall in even steps to `tape_fade` (default 0.15)
     at the topmost line (a wrapped entry takes its bottom line's strength). A tape that does not
     fill the area does not fade. At 1080 px high 39 lines fit, at 1440 px 55, at 2160 px 88 (width 340, scale 1, `margin_y` 14; the counts are the same as before the ink-exact margin; with `margin_y` 30 they are 37, 54 and 86).
-  - A lit key glows in its own colour: its outline stroked five times, widest and faintest first,
-    reaching 6 px past the key (alpha .05 to .24 per layer, half strength for a key in the stroke
-    but let go), painted for all lit keys before any key so a glow never covers a neighbour.
-  - Unlit keys' outline is 1.5 px and a dimmer blue-grey ([140, 154, 190, 105]), which does not
-    glare over mid-grey. The two keys of a column that go together are at least 2 px apart
+  - Every key has a crisp dark rim just outside its edge (1.5 px, alpha 70 at rest and 90 lit,
+    nothing inside the key, so a see-through key is not darkened at its edge), painted for all lit
+    keys before any key is filled so a rim never covers a neighbour. It replaced a soft glow
+    (the outline stroked five times out to 6 px), which vanished over light windows and looked
+    blurry.
+  - Unlit keys are a mostly opaque dark glass pad ([18, 21, 30, 185], about 72% opaque) with a 1 px light hairline
+    ([190, 202, 230, 70]) inside the rim, so they read as one dark object over white, a photo or
+    black alike (the old 18%-opaque pad and 1.5 px outline went pale grey over white). Their
+    letters are a little quieter (alpha 185) than a lit key's, so the stroke stands out.
+  - A connector between the pieces of a fused group runs under the unlit keys it crosses: the
+    fused shapes are drawn on a layer with every unlit key (and its rim) cut out, so the bar shows
+    only in the gaps. The two keys of a column that go together are at least 2 px apart
     (0.7 of the ordinary gap, never under 2 px).
   Tried and rejected: the hard 1 px ring; a barely-there per-line gradient scrim (it greys a
   white window into a smudge without helping the light text enough); reading the pixels behind
@@ -195,8 +202,8 @@ sized to its letter, and the letter is centred in it. Steno lines still align.
   black, grey, a noisy photo-like gradient and a mock code window for eyeballing.
 - Keys are steno pads, 1.75× as tall as wide: a squarish top with slightly softened corners
   (radius 0.2× the width) and a fully round bottom. `S-` and `*` are double height, `#` is a
-  thin pill across the top, thumbs sit below. Unlit keys are a faint glass fill with a thin
-  light outline. Keys in `chord` but no longer in `held` are dimmer, so you see the stroke
+  thin pill across the top, thumbs sit below. Unlit keys are a mostly opaque dark glass pad with a
+  light hairline and a dark rim. Keys in `chord` but no longer in `held` are dimmer, so you see the stroke
   building.
 - Lit keys are coloured by part of the keyboard (`KeyGroup` in `geometry.rs`): left hand
   green, thumb vowels yellow, right hand a soft red, and `*` and `#` light blue.
