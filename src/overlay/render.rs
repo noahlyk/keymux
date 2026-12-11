@@ -2949,6 +2949,31 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_wrapped_around_another_is_drawn_on_its_own_keys_apart() {
+        let mut renderer = Renderer::new(&OverlayConfig::default(), 1, 900).unwrap();
+        renderer.set_notation(Some(r#"{"left": {"SR": "V", "KP": "X"}}"#));
+        assert_eq!(letters(&renderer.stroke_run(bits("SKPR"))), "VX");
+        // V: its S and R do not touch, so each carries the label; X fused over K and P
+        let drawn = fused_for(&mut renderer, bits("SKPR"));
+        let v: u32 = drawn
+            .iter()
+            .filter(|(_, label)| label == "V")
+            .map(|(keys, _)| bits(keys))
+            .fold(0, |a, b| a | b);
+        assert_eq!(v, bits("SR"), "{drawn:?}");
+        let x: u32 = drawn
+            .iter()
+            .filter(|(_, label)| label == "X")
+            .map(|(keys, _)| bits(keys))
+            .fold(0, |a, b| a | b);
+        assert_eq!(x, bits("KP"), "{drawn:?}");
+        assert!(
+            drawn.iter().all(|(_, label)| label == "V" || label == "X"),
+            "{drawn:?}"
+        );
+    }
+
+    #[test]
     fn with_a_theory_notation_strokes_are_written_short_and_a_piece_is_underlined_as_one() {
         let mut renderer = Renderer::new(&OverlayConfig::default(), 1, 900).unwrap();
         assert_eq!(letters(&renderer.stroke_run(bits("TPHAEPL"))), "TPHAEPL");

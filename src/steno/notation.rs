@@ -951,34 +951,80 @@ impl Notation {
         Some(bits)
     }
 
-    /// Write one hand's keys as tokens: at the lowest key left, the largest entry starting
-    /// there that is all down and contiguous among the keys still to write (no such key lies
-    /// inside its span without being part of it), else that key's own letter.
-    fn cluster(&self, mut keys: u32, entries: &[(u32, String)], out: &mut Vec<Piece>) {
+    /// Write one hand's keys as tokens, in the order of their lowest key: the plain reading, or
+    /// the wrapped one where it takes fewer letters (see [`Self::read_run`]). So with `SR`
+    /// written `V` and `KP` written `X`, `SKPR` is `VX`: `V` wraps around `X`.
+    fn cluster(&self, keys: u32, entries: &[(u32, String)], out: &mut Vec<Piece>) {
+        let plain = self.read_run(keys, entries, false);
+        let wrapped = self.read_run(keys, entries, true);
+        let letters =
+            |pieces: &[Piece]| pieces.iter().map(|p| p.text.chars().count()).sum::<usize>();
+        out.extend(if letters(&wrapped) < letters(&plain) {
+            wrapped
+        } else {
+            plain
+        });
+    }
+
+    /// One reading of a hand's keys: at the lowest key left, the largest entry starting there
+    /// that is all down and contiguous among the keys still to write (no such key lies inside its
+    /// span without being part of it), else that key's own letter; of two entries with as many
+    /// keys, the first listed. With `wrap`, an entry spelled with one letter may also hold such
+    /// keys inside its span when they, read alone (plainly), are all entries spelled with one
+    /// letter: they are written after it (a contiguous entry wins over a wrapping one with as many
+    /// keys). The pieces in the order of their lowest key.
+    fn read_run(&self, mut keys: u32, entries: &[(u32, String)], wrap: bool) -> Vec<Piece> {
+        let mut out = Vec::new();
         while keys != 0 {
             let low = keys.isolate_lowest_one();
-            let best = entries
+            // (keys, whether contiguous) and the pieces: the entry, then the entries it wraps
+            let mut best: Option<((u32, bool), Vec<Piece>)> = None;
+            for (chord, text) in entries
                 .iter()
-                .filter(|(chord, _)| {
-                    chord.isolate_lowest_one() == low && chord & !keys == 0 && {
-                        // Contiguous among the keys still to write: none of them lies between
-                        // the chord's lowest and highest key without being part of it
-                        let high = 31 - chord.leading_zeros();
-                        let span = (u32::MAX >> (31 - high)) & !(low - 1);
-                        keys & span & !chord == 0
+                .filter(|(chord, _)| chord.isolate_lowest_one() == low && chord & !keys == 0)
+            {
+                // The keys still to write between the chord's lowest and highest key that are
+                // not part of it
+                let span = (u32::MAX >> (31 - chord.ilog2())) & !(low - 1);
+                let gap = keys & span & !chord;
+                let mut pieces = vec![Piece {
+                    text: text.clone(),
+                    keys: *chord,
+                }];
+                if gap != 0 {
+                    if !wrap || text.chars().count() != 1 {
+                        continue;
                     }
-                })
-                .fold(None::<&(u32, String)>, |best, entry| match best {
-                    Some(b) if b.0.count_ones() >= entry.0.count_ones() => Some(b),
-                    _ => Some(entry),
-                });
-            let (chord, text) = best.map_or_else(
-                || (low, self.char_of(low.trailing_zeros() as usize).to_string()),
-                |(chord, text)| (*chord, text.clone()),
+                    let inner = self.read_run(gap, entries, false);
+                    let one_letter = |p: &Piece| {
+                        p.text.chars().count() == 1 && entries.iter().any(|(k, _)| *k == p.keys)
+                    };
+                    if !inner.iter().all(one_letter) {
+                        continue;
+                    }
+                    pieces.extend(inner);
+                }
+                let rank = (chord.count_ones(), gap == 0);
+                if best.as_ref().is_none_or(|(b, _)| rank > *b) {
+                    best = Some((rank, pieces));
+                }
+            }
+            let pieces = best.map_or_else(
+                || {
+                    vec![Piece {
+                        text: self.char_of(low.trailing_zeros() as usize).to_string(),
+                        keys: low,
+                    }]
+                },
+                |(_, pieces)| pieces,
             );
-            out.push(Piece { text, keys: chord });
-            keys &= !chord;
+            for piece in pieces {
+                keys &= !piece.keys;
+                out.push(piece);
+            }
         }
+        out.sort_by_key(|p| p.keys.trailing_zeros());
+        out
     }
 
     /// Write one hand's keys as `groups` split them: from the lowest key left, the group holding
@@ -1361,6 +1407,37 @@ mod tests {
         for text in ["STR", "-RPB", "-FRB"] {
             assert_eq!(n.parse_stroke(&written(&n, text)), Some(raw(&n, text)));
         }
+    }
+
+    #[test]
+    fn a_one_letter_entry_wraps_around_one_letter_entries_where_that_is_fewer_letters() {
+        let n = table(TABLE);
+        // `SR` V around `KP` X: VX, not SXR; letters in the order of their lowest key
+        assert_eq!(written(&n, "SKPRAELG"), "VXAELG");
+        assert_eq!(written(&n, "STPRAOEUT"), "VFAOEUT");
+        assert_eq!(written(&n, "SPWRAEUT"), "VBAEUT");
+        // Never around a lone key, nor where the plain reading is as short or a bigger entry fits
+        assert_eq!(written(&n, "STRAEUT"), "STRAEUT");
+        assert_eq!(written(&n, "SKWRAEUT"), "JAEUT");
+        // Read back: the new spelling, the old one and raw notation alike
+        for text in ["VXAELG", "SXRAELG", "XVAELG", "SKPRAELG"] {
+            assert_eq!(n.parse_stroke(text), Some(raw(&n, "SKPRAELG")), "{text}");
+        }
+        // Each letter's keys, the wrapping one's apart
+        let pieces = n.render_stroke_pieces(raw(&n, "SKPR"));
+        let keys: Vec<(String, String)> = pieces
+            .iter()
+            .map(|p| (p.text.clone(), n.layout().render_stroke(p.keys)))
+            .collect();
+        assert_eq!(keys, [("V".into(), "SR".into()), ("X".into(), "KP".into())]);
+        assert_eq!(
+            n.table_split(raw(&n, "SKPR")),
+            [raw(&n, "SR"), raw(&n, "KP")]
+        );
+        assert_eq!(n.round_trip_failures(), []);
+        // A theory whose two-letter entry spans keys stays plain: only one letter wraps
+        let long = table(r#"{"left": {"SR": "VV", "KP": "X"}}"#);
+        assert_eq!(written(&long, "SKPR"), "SXR");
     }
 
     #[test]
