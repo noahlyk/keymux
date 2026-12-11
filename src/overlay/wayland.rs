@@ -151,6 +151,7 @@ pub fn run(config: OverlayConfig, source: Source, always: bool) -> Result<()> {
         latest: OverlaySnapshot::default(),
         animation: None,
         settle: None,
+        gathering: false,
         exit: false,
         always,
         presence: Presence::default(),
@@ -174,6 +175,24 @@ pub fn run(config: OverlayConfig, source: Source, always: bool) -> Result<()> {
 /// How long a part-released stroke waits before it is drawn so: a stroke's keys come up within
 /// a few tens of milliseconds, and each in-between frame would flicker.
 const RELEASE_SETTLE: Duration = Duration::from_millis(70);
+/// How long a new stroke's first keys wait for the rest before they are drawn, so the keyboard
+/// goes from the last stroke to the new one rather than through a single key.
+const PRESS_SETTLE: Duration = Duration::from_millis(40);
+
+/// How long to hold back the frame `next`, coming after `last`: `None` draws it now. A stroke
+/// starting (nothing was down, or its keys are still `gathering`) and a stroke part-released are
+/// in-between frames; a finished stroke, all keys up, never waits.
+fn hold_back(last: &OverlaySnapshot, next: &OverlaySnapshot, gathering: bool) -> Option<Duration> {
+    if next.chord == 0 || next.held == 0 {
+        return None;
+    }
+    if next.held == next.chord && (last.held == 0 || gathering) {
+        return Some(PRESS_SETTLE);
+    }
+    let releasing =
+        next.chord == last.chord && next.held != last.held && next.held & !last.held == 0;
+    releasing.then_some(RELEASE_SETTLE)
+}
 
 /// A multi-stroke lookup outline playing on the keyboard
 struct Animation {
@@ -211,6 +230,8 @@ struct Overlay {
     animation: Option<Animation>,
     /// When a frame held back for a partly released stroke is due (see [`RELEASE_SETTLE`])
     settle: Option<Instant>,
+    /// The frame held back is a stroke's keys still landing
+    gathering: bool,
     exit: bool,
     /// `--always`: show on every layer, not only steno ones
     always: bool,
@@ -391,13 +412,8 @@ impl Overlay {
         }
         let on_layer = super::is_visible(&self.config, self.always, snapshot.layer.as_deref());
         let has_content = super::has_content(&self.config, self.view, &snapshot);
-        // Keys come up one after another: draw a part-released stroke only if it stays that way
-        // (All keys up is the finished stroke, and is drawn at once.)
-        let releasing = snapshot.chord != 0
-            && snapshot.held != 0
-            && snapshot.chord == self.latest.chord
-            && snapshot.held != self.latest.held
-            && snapshot.held & !self.latest.held == 0;
+        // Keys go down and come up one after another: the in-between frames wait a moment
+        let hold = hold_back(&self.latest, &snapshot, self.gathering);
         // Skip frames that change nothing on screen, such as a repeat after a reconnect
         let unchanged =
             !view_changed && !notation_changed && super::same_on_screen(&self.latest, &snapshot);
@@ -413,12 +429,18 @@ impl Overlay {
             self.hide_delay(),
             Instant::now(),
         );
-        if releasing && matches!(action, Action::Redraw) {
-            self.settle
-                .get_or_insert_with(|| Instant::now() + RELEASE_SETTLE);
-        } else {
-            self.settle = None;
-            self.act(action);
+        match (hold, &action) {
+            (Some(wait), Action::Redraw) => {
+                self.gathering = wait == PRESS_SETTLE;
+                self.settle.get_or_insert_with(|| Instant::now() + wait);
+            }
+            // Nothing new to draw: whatever waits still does
+            (_, Action::Idle) => {}
+            _ => {
+                self.settle = None;
+                self.gathering = false;
+                self.act(action);
+            }
         }
     }
 
@@ -482,6 +504,7 @@ impl Overlay {
         self.act(due);
         if self.settle.is_some_and(|due| due <= Instant::now()) {
             self.settle = None;
+            self.gathering = false;
             self.act(Action::Redraw);
         }
         let Some(animation) = &self.animation else {
@@ -995,5 +1018,31 @@ mod tests {
         panel.tick(140);
         assert_eq!(panel.snapshot(STROKE, 141), Action::Show);
         assert!(panel.up);
+    }
+
+    #[test]
+    fn only_in_between_frames_are_held_back() {
+        let frame = |chord, held| OverlaySnapshot {
+            chord,
+            held,
+            ..OverlaySnapshot::default()
+        };
+        // A stroke starting, and its keys still landing
+        assert_eq!(
+            hold_back(&frame(0, 0), &frame(1, 1), false),
+            Some(PRESS_SETTLE)
+        );
+        assert_eq!(
+            hold_back(&frame(1, 1), &frame(3, 3), true),
+            Some(PRESS_SETTLE)
+        );
+        // Once it has been drawn, a key added to a held stroke shows at once
+        assert_eq!(hold_back(&frame(1, 1), &frame(3, 3), false), None);
+        // Part released, then all up
+        assert_eq!(
+            hold_back(&frame(3, 3), &frame(3, 1), false),
+            Some(RELEASE_SETTLE)
+        );
+        assert_eq!(hold_back(&frame(3, 1), &frame(3, 0), false), None);
     }
 }
