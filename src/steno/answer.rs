@@ -840,7 +840,7 @@ mod tests {
             assert_eq!(found.rows[0].mark, Mark::Forward, "{query}");
             assert_eq!(found.rows[0].word, "\"enemy\"", "{query}");
         }
-        // Coloured, a piece that stands for several keys is one underlined run
+        // Coloured: a piece spelled otherwise than its keys is never underlined
         let coloured = lookup
             .view(false, true)
             .lines(&lookup.answer("enemy", ALL, &|| false));

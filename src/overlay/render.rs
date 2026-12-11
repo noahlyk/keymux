@@ -194,10 +194,9 @@ impl Theme {
 struct RunKey {
     ch: char,
     color: [u8; 4],
+    /// Keys one finger plays together share a number, and are underlined as one. Only raw key
+    /// letters have one: a theory notation's spelling (`N` for `TPH`) is never underlined
     pair: Option<u32>,
-    /// Part of a written piece that stands for several keys (a theory notation's `N` for
-    /// `TPH`): underlined as one even when it is a single letter
-    whole: bool,
 }
 
 /// One stroke as drawn: its keys in order
@@ -209,9 +208,6 @@ type Unit = Vec<Run>;
 /// own, offset by that key's slot so each such key is a group of its own. The layout's own group
 /// ids are the theory's data, so this is kept clear of anything a sane config would use.
 const SPLIT_GROUP_BASE: u32 = 1_000_000;
-/// The pair number given to the letters of one written piece of a theory notation, offset by
-/// the piece's place in its stroke, so each piece is underlined on its own.
-const PIECE_GROUP_BASE: u32 = 2_000_000;
 
 /// A merge group's fused outline and where its label is centred.
 struct MergeShape {
@@ -746,22 +742,30 @@ impl Renderer {
         self.layers.epoch += 1;
     }
 
-    /// How the lookup's lit stroke splits: the best row's outline is an entry, so its own way of
-    /// writing that outline, if the notation file has one; otherwise the table (`None`).
-    fn hint_split(&self, snapshot: &OverlaySnapshot) -> Option<Vec<u32>> {
-        let notation = self.notation.as_ref()?;
-        let lookup = snapshot.lookup.as_ref()?;
+    /// How the lookup's lit stroke splits: the split its stroke in the best row is written with
+    /// ([`Self::outline_splits`], what [`Self::outline_units`] writes the row with), so the
+    /// keyboard shows the groups the row's text has. `None` (the table) when the row is not steno.
+    fn hint_split(&self, lookup: &LookupView, hint: u32) -> Option<Vec<u32>> {
         let row = lookup.rows.first()?;
-        let strokes = notation.parse_strokes_trimmed(&row.outline)?;
-        let split = notation.outline_split(&strokes)?;
+        let mut strokes: Vec<SplitStroke> = self
+            .outline_splits(&row.outline)?
+            .into_iter()
+            .flatten()
+            .collect();
         let lit = Self::lookup_strokes(lookup);
-        // One stroke lit of several is the last one struck (the add window's outline page)
-        let at = if lit.len() == 1 {
-            split.len().saturating_sub(1)
-        } else {
-            self.step % lit.len().max(1)
-        };
-        split.get(at).cloned()
+        let matches = |at: usize| strokes.get(at).is_some_and(|(bits, _)| *bits == hint);
+        // The stroke whose turn it is of a whole outline stepped through; else the stroke lit,
+        // the last one struck in the add window (its outline page), the first in a lookup
+        let at = Some(self.step % lit.len().max(1))
+            .filter(|&at| lit.len() == strokes.len() && matches(at))
+            .or_else(|| {
+                if lookup.mode == LookupMode::Add {
+                    (0..strokes.len()).rev().find(|&at| matches(at))
+                } else {
+                    (0..strokes.len()).find(|&at| matches(at))
+                }
+            })?;
+        strokes.swap_remove(at).1
     }
 
     /// How a stroke being pressed splits: the notation file's own way for that one stroke as a
@@ -771,6 +775,59 @@ impl Renderer {
             .as_ref()?
             .outline_split(&[bits])
             .and_then(|split| split.first().cloned())
+    }
+
+    /// How a tape line's stroke is written, the one split its text and the keyboard both use:
+    /// the daemon's (its outline's own, or the one a plugin reported), else, for the line still
+    /// being pressed, the stroke's own as a one-stroke outline. A line an outline mode writes in
+    /// the layout's own keys has no groups at all (`Some` empty).
+    fn tape_split(&self, entry: &TapeEntry) -> Option<Vec<u32>> {
+        if entry.outline == Some(true) {
+            return Some(Vec::new());
+        }
+        entry.split.clone().or_else(|| {
+            (entry.seq == 0)
+                .then(|| self.chord_split(entry.stroke))
+                .flatten()
+        })
+    }
+
+    /// The groups the keyboard fuses with a theory notation, and their labels: those of the
+    /// stroke it shows, split exactly as that stroke's text is written where it is shown (see
+    /// [`Notation::diagram_groups`]): the stroke being pressed as the tape's live line, a lookup's
+    /// or the add window's stroke as its row, the last stroke struck as its tape line.
+    fn diagram_groups(&self, snapshot: &OverlaySnapshot, hint: u32) -> Vec<(u32, String)> {
+        let Some(notation) = &self.notation else {
+            return Vec::new();
+        };
+        if snapshot.chord != 0 {
+            let split = self
+                .live_entry(snapshot)
+                .and_then(|entry| self.tape_split(&entry));
+            return notation.diagram_groups(snapshot.chord, split.as_deref());
+        }
+        if let Some(lookup) = &snapshot.lookup {
+            if hint != 0 {
+                return notation.diagram_groups(hint, self.hint_split(lookup, hint).as_deref());
+            }
+            // A lookup with nothing to show lights nothing; the add window keeps the last stroke
+            if lookup.mode != LookupMode::Add {
+                return Vec::new();
+            }
+        }
+        if snapshot.last == 0 {
+            return Vec::new();
+        }
+        let split = snapshot
+            .tape
+            .iter()
+            .rev()
+            .find(|entry| entry.stroke == snapshot.last)
+            .map_or_else(
+                || self.chord_split(snapshot.last),
+                |entry| self.tape_split(entry),
+            );
+        notation.diagram_groups(snapshot.last, split.as_deref())
     }
 
     /// Buffer size in physical pixels.
@@ -1122,6 +1179,13 @@ impl Renderer {
                 strokes[self.step % strokes.len()]
             }
         });
+        // With a theory notation, the groups are how the stroke shown is written where it is
+        // written, from the same split as that text (see `Self::diagram_groups`)
+        let note_groups = if self.config.merge_keys {
+            self.diagram_groups(snapshot, hint)
+        } else {
+            Vec::new()
+        };
         // Let go, the keyboard keeps the last stroke, drawn exactly as when its keys were held:
         // full strength and the same groups. In the add window that is its outline; in a lookup
         // it is the stroke of the best result being shown, also at full strength, grouped as
@@ -1155,22 +1219,9 @@ impl Renderer {
             snapshot
         };
         let lit = snapshot.held | snapshot.chord | hint;
-        // With a theory notation, the groups are how the stroke is written: its entry's own split
-        // when known, else the table's, or (a file that lists its known splits) none, every key
-        // on its own (see `Notation::diagram_groups`). Each group's shape is made the first time
-        // it is drawn; a group whose keys do not touch (`A` and `EU` of `AEU`, the star between)
-        // is drawn as its keys, each with the group's label.
-        let note_groups = match &self.notation {
-            Some(notation) if self.config.merge_keys && lit != 0 => {
-                let split = if lookup_hint || (snapshot.chord == 0 && hint != 0) {
-                    self.hint_split(snapshot)
-                } else {
-                    self.chord_split(lit)
-                };
-                notation.diagram_groups(lit, split.as_deref())
-            }
-            _ => Vec::new(),
-        };
+        // Each group's shape is made the first time it is drawn; a group whose keys do not touch
+        // (`A` and `EU` of `AEU`, the star between) is drawn as its keys, each with its label.
+        let note_groups = if lit == 0 { Vec::new() } else { note_groups };
         let number_slot = self.layout.number_slot();
         let mut note_keys: Vec<(u32, String)> = Vec::new();
         for (bits, label) in &note_groups {
@@ -1733,7 +1784,6 @@ impl Renderer {
                 ch: Keyboard::extra_label(&self.layout, index),
                 color: self.theme.accent(self.extra_group(index)),
                 pair,
-                whole: false,
             });
         }
         let number_slot = self.layout.number_slot();
@@ -1751,7 +1801,6 @@ impl Renderer {
                     ch: '-',
                     color: self.theme.strokes,
                     pair: None,
-                    whole: false,
                 });
                 dashed = true;
             }
@@ -1759,7 +1808,6 @@ impl Renderer {
                 ch: Keyboard::label(&self.layout, slot),
                 color: self.theme.accent(Keyboard::group(slot)),
                 pair: self.slot_pair(slot),
-                whole: false,
             });
         }
         run
@@ -1770,17 +1818,12 @@ impl Renderer {
         let extra_start = self.layout.extra_start();
         let number_slot = self.layout.number_slot();
         let mut run = Vec::new();
-        for (n, piece) in notation
-            .render_stroke_pieces_split(stroke, split)
-            .into_iter()
-            .enumerate()
-        {
+        for piece in notation.render_stroke_pieces_split(stroke, split) {
             if piece.keys == 0 {
                 run.extend(piece.text.chars().map(|ch| RunKey {
                     ch,
                     color: self.theme.strokes,
                     pair: None,
-                    whole: false,
                 }));
                 continue;
             }
@@ -1792,17 +1835,21 @@ impl Renderer {
             } else {
                 self.theme.accent(Keyboard::group(slot))
             };
-            let several = piece.keys.count_ones() > 1;
-            let pair = if several {
-                Some(PIECE_GROUP_BASE + n as u32)
-            } else {
-                self.slot_pair(slot)
-            };
-            run.extend(piece.text.chars().map(|ch| RunKey {
+            // Only raw key letters are underlined, by the finger that plays them: a piece written
+            // as its keys' own letters is those keys; any other spelling (an alias, `V` for `SR`,
+            // a vowel mark) stands for its keys and is never underlined, even beside a raw key
+            // of the same finger
+            let slots: Vec<usize> = (0..32).filter(|s| piece.keys & (1 << s) != 0).collect();
+            let raw = piece.text.chars().count() == slots.len()
+                && piece
+                    .text
+                    .chars()
+                    .zip(&slots)
+                    .all(|(ch, &s)| self.layout.key_at(s).is_some_and(|key| key.char == ch));
+            run.extend(piece.text.chars().enumerate().map(|(i, ch)| RunKey {
                 ch,
                 color,
-                pair,
-                whole: several,
+                pair: if raw { self.slot_pair(slots[i]) } else { None },
             }));
         }
         run
@@ -1813,24 +1860,16 @@ impl Renderer {
     /// `None` when it is not steno at all (a raw row), which is then drawn as plain text.
     fn outline_units(&self, outline: &str) -> Option<Vec<Unit>> {
         if let Some(notation) = &self.notation {
-            // Each word's outline in the theory notation, split as its own entry says
-            return outline
-                .split(" / ")
-                .map(|group| {
-                    let strokes = notation.parse_strokes_trimmed(group)?;
-                    let split = notation.outline_split(&strokes);
-                    Some(
-                        strokes
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &s)| {
-                                let own = split.as_ref().and_then(|split| split.get(i));
-                                self.notation_run(notation, s, own.map(Vec::as_slice))
-                            })
-                            .collect(),
-                    )
-                })
-                .collect();
+            return Some(
+                self.outline_splits(outline)?
+                    .into_iter()
+                    .map(|word| {
+                        word.into_iter()
+                            .map(|(s, split)| self.notation_run(notation, s, split.as_deref()))
+                            .collect()
+                    })
+                    .collect(),
+            );
         }
         outline
             .split(" / ")
@@ -1838,6 +1877,28 @@ impl Renderer {
                 self.layout
                     .parse_strokes_trimmed(group)
                     .map(|strokes| strokes.iter().map(|&s| self.stroke_run(s)).collect())
+            })
+            .collect()
+    }
+
+    /// An outline written as text in the theory notation, as each word's strokes and the split
+    /// each is written with (its word's own entry's, else none): what [`Self::outline_units`]
+    /// writes and the keyboard groups a lookup's stroke by. `None` with no notation, or when it
+    /// is not steno.
+    fn outline_splits(&self, outline: &str) -> Option<Vec<Vec<SplitStroke>>> {
+        let notation = self.notation.as_ref()?;
+        outline
+            .split(" / ")
+            .map(|group| {
+                let strokes = notation.parse_strokes_trimmed(group)?;
+                let split = notation.outline_split(&strokes);
+                Some(
+                    strokes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &s)| (s, split.as_ref().and_then(|split| split.get(i).cloned())))
+                        .collect(),
+                )
             })
             .collect()
     }
@@ -1936,18 +1997,6 @@ impl Renderer {
             let next_same = run.get(i + 1).and_then(|n| n.pair) == key.pair && key.pair.is_some();
             match (key.pair, span_start) {
                 (Some(_), None) if next_same => span_start = Some(at),
-                // One letter that stands for several keys: a line under it alone
-                (Some(_), None) if key.whole => {
-                    if let Some(rect) =
-                        tiny_skia::Rect::from_xywh(at, underline_y, advance, thickness)
-                    {
-                        fill(
-                            pixmap,
-                            &PathBuilder::from_rect(rect),
-                            fade_color(key.color, fade),
-                        );
-                    }
-                }
                 (Some(_), Some(from)) if !next_same => {
                     if let Some(rect) = tiny_skia::Rect::from_xywh(
                         from,
@@ -2196,13 +2245,10 @@ impl Renderer {
         // fitted to the paper (the same drawing the lookup uses for its outlines).
         // A line still being pressed has no entry yet: the stroke's own way, if the notation
         // writes it as a word of its own
-        let live_split = (entry.seq == 0 && self.notation.is_some())
-            .then(|| self.chord_split(entry.stroke))
-            .flatten();
-        let split = entry.split.as_deref().or(live_split.as_deref());
-        // An outline mode that writes the layout's own keys writes this stroke so: none of the
-        // theory's aliases
-        let run = self.stroke_run_as(entry.stroke, split, entry.outline == Some(true));
+        // (the split the keyboard groups it by too, see `Self::tape_split`). An outline mode that
+        // writes the layout's own keys writes this stroke so: none of the theory's aliases
+        let split = self.tape_split(entry);
+        let run = self.stroke_run_as(entry.stroke, split.as_deref(), entry.outline == Some(true));
         if !run.is_empty() {
             let (right, max) = (self.paper_right, self.paper_right - self.paper_left);
             self.draw_line(pixmap, &[vec![run]], right, max, baseline, fade, 0, None);
@@ -2269,6 +2315,10 @@ impl Renderer {
 }
 
 /// The top and bottom corner radii of a standard key's pad (the `#` bar excepted).
+/// A stroke and the split it is written with (`None`: no split known, see
+/// [`Notation::render_stroke_pieces_split`]).
+type SplitStroke = (u32, Option<Vec<u32>>);
+
 fn pad_radii(k: &Keyboard, slot: usize) -> (f32, f32) {
     let soft = k.keys[0].w * PAD_TOP_ROUND;
     let taken = k
@@ -3200,13 +3250,11 @@ mod tests {
         renderer.set_notation(Some(NOTATION));
         let enemy = renderer.stroke_run(bits("TPHAEPL"));
         assert_eq!(letters(&enemy), "NAEM");
-        let whole: Vec<bool> = enemy.iter().map(|key| key.whole).collect();
-        assert_eq!(whole, [true, false, false, true]);
+        // An alias is never underlined, though it stands for several keys
+        assert_eq!((enemy[0].pair, enemy[3].pair), (None, None));
         assert_eq!(letters(&renderer.stroke_run(bits("TPHROUR"))), "FLOUR");
-        // `FL` is one piece of two letters: one pair, underlined together
         let flower = renderer.stroke_run(bits("TPHROUR"));
-        assert_eq!(flower[0].pair, flower[1].pair);
-        assert!(flower[0].pair.is_some());
+        assert_eq!((flower[0].pair, flower[1].pair), (None, None));
         assert_eq!(letters(&renderer.stroke_run(bits("2R-R8"))), "#TR-RL");
         // A lookup row is written short, its own entry's way, and a query typed short reads
         let units = renderer.outline_units("ORB/TPHAEPL").unwrap();
@@ -3275,6 +3323,144 @@ mod tests {
         };
         renderer.draw(&snapshot, &mut pixmap.as_mut());
         assert!(renderer.note_shapes.is_empty());
+    }
+
+    #[test]
+    fn only_raw_key_letters_are_underlined_never_a_notation_spelling() {
+        let mut renderer = Renderer::new(&OverlayConfig::default(), 1, 900).unwrap();
+        renderer.set_notation(Some(
+            r#"{"left": {"KP": "X", "SR": "V", "TPH": "N"}, "middle": {"AEU": "Ā"}}"#,
+        ));
+        let pairs = |run: &Run| -> Vec<(char, Option<u32>)> {
+            run.iter().map(|key| (key.ch, key.pair)).collect()
+        };
+        // `T` beside `X` (`KP`), `K` the same finger as `T`: X is not underlined with it
+        let run = renderer.stroke_run(bits("TKP"));
+        assert_eq!(letters(&run), "TX");
+        assert_eq!(run[1].pair, None);
+        // `V` and `N` struck together, the vowel mark too: nothing underlined
+        let run = renderer.stroke_run_split(
+            bits("STPHRAEU"),
+            Some(&[bits("SR"), bits("TPH"), bits("AEU")]),
+        );
+        assert_eq!(letters(&run), "VNĀ");
+        assert!(
+            run.iter().all(|key| key.pair.is_none()),
+            "{:?}",
+            pairs(&run)
+        );
+        // A group written as its own keys' letters is raw keys: one finger's pair underlined
+        let run = renderer.stroke_run_split(bits("TKAT"), Some(&[bits("TK")]));
+        assert_eq!(letters(&run), "TKAT");
+        assert!(
+            run[0].pair.is_some() && run[0].pair == run[1].pair,
+            "{:?}",
+            pairs(&run)
+        );
+    }
+
+    #[test]
+    fn the_keyboard_shows_the_groups_the_text_is_written_with_wherever_it_is_written() {
+        let mut renderer = Renderer::new(&OverlayConfig::default(), 1, 900).unwrap();
+        renderer.set_notation(Some(
+            r#"{"left": {"SR": "V", "TPH": "N", "STPHR": "SNT"}, "agree": [], "unknown": "table"}"#,
+        ));
+        let stroke = bits("STPHR");
+        let vn = vec![bits("SR"), bits("TPH")];
+        let groups = |renderer: &Renderer, snapshot: &OverlaySnapshot, hint: u32| {
+            let mut groups: Vec<(String, String)> = renderer
+                .diagram_groups(snapshot, hint)
+                .into_iter()
+                .map(|(keys, label)| (crate::steno::layout::render_stroke(keys), label))
+                .collect();
+            groups.sort_unstable();
+            groups
+        };
+        let v_n = vec![
+            ("SR".to_string(), "V".to_string()),
+            ("TPH".into(), "N".into()),
+        ];
+        let snt = vec![("STPHR".to_string(), "SNT".to_string())];
+        // Let go: the last stroke as its tape line, split as a plugin read it
+        let mut entry = tape_entry(1, "STPHR", "\"word\"");
+        entry.split = Some(vn.clone());
+        assert_eq!(
+            letters(&renderer.stroke_run_as(stroke, renderer.tape_split(&entry).as_deref(), false)),
+            "VN"
+        );
+        let mut snapshot = OverlaySnapshot {
+            layer: Some("steno".into()),
+            last: stroke,
+            ..OverlaySnapshot::default()
+        };
+        snapshot.tape.push_back(entry);
+        assert_eq!(groups(&renderer, &snapshot, 0), v_n);
+        // Held: as the live line, from the preview's split
+        let held = OverlaySnapshot {
+            chord: stroke,
+            held: stroke,
+            preview: Some(crate::steno::preview::Preview {
+                chord: stroke,
+                split: Some(vn),
+                ..Default::default()
+            }),
+            ..snapshot.clone()
+        };
+        let live = renderer.live_entry(&held).unwrap();
+        assert_eq!(
+            letters(&renderer.stroke_run_as(stroke, renderer.tape_split(&live).as_deref(), false)),
+            "VN"
+        );
+        assert_eq!(groups(&renderer, &held, 0), v_n);
+        // No split known anywhere: the table's, in the text and on the keyboard alike
+        let bare = OverlaySnapshot {
+            preview: None,
+            ..held
+        };
+        assert_eq!(letters(&renderer.stroke_run(stroke)), "SNT");
+        assert_eq!(groups(&renderer, &bare, 0), snt);
+        // An outline mode writing the layout's keys: no groups, as its text has none
+        let mut raw_line = tape_entry(2, "STPHR", "");
+        raw_line.outline = Some(true);
+        let mut keys_snapshot = snapshot.clone();
+        keys_snapshot.tape.push_back(raw_line);
+        assert_eq!(
+            groups(&renderer, &keys_snapshot, 0),
+            Vec::<(String, String)>::new()
+        );
+        // A lookup: the stroke of the row stepped through, as the row writes it; a phrase's
+        // first stroke is its first word's, not its last
+        let lookup = |outline: &str, strokes: Vec<u32>, mode: LookupMode| OverlaySnapshot {
+            lookup: Some(LookupView {
+                query: String::new(),
+                rows: vec![LookupRow {
+                    text: "x".into(),
+                    outline: outline.into(),
+                }],
+                hint: strokes.first().copied().unwrap_or(0),
+                strokes,
+                mode,
+            }),
+            ..OverlaySnapshot::default()
+        };
+        let phrase = lookup("STPHR / SR", Vec::new(), LookupMode::Phrase);
+        assert_eq!(groups(&renderer, &phrase, stroke), snt);
+        let add = lookup("SR/STPHR", vec![stroke], LookupMode::Add);
+        assert_eq!(groups(&renderer, &add, stroke), snt);
+        let mut stepped = lookup("SR/STPHR", vec![bits("SR"), stroke], LookupMode::Word);
+        renderer.set_step(0);
+        assert_eq!(
+            groups(&renderer, &stepped, bits("SR")),
+            [("SR".to_string(), "V".to_string())]
+        );
+        renderer.set_step(1);
+        assert_eq!(groups(&renderer, &stepped, stroke), snt);
+        // A lookup with nothing to show lights nothing, though a stroke was struck before
+        stepped.last = stroke;
+        assert_eq!(
+            groups(&renderer, &stepped, 0),
+            Vec::<(String, String)>::new()
+        );
     }
 
     #[test]

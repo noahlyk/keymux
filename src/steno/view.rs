@@ -163,9 +163,9 @@ impl View<'_> {
         )
     }
 
-    /// One stroke, a colour a key by part of the keyboard, keys one finger plays together
-    /// underlined as one run. A piece of the theory's notation that stands for several keys
-    /// (`N` for `TPH`) is coloured by its first key and underlined as one.
+    /// One stroke, a colour a key by part of the keyboard, raw keys one finger plays together
+    /// underlined as one run. A piece of the theory's notation spelled otherwise than its keys
+    /// (`N` for `TPH`) is coloured by its first key and never underlined.
     #[must_use]
     pub fn stroke_text(&self, bits: u32) -> String {
         self.pieces_text(self.notation.render_stroke_pieces(bits))
@@ -174,23 +174,40 @@ impl View<'_> {
     /// One stroke's written pieces, coloured as [`Self::stroke_text`] says.
     fn pieces_text(&self, pieces: Vec<super::notation::Piece>) -> String {
         let layout = self.notation.layout();
+        // (text, first key, spelled otherwise than its keys): a piece written as its keys' own
+        // letters is those raw keys, one part each; any other spelling is one part, an alias
         let parts: Vec<(String, Option<usize>, bool)> = pieces
             .into_iter()
-            .map(|piece| {
-                let slot = (piece.keys != 0).then(|| piece.keys.trailing_zeros() as usize);
-                (piece.text, slot, piece.keys.count_ones() > 1)
+            .flat_map(|piece| {
+                let slots: Vec<usize> = (0..32).filter(|s| piece.keys & (1 << s) != 0).collect();
+                let raw = piece.text.chars().count() == slots.len()
+                    && piece
+                        .text
+                        .chars()
+                        .zip(&slots)
+                        .all(|(ch, &s)| layout.key_at(s).is_some_and(|key| key.char == ch));
+                if raw && slots.len() > 1 {
+                    piece
+                        .text
+                        .chars()
+                        .zip(slots)
+                        .map(|(ch, slot)| (ch.to_string(), Some(slot), false))
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![(piece.text, slots.first().copied(), !raw)]
+                }
             })
             .collect();
         let group = |slot: Option<usize>| slot.and_then(|slot| layout.key_group(slot));
         let mut out = String::new();
         for (i, (text, slot, several)) in parts.iter().enumerate() {
             let this = group(*slot);
-            let joined = *several
-                || this.is_some()
-                    && (i > 0 && !parts[i - 1].2 && group(parts[i - 1].1) == this
-                        || parts
-                            .get(i + 1)
-                            .is_some_and(|next| !next.2 && group(next.1) == this));
+            let joined = !*several
+                && this.is_some()
+                && (i > 0 && !parts[i - 1].2 && group(parts[i - 1].1) == this
+                    || parts
+                        .get(i + 1)
+                        .is_some_and(|next| !next.2 && group(next.1) == this));
             let mut part = Style::new().force_styling(true);
             if let Some(color) = self.color_of(*slot) {
                 part = part.fg(color);
@@ -243,5 +260,33 @@ impl View<'_> {
     #[must_use]
     pub fn keys_text(&self, strokes: &[u32]) -> String {
         super::commands::keys_text(strokes, self.keys_by_bit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_raw_key_letters_are_underlined_never_a_notation_spelling() {
+        let layout = crate::steno::layout::Layout::plover_with(&['+']).unwrap();
+        let notation =
+            Notation::from_json(layout, r#"{"left": {"KP": "X", "TPH": "N", "SR": "V"}}"#).unwrap();
+        let (keys, colors) = (HashMap::new(), HashMap::new());
+        let view = View {
+            notation: &notation,
+            keys_by_bit: &keys,
+            extra_colors: &colors,
+            show_keys: false,
+            color: true,
+        };
+        let underlined = |text: &str| text.contains("\u{1b}[4m");
+        let stroke = |raw: &str| view.stroke_text(notation.layout().parse_stroke(raw).unwrap());
+        // `X` beside `T`, the same finger as its `K`: neither underlined
+        assert!(!underlined(&stroke("TKP")), "{:?}", stroke("TKP"));
+        // `V` around `N`: nothing underlined
+        assert!(!underlined(&stroke("STPHR")), "{:?}", stroke("STPHR"));
+        // Raw `T K`, one finger: underlined
+        assert!(underlined(&stroke("TKAT")), "{:?}", stroke("TKAT"));
     }
 }

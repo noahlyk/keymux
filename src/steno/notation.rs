@@ -783,21 +783,26 @@ impl Notation {
     }
 
     /// The key groups to draw as one on a keyboard diagram for a stroke whose split is `split`,
-    /// and each one's label: every piece of two keys or more (a hand's chord or the vowel chord),
+    /// and each one's label: every piece of two keys or more (a hand's chord or the vowel chord)
+    /// of exactly the pieces [`Self::render_stroke_pieces_split`] writes the stroke with,
     /// labelled with its written symbol, a compound entry as the entries its spelling is made of
     /// (`TPHR`, written `FL`, is `TP` labelled `F` and `HR` labelled `L`), down to the finest.
-    /// Keys in no group stand alone. With no split: nothing for a file that lists its known
-    /// splits (every key is drawn on its own), the table's groups for one that does not. Empty
-    /// for Plover's notation alone.
+    /// Keys in no group stand alone. So the diagram can never show other groups than the text:
+    /// both come from the same pieces, and a caller passes the same `split` to both. Empty for
+    /// Plover's notation alone.
     #[must_use]
     pub fn diagram_groups(&self, bits: u32, split: Option<&[u32]>) -> Vec<(u32, String)> {
+        if self.table.is_none() {
+            return Vec::new();
+        }
+        self.piece_groups(&self.render_stroke_pieces_split(bits, split))
+    }
+
+    /// The groups [`Self::diagram_groups`] draws for a stroke written as `pieces`.
+    #[must_use]
+    pub fn piece_groups(&self, pieces: &[Piece]) -> Vec<(u32, String)> {
         let Some(table) = &self.table else {
             return Vec::new();
-        };
-        let pieces = match split {
-            Some(split) => self.pieces(bits, Mode::Split(split)),
-            None if table.strict && !table.group_unknown => return Vec::new(),
-            None => self.pieces(bits, Mode::Table),
         };
         let layout = &self.layout;
         let mask = |range: std::ops::Range<usize>| range.fold(0u32, |m, slot| m | (1 << slot));
@@ -807,9 +812,37 @@ impl Notation {
             if piece.keys.count_ones() < 2 || piece.keys & !keys != 0 {
                 continue;
             }
-            finest(&table.parts, piece.keys, piece.text, &mut out);
+            // A compound's parts spell exactly the piece's text; a piece written otherwise is
+            // drawn whole, with its text
+            let mut parts = Vec::new();
+            finest(&table.parts, piece.keys, piece.text.clone(), &mut parts);
+            if self.read_groups(piece.keys, &parts) == piece.text {
+                out.extend(parts);
+            } else {
+                out.push((piece.keys, piece.text.clone()));
+            }
         }
         out
+    }
+
+    /// What a diagram shows for `keys` with `groups` fused: each group's label and each key in no
+    /// group its own letter, in the order of their lowest key. For a piece's keys and the groups
+    /// [`Self::piece_groups`] draws for it, that is the piece's text.
+    #[must_use]
+    pub fn read_groups(&self, keys: u32, groups: &[(u32, String)]) -> String {
+        let mut text = String::new();
+        let mut rest = keys;
+        while rest != 0 {
+            let low = rest.isolate_lowest_one();
+            if let Some((group, label)) = groups.iter().find(|(group, _)| group & low != 0) {
+                text.push_str(label);
+                rest &= !group;
+            } else {
+                text.push(self.char_of(low.trailing_zeros() as usize));
+                rest &= !low;
+            }
+        }
+        text
     }
 
     /// Read one stroke, Plover's notation or the short form; `None` for anything else and for a
@@ -1440,6 +1473,114 @@ mod tests {
         // A theory whose two-letter entry spans keys stays plain: only one letter wraps
         let long = table(r#"{"left": {"SR": "VV", "KP": "X"}}"#);
         assert_eq!(written(&long, "SKPR"), "SXR");
+    }
+
+    /// Whether the diagram for `bits` split as `split` shows exactly the written pieces: every
+    /// group lies in one piece, and each piece read off the diagram (its groups' labels, its
+    /// other keys' letters, in key order) is its text. `Err` says how not.
+    fn diagram_agrees(n: &Notation, bits: u32, split: Option<&[u32]>) -> Result<(), String> {
+        let pieces = n.render_stroke_pieces_split(bits, split);
+        let groups = n.diagram_groups(bits, split);
+        let raw = n.layout().render_stroke(bits);
+        let text: String = pieces.iter().map(|p| p.text.as_str()).collect();
+        for (keys, label) in &groups {
+            if !pieces.iter().any(|p| p.keys & keys == *keys) {
+                return Err(format!("{raw} written {text}: group {label} spans pieces"));
+            }
+        }
+        for piece in pieces.iter().filter(|p| p.keys != 0) {
+            let inside: Vec<(u32, String)> = groups
+                .iter()
+                .filter(|(keys, _)| piece.keys & keys == *keys)
+                .cloned()
+                .collect();
+            let shown = n.read_groups(piece.keys, &inside);
+            if shown != piece.text {
+                return Err(format!(
+                    "{raw} written {text}: piece {} drawn {shown}",
+                    piece.text
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_diagram_shows_exactly_the_pieces_every_hand_chord_is_written_with() {
+        // lyk's shape: a big entry (`STPHR` SNT) over a wrapping one (`SR` V around `TPH` N),
+        // compounds (FL, PL, RKT), vowel marks; plain, strict, and strict with the table
+        const SHAPE: &str = r#""number": "letters",
+            "left": {"TPH": "N", "TP": "F", "HR": "L", "PH": "M", "TK": "D", "PW": "B",
+                     "TKPW": "G", "SR": "V", "KP": "X", "SKWR": "J", "STKPW": "Z", "KWR": "Y",
+                     "TPHR": "FL", "PHR": "PL", "STPHR": "SNT", "SH": "Š", "SWR": "VW"},
+            "right": {"PB": "N", "PL": "M", "BG": "K", "FP": "Č", "RB": "Š", "PBLG": "J",
+                      "PBG": "Ŋ", "RBG": "RK", "RBGT": "RKT", "GS": "ŠN", "FT": "ST"},
+            "middle": {"AEU": "Ā", "AOEU": "Ī", "EU": "I", "OE": "Ō", "AO": "Ü"},
+            "ascii": {"Ü": "Ʊ", "Š": "SH"}"#;
+        let notations = [
+            table(&format!("{{{SHAPE}}}")),
+            table(&format!(r#"{{{SHAPE}, "agree": []}}"#)),
+            table(&format!(r#"{{{SHAPE}, "agree": [], "unknown": "table"}}"#)),
+        ];
+        let n = &notations[0];
+        let layout = n.layout();
+        let mask = |range: std::ops::Range<usize>| range.fold(0u32, |m, slot| m | (1 << slot));
+        let middle = mask(layout.left_end()..layout.right_start());
+        let entries: Vec<u32> = ["SR", "TPH", "STPHR", "TP", "HR", "KP", "-RB", "-PB", "-BG"]
+            .iter()
+            .map(|text| raw(n, text))
+            .collect();
+        let mut checked = 0;
+        for hand in [Hand::Left, Hand::Right] {
+            let keys = mask(hand_slots(layout, hand));
+            let mut sub = keys;
+            while sub != 0 {
+                for vowels in [0, raw(n, "AEU"), raw(n, "O")] {
+                    let bits = sub | vowels;
+                    for n in &notations {
+                        let mut splits: Vec<Option<Vec<u32>>> =
+                            vec![None, Some(Vec::new()), Some(n.table_split(bits))];
+                        // A plugin's split: any entry, and (without vowels) two at once
+                        for &a in &entries {
+                            splits.push(Some(vec![a, vowels & middle]));
+                            if vowels == 0 {
+                                splits.extend(entries.iter().map(|&b| Some(vec![a, b])));
+                            }
+                        }
+                        for split in &splits {
+                            if let Err(e) = diagram_agrees(n, bits, split.as_deref()) {
+                                panic!("{e} (split {split:?})");
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+                sub = (sub - 1) & keys;
+            }
+        }
+        assert!(checked > 50_000, "{checked}");
+        // The report: `SR` V and `TPH` N struck together, split as a plugin read them
+        let vn = [raw(n, "SR"), raw(n, "TPH")];
+        let strict = &notations[2];
+        let bits = raw(n, "STPHR");
+        assert_eq!(written(strict, "STPHR"), "SNT", "the table alone");
+        let text: String = strict
+            .render_stroke_pieces_split(bits, Some(&vn))
+            .into_iter()
+            .map(|p| p.text)
+            .collect();
+        assert_eq!(text, "VN");
+        assert_eq!(
+            strict.diagram_groups(bits, Some(&vn)),
+            [
+                (raw(n, "SR"), "V".to_string()),
+                (raw(n, "TPH"), "N".to_string())
+            ]
+        );
+        assert_eq!(
+            strict.diagram_groups(bits, None),
+            [(bits, "SNT".to_string())]
+        );
     }
 
     #[test]
