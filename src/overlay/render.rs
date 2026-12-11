@@ -134,10 +134,10 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             panel: [10, 12, 16],
-            key: [15, 14, 18, 135],
-            outline: [233, 227, 239, 70],
+            key: [20, 20, 22, 46],
+            outline: [168, 166, 174, 105],
             // a little quieter than a lit key's letter, so the stroke stands out
-            label: [226, 232, 242, 185],
+            label: [234, 232, 238, 245],
             label_lit: [8, 12, 16, 255],
             left: [232, 162, 74, 255],
             vowel: [91, 155, 213, 255],
