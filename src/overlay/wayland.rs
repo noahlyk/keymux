@@ -173,7 +173,7 @@ pub fn run(config: OverlayConfig, source: Source, always: bool) -> Result<()> {
 
 /// How long a part-released stroke waits before it is drawn so: a stroke's keys come up within
 /// a few tens of milliseconds, and each in-between frame would flicker.
-const RELEASE_SETTLE: Duration = Duration::from_millis(60);
+const RELEASE_SETTLE: Duration = Duration::from_millis(25);
 
 /// A multi-stroke lookup outline playing on the keyboard
 struct Animation {
