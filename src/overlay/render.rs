@@ -1065,16 +1065,29 @@ impl Renderer {
                 strokes[self.step % strokes.len()]
             }
         });
-        // The add window's outline stays on the keyboard at full strength, as keys held, until
-        // the next keys go down
+        // Let go, the keyboard keeps the last stroke at full strength, as keys held: the add
+        // window's outline, else the newest tape line's stroke (a lookup's own hint is left
+        // dim). The next keys down take over, dimming as they ever do.
         let pinned;
-        let adding = snapshot
-            .lookup
-            .as_ref()
-            .is_some_and(|lookup| lookup.mode == LookupMode::Add);
-        let snapshot = if adding && hint != 0 && snapshot.held | snapshot.chord == 0 {
+        let last = match &snapshot.lookup {
+            Some(lookup) if lookup.mode == LookupMode::Add => hint,
+            Some(_) => 0,
+            None => snapshot
+                .tape
+                .iter()
+                .rev()
+                .map(|entry| entry.stroke)
+                .find(|&stroke| stroke != 0)
+                .unwrap_or(0),
+        };
+        let snapshot = if last != 0 && snapshot.held == 0 {
             pinned = OverlaySnapshot {
-                held: hint,
+                held: last,
+                chord: if snapshot.lookup.is_some() {
+                    snapshot.chord
+                } else {
+                    0
+                },
                 ..snapshot.clone()
             };
             &pinned
