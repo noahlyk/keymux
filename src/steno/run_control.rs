@@ -359,11 +359,10 @@ impl Launcher {
         self.unknown.len()
     }
 
-    /// The add form's optional commands (see [`super::add_prompt`]).
+    /// The add form's optional command (see [`super::add_prompt`]).
     #[must_use]
     pub fn add_hooks(&self) -> super::add_prompt::Hooks {
         super::add_prompt::Hooks {
-            suggest: self.commands.get("steno_add_suggest").cloned(),
             save: self.commands.get("steno_add_save").cloned(),
             runner: Arc::clone(&self.runner),
         }

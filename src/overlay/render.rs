@@ -81,6 +81,20 @@ const RULE_THICKNESS: f32 = 0.07;
 /// letters' size: wider than a rule's, so words read as separate and strokes as one word's
 const GROUP_SPACE: f32 = 1.1;
 
+/// The colour of an add window's verdict row: green, red or yellow.
+fn verdict_color(mode: LookupMode, row: &LookupRow) -> Option<[u8; 4]> {
+    use crate::steno::add_prompt::{CONFLICT, DUPLICATE, NO_CONFLICTS, UNIQUE};
+    if mode != LookupMode::Add || !row.outline.is_empty() {
+        return None;
+    }
+    match row.text.as_str() {
+        NO_CONFLICTS | UNIQUE => Some([80, 230, 120, 255]),
+        CONFLICT => Some([255, 75, 75, 255]),
+        DUPLICATE => Some([255, 210, 60, 255]),
+        _ => None,
+    }
+}
+
 /// Colours. With no background, everything has to read over any wallpaper: text is bright with
 /// a dark halo, and unlit keys are a faint dark glass pad with a light outline.
 #[derive(Debug, Clone, Copy)]
@@ -874,6 +888,10 @@ impl Renderer {
         // Results, best nearest the query. A message when there is nothing to list.
         let room_for = self.tape_lines.saturating_sub(1);
         if view.rows.is_empty() {
+            // The add window says nothing it has not been asked
+            if view.mode == LookupMode::Add {
+                return;
+            }
             let message = if view.query.trim().is_empty() {
                 "Type a word. Esc to close."
             } else {
@@ -939,7 +957,8 @@ impl Renderer {
             } else {
                 0.88
             };
-            let text_color = fade_color(self.theme.words, strength);
+            let text_color = verdict_color(view.mode, row)
+                .unwrap_or_else(|| fade_color(self.theme.words, strength));
             // A phrase's two columns have the same lines; otherwise the shorter one is centred
             // within the row's height rather than pinned to its top, so it does not read as
             // orphaned above a tall gap
@@ -4858,13 +4877,11 @@ mod tests {
         let snapshot = OverlaySnapshot {
             layer: Some("steno".into()),
             lookup: Some(LookupView {
-                query: "types vias_".into(),
+                query: "SRAUZ".into(),
                 rows: vec![
-                    row("taken: vase", "SRAUZ"),
-                    row("keep theory", ""),
-                    row("from via", "SRAU*Z"),
-                    row("from via", "SRAU/SRAUZ"),
-                    row("Tab · Enter · Esc", ""),
+                    row("Conflict", ""),
+                    row("vase", "SRAUZ"),
+                    row("vase", "SWRAEUZ"),
                 ],
                 hint: crate::steno::layout::parse_stroke("SRAUZ").unwrap(),
                 strokes: Vec::new(),

@@ -1,36 +1,40 @@
 //! Define a translation on the fly: the lookup window's second form (`{:add_translation}`).
 //!
-//! The outline is **struck**: while that field is open the steno keys stay steno, and each stroke
-//! goes into it (`*` takes the last one back). The stroke that types a new line (or `Return`, or
-//! `Tab`) moves on to the text, which is typed on the plain keyboard as in the lookup. `Enter`
-//! saves (twice to replace something), `Esc` cancels. The rows say what the outline types now and
-//! offer free outlines; `Up`/`Down` takes one.
+//! First the outline, which is **struck**: the steno keys stay steno and each stroke goes into it
+//! (`*` takes the last one back). Above it: [`NO_CONFLICTS`], or [`CONFLICT`] with the entry in
+//! the way and that word's other outlines. The stroke that types a new line (or `Return`, or
+//! `Tab`) moves on to the text, typed on the plain keyboard as in the lookup. Above that:
+//! [`UNIQUE`], or [`DUPLICATE`] with the outlines that already type it. `Enter` saves, `Esc`
+//! cancels, `Tab` in the text keeps the entry private (with a save command), and `Backspace` on
+//! empty text goes back to the outline.
 //!
-//! Two optional commands of the config's `commands` let another tool plug in. Both run as the
-//! user, and get the typed text only through the environment, never as part of a command line:
-//!
-//! - `steno_add_suggest`: `KEYMUX_ADD_TEXT` in, one `OUTLINE<TAB>note` line out per suggestion.
-//! - `steno_add_save`: `KEYMUX_ADD_OUTLINE` and `KEYMUX_ADD_TEXT` in; it saves the entry and
-//!   makes it live. With it, the "private" field keeps an entry in `00-user.json` instead.
+//! The optional `steno_add_save` command of the config's `commands` lets another tool save the
+//! entry. It runs as the user and gets `KEYMUX_ADD_OUTLINE` and `KEYMUX_ADD_TEXT` in the
+//! environment, never as part of a command line.
 
 use super::lookup::LookupKey;
 use super::overlay::{LookupMode, LookupRow, LookupView};
 use super::run_control::Runner;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+/// The verdicts the window shows; the overlay colours them.
+pub const NO_CONFLICTS: &str = "No Conflicts";
+pub const CONFLICT: &str = "Conflict";
+pub const UNIQUE: &str = "Unique";
+pub const DUPLICATE: &str = "Duplicate";
 
 /// What the form's outline types today.
 #[derive(Debug, Clone)]
 pub enum Outlook {
     /// A dictionary has an entry for it; `others` are further outlines of that word
     Taken { entry: String, others: Vec<String> },
-    /// No entry; `reads` is what a plugin makes of it anyway
-    Free { reads: Option<String> },
+    /// No entry (what a plugin would make of it is no loss)
+    Free,
 }
 
-/// The config commands a form may call, and what runs them.
+/// The config command a form may call, and what runs it.
 #[derive(Clone)]
 pub struct Hooks {
-    pub suggest: Option<String>,
     pub save: Option<String>,
     pub runner: Arc<dyn Runner>,
 }
@@ -45,11 +49,7 @@ enum Field {
     #[default]
     Outline,
     Text,
-    Keep,
 }
-
-/// Suggestions for one text, shared with the thread that finds them.
-type Found = Arc<Mutex<(String, Vec<(String, String)>)>>;
 
 #[derive(Clone)]
 pub struct AddForm {
@@ -57,11 +57,6 @@ pub struct AddForm {
     text: String,
     field: Field,
     private: bool,
-    /// `Enter` was pressed once on an outline that types something else
-    confirmed: bool,
-    /// The suggestion `Up`/`Down` took last
-    picked: Option<usize>,
-    found: Found,
     hooks: Hooks,
 }
 
@@ -82,9 +77,6 @@ impl AddForm {
             text: String::new(),
             field: Field::default(),
             private: false,
-            confirmed: false,
-            picked: None,
-            found: Found::default(),
             hooks,
         }
     }
@@ -101,13 +93,6 @@ impl AddForm {
             self.outline.push('/');
         }
         self.outline.push_str(stroke);
-        self.confirmed = false;
-    }
-
-    /// `Enter` before there is any text only moves on to it.
-    #[must_use]
-    pub const fn wants_text(&self) -> bool {
-        self.text.is_empty() && !self.outline.is_empty()
     }
 
     #[must_use]
@@ -122,110 +107,25 @@ impl AddForm {
 
     /// A key other than `Enter` and `Esc`.
     pub fn apply(&mut self, key: LookupKey) {
-        let choices = self.has_choice();
-        match key {
-            LookupKey::Next => {
-                self.field = match self.field {
-                    Field::Outline => Field::Text,
-                    Field::Text if choices => Field::Keep,
-                    Field::Text | Field::Keep => Field::Outline,
-                };
-                return;
+        match (self.field, key) {
+            (Field::Outline, LookupKey::Next) => self.field = Field::Text,
+            (Field::Outline, LookupKey::Char(c)) => self.outline.extend(c.to_uppercase()),
+            // A whole stroke at a time
+            (Field::Outline, LookupKey::Backspace) => {
+                let end = self.outline.rfind('/').unwrap_or(0);
+                self.outline.truncate(end);
             }
-            LookupKey::Up | LookupKey::Down => {
-                self.pick(key == LookupKey::Down);
+            (Field::Text, LookupKey::Next) => {
+                self.private = !self.private && self.hooks.save.is_some();
             }
-            LookupKey::Char(c) => match self.field {
-                Field::Outline => self.outline.extend(c.to_uppercase()),
-                Field::Text => self.text.push(c),
-                Field::Keep => self.private = !self.private,
-            },
-            LookupKey::Backspace => match self.field {
-                // A whole stroke at a time
-                Field::Outline => {
-                    let end = self.outline.rfind('/').unwrap_or(0);
-                    self.outline.truncate(end);
-                }
-                Field::Text => drop(self.text.pop()),
-                Field::Keep => self.private = !self.private,
-            },
-            LookupKey::Enter | LookupKey::Close | LookupKey::Ignore => return,
-        }
-        self.confirmed = false;
-    }
-
-    const fn has_choice(&self) -> bool {
-        self.hooks.save.is_some()
-    }
-
-    fn suggestions(&self) -> Vec<(String, String)> {
-        let found = self
-            .found
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if found.0 == self.text {
-            found.1.clone()
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn pick(&mut self, down: bool) {
-        let all = self.suggestions();
-        if all.is_empty() {
-            return;
-        }
-        let next = match self.picked {
-            None => 0,
-            Some(at) if down => (at + 1) % all.len(),
-            Some(at) => (at + all.len() - 1) % all.len(),
-        };
-        self.picked = Some(next);
-        self.outline.clone_from(&all[next].0);
-    }
-
-    /// Ask the suggest hook about the text, once per text. Blocks: call it off the typing thread.
-    pub fn find_suggestions(&self) {
-        let Some(command) = &self.hooks.suggest else {
-            return;
-        };
-        if self.text.is_empty()
-            || self
-                .found
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0
-                == self.text
-        {
-            return;
-        }
-        let output = self
-            .hooks
-            .runner
-            .output(command, &[("KEYMUX_ADD_TEXT", &self.text)]);
-        let lines = match output {
-            Ok(out) => out
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| {
-                    let (outline, note) = l.split_once('\t').unwrap_or((l, ""));
-                    (outline.trim().to_string(), note.trim().to_string())
-                })
-                .collect(),
-            Err(why) => {
-                tracing::warn!("steno_add_suggest: {why}");
-                Vec::new()
+            (Field::Text, LookupKey::Char(c)) => self.text.push(c),
+            // Backspace on empty text goes back to the outline
+            (Field::Text, LookupKey::Backspace) if self.text.is_empty() => {
+                self.field = Field::Outline;
             }
-        };
-        *self
-            .found
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = (self.text.clone(), lines);
-    }
-
-    /// Whether this `Enter` may save over `taken`: the second one does.
-    pub const fn confirm(&mut self) -> bool {
-        std::mem::replace(&mut self.confirmed, true)
+            (Field::Text, LookupKey::Backspace) => drop(self.text.pop()),
+            _ => {}
+        }
     }
 
     /// Save `outline` (Plover notation) on a thread of its own.
@@ -247,65 +147,51 @@ impl AddForm {
         });
     }
 
-    /// The window: `typed` is the outline in Plover notation, its strokes and what it types
-    /// today, when it reads as one.
+    /// The window. `typed` is the outline in Plover notation, its strokes and what it types
+    /// today; `existing` the outlines that already type the text.
     #[must_use]
-    pub fn view(&self, typed: Option<(String, Vec<u32>, Outlook)>) -> LookupView {
-        // The panel is narrow: the query line holds only the field being typed in, and the
-        // others are rows of their own
-        let keep = if self.private { "private" } else { "theory" };
-        let query = match self.field {
-            Field::Outline => format!("stroke {}_", self.outline),
-            Field::Text => format!("types {}_", self.text),
-            Field::Keep => format!("keep {keep}_"),
+    pub fn view(
+        &self,
+        typed: Option<(String, Vec<u32>, Outlook)>,
+        existing: Vec<String>,
+    ) -> LookupView {
+        let row = |text: &str, outline: String| LookupRow {
+            text: text.to_string(),
+            outline,
         };
-        let row = |text: String, outline: String| LookupRow { text, outline };
-        // Nearest the query line first
+        // Nearest the query line first: the verdict, then what it is about
         let mut rows = Vec::new();
-        let mut strokes = Vec::new();
-        match typed {
-            None if self.outline.is_empty() => {}
-            None => rows.push(row("not an outline yet".to_string(), String::new())),
-            Some((outline, bits, outlook)) => {
-                strokes = bits;
+        let (outline, strokes, outlook) =
+            typed.map_or_else(Default::default, |(o, s, l)| (o, s, Some(l)));
+        let query = match self.field {
+            Field::Outline => {
                 match outlook {
-                    Outlook::Taken { entry, others } if entry != self.text => {
-                        let status = if self.confirmed {
-                            format!("Enter replaces {entry}")
-                        } else {
-                            format!("taken: {entry}")
-                        };
-                        rows.push(row(status, outline));
-                        if others.is_empty() {
-                            rows.push(row(format!("{entry}: no other way"), String::new()));
-                        }
-                        rows.extend(
-                            others
-                                .into_iter()
-                                .map(|other| row(format!("also {entry}"), other)),
-                        );
+                    Some(Outlook::Taken { entry, others }) if entry != self.text => {
+                        rows.push(row(CONFLICT, String::new()));
+                        rows.push(row(&entry, outline));
+                        rows.extend(others.into_iter().map(|other| row(&entry, other)));
                     }
-                    Outlook::Taken { entry, .. } => {
-                        rows.push(row(format!("already {entry}"), outline));
-                    }
-                    Outlook::Free { reads: Some(reads) } => {
-                        rows.push(row(format!("free (guess: {reads})"), outline));
-                    }
-                    Outlook::Free { reads: None } => rows.push(row("free".to_string(), outline)),
+                    Some(_) => rows.push(row(NO_CONFLICTS, String::new())),
+                    None => {}
                 }
+                self.outline.clone()
             }
-        }
-        if self.field != Field::Text && !self.text.is_empty() {
-            rows.push(row(format!("types {}", self.text), String::new()));
-        }
-        if self.field != Field::Keep && self.has_choice() {
-            rows.push(row(format!("keep {keep}"), String::new()));
-        }
-        rows.extend(
-            self.suggestions()
-                .into_iter()
-                .map(|(outline, note)| row(note, outline)),
-        );
+            Field::Text => {
+                if !self.text.is_empty() {
+                    let verdict = if existing.is_empty() {
+                        UNIQUE
+                    } else {
+                        DUPLICATE
+                    };
+                    rows.push(row(verdict, String::new()));
+                    rows.extend(existing.into_iter().map(|o| row(&self.text, o)));
+                }
+                if self.private {
+                    rows.push(row("Private", String::new()));
+                }
+                self.text.clone()
+            }
+        };
         LookupView {
             query,
             rows,
@@ -319,10 +205,7 @@ impl AddForm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::steno::layout::Layout;
-    use crate::steno::lookup::Lookup;
-    use crate::steno::notation::Notation;
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Mutex};
 
     /// What each command was run with.
     type Ran = (String, Vec<(String, String)>);
@@ -338,14 +221,13 @@ mod tests {
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect();
             let _ = self.0.lock().unwrap().send((command.to_string(), env));
-            Ok("VAOEZ\tfrom via\n".to_string())
+            Ok(String::new())
         }
     }
 
     fn form(save: Option<&str>) -> (AddForm, mpsc::Receiver<Ran>) {
         let (send, ran) = mpsc::channel();
         let hooks = Hooks {
-            suggest: Some("suggest".to_string()),
             save: save.map(str::to_string),
             runner: Arc::new(Records(Mutex::new(send))),
         };
@@ -358,38 +240,56 @@ mod tests {
         }
     }
 
+    fn shown(view: &LookupView) -> Vec<(&str, &str)> {
+        view.rows
+            .iter()
+            .map(|r| (r.outline.as_str(), r.text.as_str()))
+            .collect()
+    }
+
     #[test]
-    fn tab_moves_between_the_outline_and_the_text() {
+    fn the_outline_says_whether_something_is_in_the_way() {
         let (mut form, _ran) = form(None);
-        type_in(&mut form, "kat");
+        form.push_stroke("KAT");
+        let typed = |outlook| Some(("KAT".to_string(), vec![1], outlook));
+        let free = form.view(typed(Outlook::Free), Vec::new());
+        assert_eq!(shown(&free), [("", NO_CONFLICTS)]);
+        let taken = Outlook::Taken {
+            entry: "cat".into(),
+            others: vec!["KAT/KAT".into()],
+        };
+        let view = form.view(typed(taken), Vec::new());
+        assert_eq!(
+            shown(&view),
+            [("", CONFLICT), ("KAT", "cat"), ("KAT/KAT", "cat")]
+        );
+        assert_eq!(view.query, "KAT");
+    }
+
+    #[test]
+    fn the_text_says_whether_it_has_an_outline_already() {
+        let (mut form, _ran) = form(None);
+        form.push_stroke("KAT");
         form.apply(LookupKey::Next);
-        type_in(&mut form, "Cat");
-        assert_eq!((form.outline(), form.text()), ("KAT", "Cat"));
-        // No save hook: there is no "keep" field, so Tab goes round to the outline
-        form.apply(LookupKey::Next);
+        assert_eq!(form.view(None, Vec::new()).rows, []);
+        type_in(&mut form, "vias");
+        assert_eq!(shown(&form.view(None, Vec::new())), [("", UNIQUE)]);
+        assert_eq!(
+            shown(&form.view(None, vec!["TKOG".into()])),
+            [("", DUPLICATE), ("TKOG", "vias")]
+        );
+    }
+
+    #[test]
+    fn backspace_on_empty_text_goes_back_to_the_outline_a_stroke_at_a_time() {
+        let (mut form, _ran) = form(None);
+        form.push_stroke("KAT");
         form.push_stroke("TKOG");
-        assert_eq!(form.outline(), "KAT/TKOG");
+        form.apply(LookupKey::Next);
+        form.apply(LookupKey::Backspace);
+        assert!(form.takes_strokes());
         form.apply(LookupKey::Backspace);
         assert_eq!(form.outline(), "KAT");
-    }
-
-    #[test]
-    fn a_suggestion_is_taken_with_down() {
-        let (mut form, _ran) = form(None);
-        form.apply(LookupKey::Next);
-        type_in(&mut form, "vias");
-        form.find_suggestions();
-        form.apply(LookupKey::Down);
-        assert_eq!(form.outline(), "VAOEZ");
-    }
-
-    #[test]
-    fn the_second_enter_confirms_and_typing_takes_that_back() {
-        let (mut form, _ran) = form(None);
-        assert!(!form.confirm());
-        assert!(form.confirm());
-        form.apply(LookupKey::Char('a'));
-        assert!(!form.confirm());
     }
 
     #[test]
@@ -398,9 +298,8 @@ mod tests {
             let (mut form, ran) = form(Some("hook"));
             form.apply(LookupKey::Next);
             type_in(&mut form, "$(rm -rf x)");
-            form.apply(LookupKey::Next);
             if private {
-                form.apply(LookupKey::Char(' '));
+                form.apply(LookupKey::Next);
             }
             form.save("KAT".to_string());
             let (ran, env) = ran.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
@@ -410,30 +309,5 @@ mod tests {
                 ("KEYMUX_ADD_TEXT".to_string(), "$(rm -rf x)".to_string())
             );
         }
-    }
-
-    #[test]
-    fn the_window_says_what_the_outline_types() {
-        let (form, _ran) = form(None);
-        let mut lookup = Lookup::adding(Notation::plain(Layout::plover()), form);
-        for c in "kat".chars() {
-            lookup.apply(LookupKey::Char(c));
-        }
-        assert_eq!(
-            lookup.form_strokes().map(|s| lookup.key_of(&s)),
-            Some("KAT".to_string())
-        );
-        let taken = Outlook::Taken {
-            entry: "cat".into(),
-            others: vec!["KAT/KAT".into()],
-        };
-        let view = lookup
-            .form()
-            .unwrap()
-            .view(Some(("KAT".into(), vec![1], taken)));
-        assert_eq!(view.mode, LookupMode::Add);
-        assert_eq!(view.rows[0].text, "taken: cat");
-        assert_eq!(view.rows[1].outline, "KAT/KAT");
-        assert_eq!(view.query, "stroke KAT_");
     }
 }

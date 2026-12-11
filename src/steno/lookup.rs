@@ -194,30 +194,18 @@ impl Lookup {
         base.dictionary().lookup(strokes).map(command_text)
     }
 
-    /// What is known about an outline: its entry, with the other ways to type that word, or
-    /// else what it reads as anyway (a plugin's answer).
+    /// What is known about an outline: its entry and the other ways to type that word.
     fn outlook(&self, base: &Translator, strokes: &[u32]) -> Outlook {
-        if let Some(entry) = Self::entry_of(base, strokes) {
-            let others = proper_outlines_in(base, &entry)
-                .into_iter()
-                .filter(|other| other != strokes)
-                .take(MAX_OTHERS)
-                .map(|other| self.layout().render_strokes(&other))
-                .collect();
-            return Outlook::Taken { entry, others };
-        }
-        let mut probe = base.clone();
-        for &bits in strokes {
-            probe.stroke(bits);
-        }
-        let text = probe.text().trim().to_string();
-        let untranslated = text
-            .split_whitespace()
-            .map(|word| self.layout().parse_stroke(word))
-            .eq(strokes.iter().map(|&bits| Some(bits)));
-        Outlook::Free {
-            reads: (!text.is_empty() && !untranslated).then_some(text),
-        }
+        let Some(entry) = Self::entry_of(base, strokes) else {
+            return Outlook::Free;
+        };
+        let others = proper_outlines_in(base, &entry)
+            .into_iter()
+            .filter(|other| other != strokes)
+            .take(MAX_OTHERS)
+            .map(|other| self.layout().render_strokes(&other))
+            .collect();
+        Outlook::Taken { entry, others }
     }
 
     const fn layout(&self) -> &Layout {
@@ -262,7 +250,7 @@ impl Lookup {
     /// What the overlay shows before the search has found anything: the query, no rows.
     fn blank(&self) -> LookupView {
         if let Some(form) = &self.add {
-            return form.view(None);
+            return form.view(None, Vec::new());
         }
         LookupView {
             query: self.query.clone(),
@@ -277,16 +265,21 @@ impl Lookup {
     /// between the steps of the search, so a search for text that has since changed stops early.
     fn view_unless(&self, base: &Translator, cancelled: &dyn Fn() -> bool) -> Option<LookupView> {
         if let Some(form) = &self.add {
-            form.find_suggestions();
-            if cancelled() {
-                return None;
-            }
             let strokes = self.form_strokes();
             let typed = strokes.map(|s| {
                 let outlook = self.outlook(base, &s);
                 (self.key_of(&s), s, outlook)
             });
-            return Some(form.view(typed));
+            let existing = if form.takes_strokes() || form.text().is_empty() {
+                Vec::new()
+            } else {
+                proper_outlines_in(base, form.text())
+                    .into_iter()
+                    .take(MAX_OTHERS)
+                    .map(|other| self.layout().render_strokes(&other))
+                    .collect()
+            };
+            return Some(form.view(typed, existing));
         }
         let query = self.query.trim();
         if query.is_empty() {

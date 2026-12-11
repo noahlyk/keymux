@@ -1213,31 +1213,16 @@ difference below. Every command that takes a query (`lookup`, `keys`, `stroke`) 
 
 An entry of `{:add_translation}` (Plover's `{PLOVER:ADD_TRANSLATION}` does the same) opens the add window in the overlay, so the overlay must be running. You **strike** the outline, then type the text on the plain keyboard (as in the lookup, every key goes through your layers there).
 
-| In the outline field | What it does |
-|---|---|
-| any stroke | goes into the outline; more strokes make a multi-stroke outline |
-| `*` | takes the last stroke back |
-| a stroke that types a new line, `Return` or `Tab` (`R-R`) | on to the text |
-| a stroke that presses `Escape` | cancel |
-
-| In the text field | What it does |
-|---|---|
-| keys | type the text |
-| `Tab` | next field (back to the outline, or where it is kept, with a save hook) |
-| `Up` / `Down` | take a suggested outline |
-| `Enter` | save and close. On an outline that already types something, press it twice |
-| `Esc` | cancel, from any field |
-
-The row above the field says whether the outline is free. It is taken only when a dictionary has an entry for it (a plugin's guess is shown, and does not count); the other outlines of that word are then listed, so you can see whether replacing it loses the word's only one. Without a window, use `keymux steno add <stroke> <text>`.
-
-Another tool can plug in through two optional names in the config's `commands`. Both run as your user, and get what you typed only through environment variables:
-
-| Command | Gets | Does |
+| Step | Do | Above it |
 |---|---|---|
-| `steno_add_suggest` | `KEYMUX_ADD_TEXT` | prints one `OUTLINE<TAB>note` line per suggestion |
-| `steno_add_save` | `KEYMUX_ADD_OUTLINE`, `KEYMUX_ADD_TEXT` | saves the entry and makes it live. A third field then offers `private`, which writes `00-user.json` instead |
+| outline | strike it (`*` takes a stroke back; more strokes make a multi-stroke outline) | **No Conflicts**, or **Conflict** with the entry in the way and that word's other outlines |
+| | a stroke that types a new line, `Return` or `Tab` (`R-R`) moves on | |
+| text | type it | **Unique**, or **Duplicate** with the outlines that already type it |
+| | `Enter` saves | |
 
-Without them the window saves to `00-user.json`.
+`Esc` cancels. `Backspace` on empty text goes back to the outline. With a save command, `Tab` while typing the text keeps the entry private (`00-user.json`). Only a dictionary entry is a conflict: what a plugin would make of the strokes is not. Without a window, use `keymux steno add <stroke> <text>`.
+
+Another tool can save the entries: define `steno_add_save` in the config's `commands`. It runs as your user, gets `KEYMUX_ADD_OUTLINE` and `KEYMUX_ADD_TEXT` in the environment, and must save the entry and make it live. Without it the window saves to `00-user.json`.
 
 ### Running your own commands from steno
 

@@ -447,41 +447,21 @@ impl StenoEngine {
         }
     }
 
-    /// `Enter` on an add form: save it and close, or stay open when it is not complete or would
-    /// replace something (the next `Enter` does).
+    /// `Enter` on an add form: save it and close. With no text yet it only moves on to it.
     fn save_added(&mut self) {
-        if self
-            .lookup
-            .as_mut()
-            .and_then(Lookup::form)
-            .is_some_and(|form| form.wants_text() && form.takes_strokes())
-        {
-            self.lookup_input(LookupKey::Next);
-            return;
-        }
-        let base = self.translator.fresh();
         let Some(lookup) = self.lookup.as_mut() else {
             return;
         };
-        let strokes = lookup.form_strokes();
-        let key = strokes.as_ref().map(|s| lookup.key_of(s));
-        // Only a dictionary's own entry is replaced: what a plugin makes of it is no loss
-        let now = strokes.as_ref().and_then(|s| Lookup::entry_of(&base, s));
-        let Some(form) = lookup.form() else {
+        let key = lookup.form_strokes().map(|s| lookup.key_of(&s));
+        let (Some(key), Some(form)) = (key, lookup.form()) else {
             return;
         };
-        match key {
-            Some(key) if !form.text().is_empty() => {
-                let replaces = now.is_some_and(|now| now != form.text());
-                if !replaces || form.confirm() {
-                    form.save(key);
-                    self.close_lookup();
-                    return;
-                }
-            }
-            _ => {}
+        if !form.text().is_empty() {
+            form.save(key);
+            self.close_lookup();
+        } else if form.takes_strokes() {
+            self.lookup_input(LookupKey::Next);
         }
-        self.publish_lookup();
     }
 
     /// `{:add_translation}`: the window, empty.
@@ -2839,10 +2819,10 @@ mod tests {
             assert!(engine.translate(stroke_of(outline), false).is_none());
         }
         engine.translate(stroke_of("*"), false);
-        assert_eq!(query(hub), "stroke KAT/TKOG_");
+        assert_eq!(query(hub), "KAT/TKOG");
         engine.translate(stroke_of("R-R"), false);
         assert!(!engine.takes_strokes());
-        assert_eq!(query(hub), "types _");
+        assert_eq!(query(hub), "");
         // None of it reached the text
         assert_eq!(engine.translator.text(), "");
         engine.lookup_input(LookupKey::Char('x'));
@@ -2869,30 +2849,20 @@ mod tests {
 
     #[test]
     #[allow(clippy::literal_string_with_formatting_args)] // a command, not a format
-    fn the_add_stroke_opens_a_window_that_asks_before_replacing() {
+    fn enter_saves_once_there_is_an_outline_and_a_text() {
         let (mut engine, hub) = engine_with_hub(r#"{"PHRUD": "{:add_translation}", "KAT": "cat"}"#);
         engine.translate(stroke_of("PHRUD"), false);
-        assert!(engine.adding());
-        assert_eq!(
-            hub.snapshot().lookup.unwrap().mode,
-            super::super::overlay::LookupMode::Add
-        );
-        let type_in = |engine: &mut StenoEngine, text: &str| {
-            for c in text.chars() {
-                engine.lookup_input(LookupKey::Char(c));
-            }
-        };
         // Nothing to save yet: it stays open
         engine.lookup_input(LookupKey::Enter);
         assert!(engine.adding());
-        type_in(&mut engine, "kat");
-        engine.lookup_input(LookupKey::Next);
-        type_in(&mut engine, "kit");
-        // `KAT` types "cat": the first Enter says so, the second saves
+        engine.translate(stroke_of("KAT"), false);
+        assert_eq!(hub.snapshot().lookup.unwrap().rows[0].text, "Conflict");
         engine.lookup_input(LookupKey::Enter);
-        assert!(engine.adding());
-        let view = hub.snapshot().lookup.unwrap();
-        assert!(view.rows[0].text.contains("replaces"), "{view:?}");
+        assert!(!engine.takes_strokes());
+        for c in "kit".chars() {
+            engine.lookup_input(LookupKey::Char(c));
+        }
+        assert_eq!(hub.snapshot().lookup.unwrap().rows[0].text, "Unique");
         engine.lookup_input(LookupKey::Enter);
         assert!(!engine.lookup_active());
         assert_eq!(hub.snapshot().lookup, None);
