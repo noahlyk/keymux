@@ -134,8 +134,8 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             panel: [10, 12, 16],
-            key: [18, 21, 30, 185],
-            outline: [190, 202, 230, 70],
+            key: [15, 14, 18, 135],
+            outline: [233, 227, 239, 70],
             // a little quieter than a lit key's letter, so the stroke stands out
             label: [226, 232, 242, 185],
             label_lit: [8, 12, 16, 255],
