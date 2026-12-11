@@ -415,6 +415,8 @@ impl StenoEngine {
     /// A stroke while the outline is being filled in: one that types a new line or presses a key
     /// the window knows controls it, `*` takes a stroke back, anything else is the outline.
     fn add_stroke(&mut self, stroke: u32) {
+        // Struck and gone: nothing stays lit on the keyboard
+        self.hub.set_keys(0, 0);
         let control = self
             .layout
             .parse_stroke("*")
@@ -479,6 +481,8 @@ impl StenoEngine {
                 search.cancel();
             }
             self.hub.set_lookup(None);
+            // Whatever was lit on the keyboard went with the window
+            self.hub.set_keys(0, 0);
         }
     }
 
@@ -2811,7 +2815,7 @@ mod tests {
         );
         engine.translate(stroke_of("PHRUD"), false);
         assert!(engine.takes_strokes());
-        let query = |hub: &OverlayHub| hub.snapshot().lookup.unwrap().query;
+        let line = |hub: &OverlayHub| hub.snapshot().lookup.unwrap().rows[0].clone();
         // Nothing struck yet: R-R has nothing to move on from
         engine.translate(stroke_of("R-R"), false);
         assert!(engine.takes_strokes());
@@ -2819,10 +2823,14 @@ mod tests {
             assert!(engine.translate(stroke_of(outline), false).is_none());
         }
         engine.translate(stroke_of("*"), false);
-        assert_eq!(query(hub), "KAT/TKOG");
+        assert_eq!(line(hub).outline, "KAT/TKOG");
         engine.translate(stroke_of("R-R"), false);
         assert!(!engine.takes_strokes());
-        assert_eq!(query(hub), "");
+        // The outline stays on its line, with the text to be typed beside it
+        assert_eq!(
+            (line(hub).outline.as_str(), line(hub).text.as_str()),
+            ("KAT/TKOG", "_")
+        );
         // None of it reached the text
         assert_eq!(engine.translator.text(), "");
         engine.lookup_input(LookupKey::Char('x'));
@@ -2856,16 +2864,18 @@ mod tests {
         engine.lookup_input(LookupKey::Enter);
         assert!(engine.adding());
         engine.translate(stroke_of("KAT"), false);
-        assert_eq!(hub.snapshot().lookup.unwrap().rows[0].text, "Conflict");
+        assert_eq!(hub.snapshot().lookup.unwrap().query, "Conflict");
         engine.lookup_input(LookupKey::Enter);
         assert!(!engine.takes_strokes());
         for c in "kit".chars() {
             engine.lookup_input(LookupKey::Char(c));
         }
-        assert_eq!(hub.snapshot().lookup.unwrap().rows[0].text, "Unique");
+        assert_eq!(hub.snapshot().lookup.unwrap().query, "Unique");
+        hub.set_keys(stroke_of("R-R"), 0);
         engine.lookup_input(LookupKey::Enter);
         assert!(!engine.lookup_active());
-        assert_eq!(hub.snapshot().lookup, None);
+        let after = hub.snapshot();
+        assert_eq!((after.lookup, after.chord, after.held), (None, 0, 0));
     }
 
     #[test]

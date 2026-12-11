@@ -81,13 +81,10 @@ const RULE_THICKNESS: f32 = 0.07;
 /// letters' size: wider than a rule's, so words read as separate and strokes as one word's
 const GROUP_SPACE: f32 = 1.1;
 
-/// The colour of an add window's verdict row: green, red or yellow.
-fn verdict_color(mode: LookupMode, row: &LookupRow) -> Option<[u8; 4]> {
+/// The colour of an add window's verdict: green, red or yellow.
+fn verdict_color(verdict: &str) -> Option<[u8; 4]> {
     use crate::steno::add_prompt::{CONFLICT, DUPLICATE, NO_CONFLICTS, UNIQUE};
-    if mode != LookupMode::Add || !row.outline.is_empty() {
-        return None;
-    }
-    match row.text.as_str() {
+    match verdict {
         NO_CONFLICTS | UNIQUE => Some([80, 230, 120, 255]),
         CONFLICT => Some([255, 75, 75, 255]),
         DUPLICATE => Some([255, 210, 60, 255]),
@@ -799,18 +796,8 @@ impl Renderer {
         }
     }
 
-    /// The live lookup, drawn where the tape is and bottom-up like it: the query being typed
-    /// sits just above the keyboard, and the results above it, best one nearest. A short
-    /// result list doesn't just hug the query line and leave the rest of the tape's height
-    /// blank: it spreads out to use the whole area instead (see `row_pitch` below).
-    fn draw_lookup(&mut self, view: &LookupView, pixmap: &mut PixmapMut) {
-        let baseline_in_line =
-            (self.line_height - self.words.line_height()) / 2.0 + self.words.ascent();
-        let (bottom, line_height) = (self.tape_bottom, self.line_height);
-        // The query always sits snug against the keyboard, one ordinary line up - only the
-        // results above it get the extra spacing, so the query doesn't drift away from the
-        // keys it's drawn in front of.
-        let query_baseline = bottom - line_height + baseline_in_line;
+    /// A lookup's query line: what it is doing, what is typed and the caret.
+    fn draw_query(&mut self, view: &LookupView, pixmap: &mut PixmapMut, query_baseline: f32) {
         let paper_right = self.paper_right;
         // The query row: a label where the strokes go, the word with a caret where words go.
         // The label says what the query is actually doing instead of always the same generic
@@ -822,7 +809,8 @@ impl Renderer {
             LookupMode::Stroke => ("ENGINE RESOLVER", self.theme.right),
             LookupMode::Phrase => ("TRANSLATOR", self.theme.misc),
             LookupMode::Word => ("LOOKUP", self.theme.vowel),
-            LookupMode::Add => ("ADD", self.theme.misc),
+            // Drawn as its verdict (see `draw_lookup`)
+            LookupMode::Add => return,
         };
         draw_text_clipped(
             pixmap,
@@ -884,6 +872,38 @@ impl Renderer {
         ) {
             fill(pixmap, &caret, accent);
         }
+    }
+
+    /// The live lookup, drawn where the tape is and bottom-up like it: the query being typed
+    /// sits just above the keyboard, and the results above it, best one nearest. A short
+    /// result list doesn't just hug the query line and leave the rest of the tape's height
+    /// blank: it spreads out to use the whole area instead (see `row_pitch` below).
+    fn draw_lookup(&mut self, view: &LookupView, pixmap: &mut PixmapMut) {
+        let baseline_in_line =
+            (self.line_height - self.words.line_height()) / 2.0 + self.words.ascent();
+        let (bottom, line_height) = (self.tape_bottom, self.line_height);
+        // The query always sits snug against the keyboard, one ordinary line up - only the
+        // results above it get the extra spacing, so the query doesn't drift away from the
+        // keys it's drawn in front of.
+        let query_baseline = bottom - line_height + baseline_in_line;
+        let paper_right = self.paper_right;
+        // The add window's query line is its verdict alone, coloured; the lookup's is the query
+        if view.mode == LookupMode::Add {
+            if let Some(color) = verdict_color(&view.query) {
+                draw_text_clipped(
+                    pixmap,
+                    &mut self.words,
+                    &view.query,
+                    self.words_left,
+                    query_baseline,
+                    self.words_right,
+                    color,
+                    self.scale,
+                );
+            }
+        } else {
+            self.draw_query(view, pixmap, query_baseline);
+        }
 
         // Results, best nearest the query. A message when there is nothing to list.
         let room_for = self.tape_lines.saturating_sub(1);
@@ -920,7 +940,14 @@ impl Renderer {
         let mut shown_rows = Vec::with_capacity(view.rows.len());
         let mut used = 0usize;
         for row in &view.rows {
-            let plan = self.plan_row(row, outline_max, words_max);
+            // A title has nothing beside it, so it may run across the whole panel
+            let title = view.mode == LookupMode::Add && row.text.is_empty();
+            let widest = if title {
+                self.words_right - self.paper_left
+            } else {
+                outline_max
+            };
+            let plan = self.plan_row(row, widest, words_max);
             if used + plan.lines > room_for {
                 break;
             }
@@ -957,8 +984,7 @@ impl Renderer {
             } else {
                 0.88
             };
-            let text_color = verdict_color(view.mode, row)
-                .unwrap_or_else(|| fade_color(self.theme.words, strength));
+            let text_color = fade_color(self.theme.words, strength);
             // A phrase's two columns have the same lines; otherwise the shorter one is centred
             // within the row's height rather than pinned to its top, so it does not read as
             // orphaned above a tall gap
@@ -4877,11 +4903,11 @@ mod tests {
         let snapshot = OverlaySnapshot {
             layer: Some("steno".into()),
             lookup: Some(LookupView {
-                query: "SRAUZ".into(),
+                query: "Conflict".into(),
                 rows: vec![
-                    row("Conflict", ""),
                     row("vase", "SRAUZ"),
                     row("vase", "SWRAEUZ"),
+                    row("", "Add (stroke outline)"),
                 ],
                 hint: crate::steno::layout::parse_stroke("SRAUZ").unwrap(),
                 strokes: Vec::new(),

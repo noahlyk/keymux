@@ -1213,7 +1213,9 @@ difference below. Every command that takes a query (`lookup`, `keys`, `stroke`) 
 
 An entry of `{:add_translation}` (Plover's `{PLOVER:ADD_TRANSLATION}` does the same) opens the add window in the overlay, so the overlay must be running. You **strike** the outline, then type the text on the plain keyboard (as in the lookup, every key goes through your layers there).
 
-| Step | Do | Above it |
+Each row is written as on the tape, strokes then text, and the outline stays on its line while you type its translation; the line above the keyboard holds the verdict.
+
+| Step | Do | Verdict, and what is listed |
 |---|---|---|
 | outline | strike it (`*` takes a stroke back; more strokes make a multi-stroke outline) | **No Conflicts**, or **Conflict** with the entry in the way and that word's other outlines |
 | | a stroke that types a new line, `Return` or `Tab` (`R-R`) moves on | |

@@ -22,6 +22,10 @@ pub const NO_CONFLICTS: &str = "No Conflicts";
 pub const CONFLICT: &str = "Conflict";
 pub const UNIQUE: &str = "Unique";
 pub const DUPLICATE: &str = "Duplicate";
+/// The titles of the two pages.
+const STROKE_TITLE: &str = "Add (stroke outline)";
+const TYPE_TITLE: &str = "Add (type translation)";
+const PRIVATE_TITLE: &str = "Add private (type translation)";
 
 /// What the form's outline types today.
 #[derive(Debug, Clone)]
@@ -149,54 +153,68 @@ impl AddForm {
 
     /// The window. `typed` is the outline in Plover notation, its strokes and what it types
     /// today; `existing` the outlines that already type the text.
+    ///
+    /// The query line holds only the verdict. The rows are written as the tape and the lookup
+    /// write theirs, strokes then text, nearest the verdict first: the entry being made, the
+    /// other outlines it is about, and the page's title.
     #[must_use]
     pub fn view(
         &self,
         typed: Option<(String, Vec<u32>, Outlook)>,
         existing: Vec<String>,
     ) -> LookupView {
-        let row = |text: &str, outline: String| LookupRow {
+        let row = |text: &str, outline: &str| LookupRow {
             text: text.to_string(),
-            outline,
+            outline: outline.to_string(),
         };
-        // Nearest the query line first: the verdict, then what it is about
-        let mut rows = Vec::new();
         let (outline, strokes, outlook) =
             typed.map_or_else(Default::default, |(o, s, l)| (o, s, Some(l)));
-        let query = match self.field {
+        let mut rows = Vec::new();
+        let (verdict, title, played) = match self.field {
             Field::Outline => {
-                match outlook {
+                // The keyboard shows only what is being struck here
+                let verdict = match outlook {
                     Some(Outlook::Taken { entry, others }) if entry != self.text => {
-                        rows.push(row(CONFLICT, String::new()));
-                        rows.push(row(&entry, outline));
-                        rows.extend(others.into_iter().map(|other| row(&entry, other)));
+                        rows.push(row(&entry, &outline));
+                        rows.extend(others.iter().map(|other| row(&entry, other)));
+                        CONFLICT
                     }
-                    Some(_) => rows.push(row(NO_CONFLICTS, String::new())),
-                    None => {}
-                }
-                self.outline.clone()
+                    Some(_) => {
+                        rows.push(row("", &outline));
+                        NO_CONFLICTS
+                    }
+                    None => "",
+                };
+                (verdict, STROKE_TITLE, Vec::new())
             }
             Field::Text => {
-                if !self.text.is_empty() {
-                    let verdict = if existing.is_empty() {
-                        UNIQUE
-                    } else {
-                        DUPLICATE
-                    };
-                    rows.push(row(verdict, String::new()));
-                    rows.extend(existing.into_iter().map(|o| row(&self.text, o)));
-                }
-                if self.private {
-                    rows.push(row("Private", String::new()));
-                }
-                self.text.clone()
+                rows.push(row(&format!("{}_", self.text), &outline));
+                let verdict = match () {
+                    () if self.text.is_empty() => "",
+                    () if existing.is_empty() => UNIQUE,
+                    () => DUPLICATE,
+                };
+                rows.extend(
+                    existing
+                        .iter()
+                        .filter(|other| **other != outline)
+                        .map(|other| row(&self.text, other)),
+                );
+                let title = if self.private {
+                    PRIVATE_TITLE
+                } else {
+                    TYPE_TITLE
+                };
+                (verdict, title, strokes)
             }
         };
+        // A title has no text beside it: the overlay writes it across the whole panel
+        rows.push(row("", title));
         LookupView {
-            query,
+            query: verdict.to_string(),
             rows,
-            hint: strokes.first().copied().unwrap_or(0),
-            strokes,
+            hint: played.first().copied().unwrap_or(0),
+            strokes: played,
             mode: LookupMode::Add,
         }
     }
@@ -253,17 +271,18 @@ mod tests {
         form.push_stroke("KAT");
         let typed = |outlook| Some(("KAT".to_string(), vec![1], outlook));
         let free = form.view(typed(Outlook::Free), Vec::new());
-        assert_eq!(shown(&free), [("", NO_CONFLICTS)]);
+        assert_eq!(free.query, NO_CONFLICTS);
+        assert_eq!(shown(&free), [("KAT", ""), (STROKE_TITLE, "")]);
         let taken = Outlook::Taken {
             entry: "cat".into(),
             others: vec!["KAT/KAT".into()],
         };
         let view = form.view(typed(taken), Vec::new());
+        assert_eq!(view.query, CONFLICT);
         assert_eq!(
             shown(&view),
-            [("", CONFLICT), ("KAT", "cat"), ("KAT/KAT", "cat")]
+            [("KAT", "cat"), ("KAT/KAT", "cat"), (STROKE_TITLE, "")]
         );
-        assert_eq!(view.query, "KAT");
     }
 
     #[test]
@@ -271,12 +290,19 @@ mod tests {
         let (mut form, _ran) = form(None);
         form.push_stroke("KAT");
         form.apply(LookupKey::Next);
-        assert_eq!(form.view(None, Vec::new()).rows, []);
+        assert_eq!(form.view(None, Vec::new()).query, "");
         type_in(&mut form, "vias");
-        assert_eq!(shown(&form.view(None, Vec::new())), [("", UNIQUE)]);
+        let typed = || Some(("KAT".to_string(), vec![1, 2], Outlook::Free));
+        let unique = form.view(typed(), Vec::new());
+        assert_eq!(unique.query, UNIQUE);
+        assert_eq!(shown(&unique), [("KAT", "vias_"), (TYPE_TITLE, "")]);
+        // The outline is played on the keyboard from this page on
+        assert_eq!(unique.strokes, [1, 2]);
+        let duplicate = form.view(typed(), vec!["TKOG".into()]);
+        assert_eq!(duplicate.query, DUPLICATE);
         assert_eq!(
-            shown(&form.view(None, vec!["TKOG".into()])),
-            [("", DUPLICATE), ("TKOG", "vias")]
+            shown(&duplicate),
+            [("KAT", "vias_"), ("TKOG", "vias"), (TYPE_TITLE, "")]
         );
     }
 
