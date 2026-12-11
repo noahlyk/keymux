@@ -594,8 +594,10 @@ impl Renderer {
             };
             (tape_lines, line_height)
         };
-        let capped = lines_for(config.tape_lines);
         let full = lines_for(None);
+        // A capped tape is spaced as the full one is: every line keeps its place above the
+        // keyboard when a `{:tape:peek}` lengthens the tape and lets it go again
+        let capped = (lines_for(config.tape_lines).0, full.1);
         let (tape_lines, line_height) = capped;
 
         // Steno pads: a squarish top with slightly softened corners and a fully round bottom.
@@ -3618,6 +3620,19 @@ mod tests {
             ..OverlayConfig::default()
         };
         assert_eq!(Renderer::new(&off, 1, 1900).unwrap().tape_lines(), 0);
+    }
+
+    #[test]
+    fn a_capped_tape_is_spaced_as_the_full_one_so_a_peek_moves_nothing() {
+        for height in [900, 1080, 1440] {
+            let capped = OverlayConfig {
+                tape_lines: Some(6),
+                ..OverlayConfig::default()
+            };
+            let capped = Renderer::new(&capped, 1, height).unwrap();
+            let full = Renderer::new(&OverlayConfig::default(), 1, height).unwrap();
+            assert!((capped.line_height - full.line_height).abs() < f32::EPSILON);
+        }
     }
 
     #[test]
