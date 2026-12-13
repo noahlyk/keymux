@@ -1247,12 +1247,15 @@ Each row is written as on the tape, strokes then text, and the outline stays on 
 | | a stroke that types a new line, `Return` or `Tab` (`R-R`) moves on | |
 | text | type it | **Unique**, or **Duplicate** with the outlines that already type it |
 | | `Enter` saves | |
+| | leave it empty on an outline the save command owns an entry for | **Remove**, with that entry; `Enter` unbinds it |
 
 `Esc` cancels. `Backspace` on empty text goes back to the outline. With a save command, `Tab` while typing the text keeps the entry private (`00-user.json`). Only a dictionary entry is a conflict: what a plugin would make of the strokes is not. Without a window, use `keymux steno add <stroke> <text>`.
 
 Another tool can save the entries: define `steno_add_save` in the config's `commands`. It runs as your user, gets `KEYMUX_ADD_OUTLINE` and `KEYMUX_ADD_TEXT` in the environment, and must save the entry and make it live. Without it the window saves to `00-user.json`.
 
 The entry works from the very next stroke, before anything is saved: it is put in front of every dictionary in memory (a cost of one entry, nothing is copied or read), and saving runs on a thread of its own. It stays in front of each dictionary that arrives, so a reload of other files that happens before its own file is read never drops it, and it lets go once a dictionary arrives that holds it (its file was read; from then on the files' order decides as usual), or after five minutes if no file ever does (the save failed, which a desktop notification says).
+
+The same command removes entries. An empty `KEYMUX_ADD_TEXT` asks it to remove its entry for the outline (and make that live: the outline falls back to what the other dictionaries give it once the rewritten file is read). When the window opens it runs once with only `KEYMUX_ADD_LIST=1` set and may print the entries it can remove, as a JSON object of outlines to text; the window offers **Remove** only on those. A command that prints nothing else, or fails, removes nothing, and an empty text on any other outline does nothing.
 
 ### Running your own commands from steno
 

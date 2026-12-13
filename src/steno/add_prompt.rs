@@ -6,11 +6,15 @@
 //! `Tab`) moves on to the text, typed on the plain keyboard as in the lookup. Above that:
 //! [`UNIQUE`], or [`DUPLICATE`] with the outlines that already type it. `Enter` saves, `Esc`
 //! cancels, `Tab` in the text keeps the entry private (with a save command), and `Backspace` on
-//! empty text goes back to the outline.
+//! empty text goes back to the outline. With the text left empty on an outline the save command
+//! owns an entry for, the verdict is [`REMOVE`], that entry is shown, and `Enter` unbinds it.
 //!
 //! The optional `steno_add_save` command of the config's `commands` lets another tool save the
 //! entry. It runs as the user and gets `KEYMUX_ADD_OUTLINE` and `KEYMUX_ADD_TEXT` in the
-//! environment, never as part of a command line.
+//! environment, never as part of a command line. An empty `KEYMUX_ADD_TEXT` asks it to remove
+//! its entry for the outline. When the window opens it is run once with `KEYMUX_ADD_LIST=1`
+//! (and neither of the others) and may print the entries it can remove as a JSON object of
+//! outlines to text; anything else means it removes none.
 
 use super::lookup::LookupKey;
 use super::overlay::{LookupMode, LookupRow, LookupView};
@@ -22,6 +26,7 @@ pub const NO_CONFLICTS: &str = "No Conflicts";
 pub const CONFLICT: &str = "Conflict";
 pub const UNIQUE: &str = "Unique";
 pub const DUPLICATE: &str = "Duplicate";
+pub const REMOVE: &str = "Remove";
 /// The titles of the two pages.
 const STROKE_TITLE: &str = "Add (stroke outline)";
 const TYPE_TITLE: &str = "Add (type translation)";
@@ -47,6 +52,12 @@ pub struct Hooks {
 const SAVE_OWN: &str = r#"keymux steno add "$KEYMUX_ADD_OUTLINE" "$KEYMUX_ADD_TEXT""#;
 /// Says so on the desktop when a save fails: the window is gone by then.
 const FAILED: &str = "notify-send -u critical keymux 'The new entry was not saved (see the log)'";
+/// The same when a removal fails.
+const NOT_REMOVED: &str =
+    "notify-send -u critical keymux 'The entry was not removed (see the log)'";
+
+/// The entries a save command can remove, as it listed them: outline (as written) and text.
+type Owned = Arc<std::sync::OnceLock<Vec<(String, String)>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Field {
@@ -62,6 +73,8 @@ pub struct AddForm {
     field: Field,
     private: bool,
     hooks: Hooks,
+    /// Filled in on a thread of its own when the window opens
+    owned: Owned,
 }
 
 impl std::fmt::Debug for AddForm {
@@ -74,15 +87,49 @@ impl std::fmt::Debug for AddForm {
 }
 
 impl AddForm {
+    /// An empty form. With a save command, asks it on a thread of its own which entries it can
+    /// remove.
     #[must_use]
     pub fn new(hooks: Hooks) -> Self {
+        let owned = Owned::default();
+        if let Some(hook) = hooks.save.clone() {
+            let (owned, runner) = (Arc::clone(&owned), Arc::clone(&hooks.runner));
+            std::thread::spawn(move || {
+                let listed = runner
+                    .output(&hook, &[("KEYMUX_ADD_LIST", "1")])
+                    .ok()
+                    .and_then(|out| serde_json::from_str(&out).ok())
+                    .map(|map: serde_json::Map<String, serde_json::Value>| {
+                        map.into_iter()
+                            .filter_map(|(k, v)| Some((k, v.as_str()?.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let _ = owned.set(listed);
+            });
+        }
         Self {
             outline: String::new(),
             text: String::new(),
             field: Field::default(),
             private: false,
             hooks,
+            owned,
         }
+    }
+
+    /// The entries the save command can remove, outline (as it wrote it) and text; none until
+    /// it has answered.
+    #[must_use]
+    pub fn owned(&self) -> &[(String, String)] {
+        self.owned.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `Enter` now unbinds the outline: the text is left empty and `owned` is the save
+    /// command's entry for it.
+    #[must_use]
+    pub fn removes(&self, owned: Option<&str>) -> bool {
+        self.field == Field::Text && self.text.is_empty() && owned.is_some()
     }
 
     /// Whether strokes go into the form now: the outline is the field being filled in.
@@ -138,21 +185,40 @@ impl AddForm {
             Some(hook) if !self.private => hook.clone(),
             _ => SAVE_OWN.to_string(),
         };
-        let (text, runner) = (self.text.clone(), Arc::clone(&self.hooks.runner));
+        self.send(command, outline, self.text.clone());
+    }
+
+    /// Have the save command remove its entry for `outline` (Plover notation): it gets an empty
+    /// text. Nothing happens without a save command.
+    pub fn remove(&self, outline: String) {
+        if let Some(hook) = self.hooks.save.clone() {
+            self.send(hook, outline, String::new());
+        }
+    }
+
+    /// Run `command` with the outline and text in its environment, on a thread of its own.
+    fn send(&self, command: String, outline: String, text: String) {
+        let runner = Arc::clone(&self.hooks.runner);
         std::thread::spawn(move || {
             let env = [
                 ("KEYMUX_ADD_OUTLINE", outline.as_str()),
                 ("KEYMUX_ADD_TEXT", text.as_str()),
             ];
             if let Err(why) = runner.output(&command, &env) {
-                tracing::error!("the new steno entry was not saved: {why}");
-                runner.run(FAILED);
+                let (what, notice) = if text.is_empty() {
+                    ("removed", NOT_REMOVED)
+                } else {
+                    ("saved", FAILED)
+                };
+                tracing::error!("the steno entry was not {what}: {why}");
+                runner.run(notice);
             }
         });
     }
 
     /// The window. `typed` is the outline in Plover notation, its strokes and what it types
-    /// today; `existing` the outlines that already type the text.
+    /// today; `existing` the outlines that already type the text; `owned` the save command's
+    /// entry for the outline, which an empty text removes.
     ///
     /// The query line holds only the verdict. The rows are written as the tape and the lookup
     /// write theirs, strokes then text, nearest the verdict first: the entry being made, the
@@ -162,6 +228,7 @@ impl AddForm {
         &self,
         typed: Option<(String, Vec<u32>, Outlook)>,
         existing: Vec<String>,
+        owned: Option<&str>,
     ) -> LookupView {
         let row = |text: &str, outline: &str| LookupRow {
             text: text.to_string(),
@@ -191,6 +258,10 @@ impl AddForm {
             Field::Text => {
                 rows.push(row(&format!("{}_", self.text), &outline));
                 let verdict = match () {
+                    () if self.removes(owned) => {
+                        rows.extend(owned.map(|entry| row(entry, &outline)));
+                        REMOVE
+                    }
                     () if self.text.is_empty() => "",
                     () if existing.is_empty() => UNIQUE,
                     () => DUPLICATE,
@@ -229,12 +300,16 @@ mod tests {
     /// What each command was run with.
     type Ran = (String, Vec<(String, String)>);
 
-    struct Records(Mutex<mpsc::Sender<Ran>>);
+    /// Records what it runs; asked for the save command's entries, it lists `listing`.
+    struct Records(Mutex<mpsc::Sender<Ran>>, &'static str);
 
     impl Runner for Records {
         fn run(&self, _: &str) {}
 
         fn output(&self, command: &str, env: &[(&str, &str)]) -> Result<String, String> {
+            if env.iter().any(|(k, _)| *k == "KEYMUX_ADD_LIST") {
+                return Ok(self.1.to_string());
+            }
             let env = env
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -245,12 +320,21 @@ mod tests {
     }
 
     fn form(save: Option<&str>) -> (AddForm, mpsc::Receiver<Ran>) {
+        listing(save, "{}")
+    }
+
+    /// A form whose save command can remove the entries `listed` (JSON), once it has said so.
+    fn listing(save: Option<&str>, listed: &'static str) -> (AddForm, mpsc::Receiver<Ran>) {
         let (send, ran) = mpsc::channel();
         let hooks = Hooks {
             save: save.map(str::to_string),
-            runner: Arc::new(Records(Mutex::new(send))),
+            runner: Arc::new(Records(Mutex::new(send), listed)),
         };
-        (AddForm::new(hooks), ran)
+        let form = AddForm::new(hooks);
+        if save.is_some() {
+            form.owned.wait();
+        }
+        (form, ran)
     }
 
     fn type_in(form: &mut AddForm, text: &str) {
@@ -271,14 +355,14 @@ mod tests {
         let (mut form, _ran) = form(None);
         form.push_stroke("KAT");
         let typed = |outlook| Some(("KAT".to_string(), vec![1], outlook));
-        let free = form.view(typed(Outlook::Free), Vec::new());
+        let free = form.view(typed(Outlook::Free), Vec::new(), None);
         assert_eq!(free.query, NO_CONFLICTS);
         assert_eq!(shown(&free), [("KAT", ""), (STROKE_TITLE, "")]);
         let taken = Outlook::Taken {
             entry: "cat".into(),
             others: vec!["KAT/KAT".into()],
         };
-        let view = form.view(typed(taken), Vec::new());
+        let view = form.view(typed(taken), Vec::new(), None);
         assert_eq!(view.query, CONFLICT);
         assert_eq!(
             shown(&view),
@@ -291,15 +375,15 @@ mod tests {
         let (mut form, _ran) = form(None);
         form.push_stroke("KAT");
         form.apply(LookupKey::Next);
-        assert_eq!(form.view(None, Vec::new()).query, "");
+        assert_eq!(form.view(None, Vec::new(), None).query, "");
         type_in(&mut form, "vias");
         let typed = || Some(("KAT".to_string(), vec![1, 2], Outlook::Free));
-        let unique = form.view(typed(), Vec::new());
+        let unique = form.view(typed(), Vec::new(), None);
         assert_eq!(unique.query, UNIQUE);
         assert_eq!(shown(&unique), [("KAT", "vias_"), (TYPE_TITLE, "")]);
         // The outline is played on the keyboard from this page on
         assert_eq!(unique.strokes, [1, 2]);
-        let duplicate = form.view(typed(), vec!["TKOG".into()]);
+        let duplicate = form.view(typed(), vec!["TKOG".into()], None);
         assert_eq!(duplicate.query, DUPLICATE);
         assert_eq!(
             shown(&duplicate),
@@ -336,5 +420,62 @@ mod tests {
                 ("KEYMUX_ADD_TEXT".to_string(), "$(rm -rf x)".to_string())
             );
         }
+    }
+
+    #[test]
+    fn the_save_command_says_which_entries_it_can_remove() {
+        let (listed, _ran) = listing(Some("hook"), r#"{"KAT": "kitten", "TKOG": 3}"#);
+        assert_eq!(listed.owned(), [("KAT".to_string(), "kitten".to_string())]);
+        let (listed, _ran) = listing(Some("hook"), "not json");
+        assert_eq!(listed.owned(), []);
+        let (none, _ran) = form(None);
+        assert_eq!(none.owned(), []);
+    }
+
+    #[test]
+    fn an_empty_text_on_an_owned_entry_is_a_removal() {
+        let (mut form, ran) = form(Some("hook"));
+        form.push_stroke("KAT");
+        let typed = || {
+            let taken = Outlook::Taken {
+                entry: "kitten".into(),
+                others: Vec::new(),
+            };
+            Some(("KAT".to_string(), vec![1], taken))
+        };
+        // The outline page is as before
+        assert_eq!(
+            form.view(typed(), Vec::new(), Some("kitten")).query,
+            CONFLICT
+        );
+        assert!(!form.removes(Some("kitten")));
+        form.apply(LookupKey::Next);
+        let view = form.view(typed(), Vec::new(), Some("kitten"));
+        assert_eq!(view.query, REMOVE);
+        assert_eq!(
+            shown(&view),
+            [("KAT", "_"), ("KAT", "kitten"), (TYPE_TITLE, "")]
+        );
+        // Not owned: nothing to remove, and no verdict
+        assert_eq!(form.view(typed(), Vec::new(), None).query, "");
+        assert!(!form.removes(None));
+        // A text typed is an entry again
+        type_in(&mut form, "cat");
+        assert!(!form.removes(Some("kitten")));
+        assert_eq!(form.view(typed(), Vec::new(), Some("kitten")).query, UNIQUE);
+        form.apply(LookupKey::Backspace);
+        form.apply(LookupKey::Backspace);
+        form.apply(LookupKey::Backspace);
+        assert!(form.removes(Some("kitten")));
+        form.remove("KAT".to_string());
+        let (command, env) = ran.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(command, "hook");
+        assert_eq!(
+            env,
+            [
+                ("KEYMUX_ADD_OUTLINE".to_string(), "KAT".to_string()),
+                ("KEYMUX_ADD_TEXT".to_string(), String::new())
+            ]
+        );
     }
 }

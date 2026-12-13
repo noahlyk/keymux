@@ -87,10 +87,10 @@ const GROUP_SPACE: f32 = 1.1;
 
 /// The colour of an add window's verdict: green, red or yellow.
 fn verdict_color(verdict: &str) -> Option<[u8; 4]> {
-    use crate::steno::add_prompt::{CONFLICT, DUPLICATE, NO_CONFLICTS, UNIQUE};
+    use crate::steno::add_prompt::{CONFLICT, DUPLICATE, NO_CONFLICTS, REMOVE, UNIQUE};
     match verdict {
         NO_CONFLICTS | UNIQUE => Some([80, 230, 120, 255]),
-        CONFLICT => Some([255, 75, 75, 255]),
+        CONFLICT | REMOVE => Some([255, 75, 75, 255]),
         DUPLICATE => Some([255, 210, 60, 255]),
         _ => None,
     }

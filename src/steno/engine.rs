@@ -470,16 +470,22 @@ impl StenoEngine {
         }
     }
 
-    /// `Enter` on an add form: save it and close. With no text yet it only moves on to it.
+    /// `Enter` on an add form: save it and close. With no text yet it only moves on to it; with
+    /// the text left empty on an outline the save command owns, it removes that entry.
     fn save_added(&mut self) {
         let Some(lookup) = self.lookup.as_mut() else {
             return;
         };
         let key = lookup.form_strokes().map(|s| lookup.key_of(&s));
+        let owned = lookup.form_owned();
         let (Some(key), Some(form)) = (key, lookup.form()) else {
             return;
         };
-        if !form.text().is_empty() {
+        if form.removes(owned.as_deref()) {
+            // Unbound when the save command has rewritten its file and that has been read
+            form.remove(key);
+            self.close_lookup();
+        } else if !form.text().is_empty() {
             let text = form.text().to_string();
             form.save(key.clone());
             self.close_lookup();

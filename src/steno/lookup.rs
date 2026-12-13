@@ -185,6 +185,20 @@ impl Lookup {
         }
     }
 
+    /// The add form's save command's entry for the form's outline, which an empty text removes.
+    #[must_use]
+    pub fn form_owned(&self) -> Option<String> {
+        let strokes = self.form_strokes()?;
+        self.add
+            .as_ref()?
+            .owned()
+            .iter()
+            .find_map(|(outline, text)| {
+                (self.notation.parse_strokes_trimmed(outline).as_deref() == Some(&strokes))
+                    .then(|| text.clone())
+            })
+    }
+
     /// `strokes` in Plover notation, as a dictionary key.
     #[must_use]
     pub fn key_of(&self, strokes: &[u32]) -> String {
@@ -253,7 +267,7 @@ impl Lookup {
     /// What the overlay shows before the search has found anything: the query, no rows.
     fn blank(&self) -> LookupView {
         if let Some(form) = &self.add {
-            return form.view(None, Vec::new());
+            return form.view(None, Vec::new(), None);
         }
         LookupView {
             query: self.query.clone(),
@@ -282,7 +296,7 @@ impl Lookup {
                     .map(|other| self.layout().render_strokes(&other))
                     .collect()
             };
-            return Some(form.view(typed, existing));
+            return Some(form.view(typed, existing, self.form_owned().as_deref()));
         }
         let query = self.query.trim();
         if query.is_empty() {
@@ -993,6 +1007,37 @@ mod tests {
         assert_eq!(view.mode, LookupMode::Stroke);
         assert_eq!(view.rows[0].outline, "EPB");
         assert_eq!(view.strokes, [layout.parse_stroke("EPB").unwrap()]);
+    }
+
+    #[test]
+    fn the_add_forms_removable_entry_is_found_in_the_theorys_notation() {
+        struct Lists;
+        impl super::super::run_control::Runner for Lists {
+            fn run(&self, _: &str) {}
+            fn output(&self, _: &str, _: &[(&str, &str)]) -> Result<String, String> {
+                Ok(r#"{"EN": "own", "KAT": "cat"}"#.to_string())
+            }
+        }
+        let (layout, base) = joined();
+        let notation = Notation::from_json(layout, r#"{"right": {"PB": "N"}}"#).unwrap();
+        let hooks = super::super::add_prompt::Hooks {
+            save: Some("hook".to_string()),
+            runner: std::sync::Arc::new(Lists),
+        };
+        let form = AddForm::new(hooks);
+        // Asked once on its own thread: wait for the answer
+        while form.owned().is_empty() {
+            std::thread::yield_now();
+        }
+        let mut lookup = Lookup::adding(notation, form);
+        lookup.form().unwrap().push_stroke("EPB");
+        assert_eq!(lookup.form_owned().as_deref(), Some("own"));
+        lookup.apply(LookupKey::Next);
+        assert_eq!(lookup.view(&base).query, super::super::add_prompt::REMOVE);
+        lookup.apply(LookupKey::Backspace);
+        lookup.apply(LookupKey::Backspace);
+        lookup.form().unwrap().push_stroke("TKOG");
+        assert_eq!(lookup.form_owned(), None);
     }
 
     #[test]
