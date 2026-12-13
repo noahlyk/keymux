@@ -13,9 +13,16 @@
 //!
 //! A reload that finds a file it can't read, such as one saved half-finished, keeps the
 //! dictionary already in use and tries again on the next change.
+//!
+//! Everything a reload costs is paid here, never by a stroke: the theory's notation is worked
+//! out on the worker and sent with the dictionary (a notation that spells keys reads every
+//! dictionary file, half a second on a full theory), and a layer hands the copy it lets go of
+//! back to the worker to free ([`retire`]). The new dictionary is sent first, with the notation
+//! it had, and again with its new notation once that is learned.
 
 use super::dict_notice::{deliver, Candidate, Notices};
 use super::layout::Layout;
+use super::notation::Notation;
 use super::parts::Parts;
 use super::plugin::Chain;
 use super::run_control::Trust;
@@ -103,6 +110,9 @@ enum Job {
     /// Drop everything held for the sets cached in this folder, give the memory back, and say
     /// when that is done
     Unload(PathBuf, Sender<()>),
+    /// Something a layer let go of (a dictionary, a notation), to be freed here: freeing a big
+    /// one is not done between two strokes
+    Retire(Box<dyn Send>),
 }
 
 /// Whether the dictionaries cached in one folder are unloaded, shared by every layer that uses
@@ -155,6 +165,15 @@ pub fn unload(cache_dir: &Path) -> Receiver<()> {
     let (done, wait) = mpsc::channel();
     let _ = hub().jobs.send(Job::Unload(cache_dir.to_path_buf(), done));
     wait
+}
+
+/// Free `value` on the dictionary thread instead of this one.
+///
+/// A layer swapping in a new dictionary hands over the old one, whose last copy may be its own:
+/// freeing a whole theory's tables, or a notation's, must not delay the stroke that follows.
+pub fn retire<T: Send + 'static>(value: T) {
+    // With the thread gone (never, while the process runs) it is freed here after all
+    let _ = hub().jobs.send(Job::Retire(Box::new(value)));
 }
 
 /// Whether the hub holds a loaded dictionary or parsed files for the sets cached in `dir`.
@@ -300,12 +319,14 @@ fn worker(queue: &Receiver<Job>) {
         match job {
             Job::Check(key) => refresh(&key),
             Job::Unload(dir, done) => drop_held(&dir, &done),
+            Job::Retire(value) => drop(value),
             Job::Changed => {
                 // Wait until the files have been quiet, still serving new subscribers
                 loop {
                     match queue.recv_timeout(QUIET) {
                         Ok(Job::Check(key)) => refresh(&key),
                         Ok(Job::Unload(dir, done)) => drop_held(&dir, &done),
+                        Ok(Job::Retire(value)) => drop(value),
                         Ok(Job::Changed) => {}
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -328,25 +349,37 @@ fn lower_priority() {
     }
 }
 
-impl Entry {
-    /// Only the notation file changed: send the same dictionaries again, so each layer reads it
-    /// again as they arrive.
-    fn resend_if_notation_changed(&mut self, notation: Option<NotationStamp>) {
-        if self.notation == notation {
-            return;
-        }
-        self.notation = notation;
-        if let Some(latest) = &self.latest {
-            info!("steno notation file changed: layers read it again");
-            self.subscribers
-                .retain(|subscriber| subscriber.send(Arc::clone(latest)).is_ok());
-        }
+/// Work out `key`'s notation again, here on the worker, and send its dictionaries again with it
+/// when it changed (the same dictionaries, shared: only the notation is new). `stamp` is the
+/// notation file as it was seen before reading it.
+fn learn_notation(key: &Key, stamp: Option<NotationStamp>) {
+    let notation = Notation::load(key.layout.clone(), &key.roots, &key.cache_dir);
+    let mut state = lock(&hub().state);
+    let Some(entry) = state.entries.get_mut(key) else {
+        return;
+    };
+    if entry.unloaded {
+        return;
     }
+    entry.notation = stamp;
+    let Some(latest) = &entry.latest else {
+        return;
+    };
+    if latest.notation() == Some(&notation) {
+        return;
+    }
+    let dict = Arc::new(latest.with_notation(notation));
+    let old = entry.latest.replace(Arc::clone(&dict));
+    entry
+        .subscribers
+        .retain(|subscriber| subscriber.send(Arc::clone(&dict)).is_ok());
+    drop(state);
+    drop(old);
 }
 
 /// Where a layer's theory notation file is and what it looked like (its path, size and time
-/// changed), so a change to it alone is noticed: the dictionaries are sent again, as they are,
-/// and each layer reads the notation again as they arrive (see [`super::notation`]).
+/// changed), so a change to it alone is noticed: the notation is worked out again and the
+/// dictionaries sent again with it (see [`super::notation`]).
 type NotationStamp = (PathBuf, u64, Option<std::time::SystemTime>);
 
 fn notation_stamp(key: &Key) -> Option<NotationStamp> {
@@ -383,7 +416,11 @@ fn refresh(key: &Key) {
             && entry.parts.is_current(&files)
             && entry.built_from == entry.parts.generation()
         {
-            entry.resend_if_notation_changed(notation);
+            let changed = entry.notation != notation;
+            drop(state);
+            if changed {
+                learn_notation(key, notation);
+            }
             return;
         }
         let taken = (
@@ -396,6 +433,8 @@ fn refresh(key: &Key) {
         taken
     };
 
+    #[cfg(test)]
+    slow_reload_for_tests(key);
     // Parsing a changed dictionary file takes a moment, so it happens with nothing locked
     let report = parts.refresh(&files, &key.cache_dir, &key.layout);
     let up_to_date = !first_time && built_from == parts.generation();
@@ -433,15 +472,26 @@ fn refresh(key: &Key) {
     };
     let ignored = parts.ignored_shells(&files, &key.trust);
     let candidate = Candidate::from_reload(&report.problems, &findings, keep_old);
+    // The notation the new dictionaries are sent with: on the first load it is worked out
+    // before they go, after that they go at once with the one they had (a new entry is in use
+    // sooner) and the new one follows
+    let had = previous
+        .as_ref()
+        .and_then(|chain| chain.notation().cloned());
+    let relearn = !first_time && had.as_ref().is_some_and(Notation::spells_keys);
     let dict = (!up_to_date && !keep_old).then(|| {
-        Arc::new(Chain::from_parts_keeping(
+        let chain = Chain::from_parts_keeping(
             &files,
             &parts,
             &key.cache_dir,
             &key.layout,
             &key.trust,
             previous.as_deref(),
-        ))
+        );
+        let notation = had
+            .clone()
+            .unwrap_or_else(|| Notation::load(key.layout.clone(), &key.roots, &key.cache_dir));
+        Arc::new(chain.with_notation(notation))
     });
     if let Some(dict) = &dict {
         info!(
@@ -477,24 +527,47 @@ fn refresh(key: &Key) {
         .retain(|file, _| ignored.iter().any(|(f, _)| f == file));
     let notice = entry.notices.admit(candidate, Instant::now());
     let Some(dict) = dict else {
-        if !keep_old {
-            entry.resend_if_notation_changed(notation);
-        }
+        let changed = !keep_old && entry.notation != notation;
         drop(state);
         if let Some(notice) = notice {
             deliver(&key.roots, &notice);
         }
+        if changed {
+            learn_notation(key, notation);
+        }
         return;
     };
-    entry.latest = Some(Arc::clone(&dict));
+    let old = entry.latest.replace(Arc::clone(&dict));
     entry.built_from = generation;
-    entry.notation = notation;
+    // A notation that came with the dictionaries as they were is learned again below
+    let stale = !first_time && (relearn || entry.notation != notation);
+    if !stale {
+        entry.notation.clone_from(&notation);
+    }
     entry
         .subscribers
         .retain(|subscriber| subscriber.send(Arc::clone(&dict)).is_ok());
     drop(state);
+    drop(old);
     if let Some(notice) = notice {
         deliver(&key.roots, &notice);
+    }
+    if stale {
+        learn_notation(key, notation);
+    }
+}
+
+/// A reload as slow as the milliseconds written in a `.slow-reload` file in the first root say:
+/// for tests of what typing does while one runs. Only this set's reload waits.
+#[cfg(test)]
+fn slow_reload_for_tests(key: &Key) {
+    let wait = key
+        .roots
+        .first()
+        .and_then(|root| std::fs::read_to_string(root.join(".slow-reload")).ok())
+        .and_then(|text| text.trim().parse().ok());
+    if let Some(ms) = wait {
+        std::thread::sleep(Duration::from_millis(ms));
     }
 }
 
@@ -619,13 +692,21 @@ mod tests {
         fs::write(&file, r#"{"left": {"TPH": "N"}}"#).unwrap();
         let updates = subscribe(vec![dir.to_path_buf()], dir.join("cache"), Layout::plover());
         let first = until(&updates, |d| says(d, "cat"));
+        let stroke = Layout::plover().parse_stroke("TP").unwrap();
+        let written = |d: &Chain| d.notation().unwrap().render_stroke(stroke);
+        assert_eq!(
+            written(&first),
+            "TP",
+            "the notation came with the dictionaries"
+        );
         // Its own size changes, so the stamp does whatever the clock's resolution
         fs::write(&file, r#"{"left": {"TPH": "N", "TP": "F"}}"#).unwrap();
         let again = next(&updates);
         assert!(
-            Arc::ptr_eq(&first, &again),
+            Arc::ptr_eq(&first.dictionary(), &again.dictionary()),
             "the same dictionaries, not rebuilt"
         );
+        assert_eq!(written(&again), "F", "with the notation as it is now");
     }
 
     #[test]

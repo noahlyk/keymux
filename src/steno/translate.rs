@@ -761,18 +761,32 @@ impl Translator {
         drop(history);
     }
 
-    /// Translate with one more entry, ahead of all the others, from the next stroke on.
+    /// Translate with one more entry, ahead of all the others, from the next stroke on. Costs
+    /// the one entry: the dictionaries are shared, not copied, and the chain let go of is freed
+    /// on the dictionary thread.
     pub fn define(&mut self, outline: &str, text: &str) {
         if let Some(next) = self.dict.with_entry(outline, text) {
-            self.set_shared(Arc::new(next));
+            super::live::retire(self.replace_shared(Arc::new(next)));
         }
     }
 
     /// Swap in a dictionary chain that other translators share. What is already typed is
     /// untouched, so `*` still takes it back; only the strokes from now on use the new one.
     pub fn set_shared(&mut self, dict: Arc<Chain>) {
+        drop(self.replace_shared(dict));
+    }
+
+    /// [`Self::set_shared`], handing back the chain it replaces: for a caller that frees it
+    /// elsewhere ([`super::live::retire`]).
+    pub fn replace_shared(&mut self, dict: Arc<Chain>) -> Arc<Chain> {
         self.late = None;
-        self.dict = dict;
+        std::mem::replace(&mut self.dict, dict)
+    }
+
+    /// The chain strokes are translated with.
+    #[must_use]
+    pub fn chain(&self) -> Arc<Chain> {
+        Arc::clone(&self.dict)
     }
 
     /// Change how spaces are placed and how a session starts.

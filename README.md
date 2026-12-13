@@ -713,8 +713,13 @@ lapwing/                a theory: plain too, so it comes down here
 
 **Live.** Nothing needs restarting or reloading. keymux watches the folder, and when any file
 changes (saved, added, renamed, removed), it rebuilds the dictionary on a background thread and
-swaps it in between two strokes, without leaving steno mode. Watching costs no CPU while
-nothing changes. If a file is saved half-finished and doesn't parse, the dictionary in use
+swaps it in between two strokes, without leaving steno mode. Everything a reload costs is paid on
+that thread, never by a stroke: a theory notation file that spells the dictionary keys is learned
+there too (it reads every dictionary file, about half a second on a full theory) and sent with the
+dictionary, and the copy a layer lets go of is freed there. The swap itself costs a stroke about
+20 µs (`cargo test --release bench_swap -- --ignored --nocapture`; 300,000 entries in 15 files
+with such a notation file: 440 ms before this was moved off the stroke's path). Watching costs no
+CPU while nothing changes. If a file is saved half-finished and doesn't parse, the dictionary in use
 stays until the next save fixes it, and a desktop notification says which file and why (see
 [Checking dictionaries](#checking-dictionaries)).
 
@@ -1246,6 +1251,8 @@ Each row is written as on the tape, strokes then text, and the outline stays on 
 `Esc` cancels. `Backspace` on empty text goes back to the outline. With a save command, `Tab` while typing the text keeps the entry private (`00-user.json`). Only a dictionary entry is a conflict: what a plugin would make of the strokes is not. Without a window, use `keymux steno add <stroke> <text>`.
 
 Another tool can save the entries: define `steno_add_save` in the config's `commands`. It runs as your user, gets `KEYMUX_ADD_OUTLINE` and `KEYMUX_ADD_TEXT` in the environment, and must save the entry and make it live. Without it the window saves to `00-user.json`.
+
+The entry works from the very next stroke, before anything is saved: it is put in front of every dictionary in memory (a cost of one entry, nothing is copied or read), and saving runs on a thread of its own. It stays in front of each dictionary that arrives, so a reload of other files that happens before its own file is read never drops it, and it lets go once a dictionary arrives that holds it (its file was read; from then on the files' order decides as usual), or after five minutes if no file ever does (the save failed, which a desktop notification says).
 
 ### Running your own commands from steno
 

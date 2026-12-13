@@ -60,6 +60,19 @@ struct Repeating {
     next: Instant,
 }
 
+/// How long an entry added on the fly is kept in front of the dictionaries while no file read
+/// holds it: long past any save, short enough that a save that failed is not kept for good.
+const DEFINED_FOR: Duration = Duration::from_mins(5);
+
+/// An entry added on the fly (see [`StenoEngine::define`]).
+#[derive(Debug)]
+struct Defined {
+    /// Plover notation
+    outline: String,
+    text: String,
+    at: Instant,
+}
+
 #[derive(Debug)]
 pub struct StenoEngine {
     keys: HashMap<KeyCode, u32>,
@@ -77,6 +90,9 @@ pub struct StenoEngine {
     /// The dictionary, first loaded and then again whenever its files change. `None` when
     /// there is nothing to follow.
     updates: Option<Receiver<Arc<Chain>>>,
+    /// Entries added on the fly whose files may not have been read yet, oldest first: put in
+    /// front of every dictionary that arrives until one holds them (see [`Self::define`])
+    defined: Vec<Defined>,
     /// No dictionary has arrived yet, so strokes wait in `backlog`
     loading: bool,
     /// The dictionary that arrived is too small to be a real one. Worked out once when it
@@ -292,6 +308,7 @@ impl StenoEngine {
             repeating: None,
             translator,
             updates,
+            defined: Vec::new(),
             loading: !unloaded,
             too_small: false,
             backlog: Vec::new(),
@@ -467,7 +484,7 @@ impl StenoEngine {
             form.save(key.clone());
             self.close_lookup();
             // Strikeable at once; the saved file takes over when it has been read
-            self.translator.define(&key, &text);
+            self.define(key, text);
         } else if form.takes_strokes() {
             self.lookup_input(LookupKey::Next);
         }
@@ -528,26 +545,57 @@ impl StenoEngine {
     }
 
     /// Translate with `dict` from here on.
+    ///
+    /// This runs between two strokes, so it reads nothing and frees nothing big: the notation
+    /// came with the dictionaries, worked out on the loader thread, and what is let go of is
+    /// freed there ([`live::retire`]). Entries added on the fly that `dict` does not hold yet
+    /// are put back in front of it, so none of them is missing for even one stroke.
     fn use_dictionary(&mut self, dict: Arc<Chain>) {
-        self.translator.set_shared(dict);
-        self.load_notation();
+        let notation = dict.notation().cloned();
+        live::retire(self.translator.replace_shared(dict));
+        self.redefine();
+        if let Some(notation) = notation {
+            self.use_notation(notation);
+        }
         self.rebase_preview();
         self.too_small = !self
             .translator
             .has_entries(super::setup::MIN_REAL_DICTIONARY);
     }
 
-    /// Read the theory's notation file again, as the dictionaries load: the outline commands,
-    /// the tape and the lookup write and read strokes in it. Plain Plover notation without one.
-    fn load_notation(&mut self) {
-        let Some(source) = &self.source else {
-            return;
-        };
-        let notation = Notation::load(self.layout.clone(), &source.roots, &source.cache_dir);
+    /// Write and read strokes in `notation` from here on: the outline commands, the tape and the
+    /// lookup do. Not compared with the one in use first: that compares every outline it spells.
+    fn use_notation(&mut self, notation: Notation) {
         if let Some(tape) = &mut self.tape {
             tape.set_notation(notation.clone());
         }
-        self.notation = notation;
+        live::retire(std::mem::replace(&mut self.notation, notation));
+    }
+
+    /// An entry added on the fly: struck from the next stroke on, ahead of every dictionary,
+    /// until a dictionary that arrives holds it (its file was read) or [`DEFINED_FOR`] passes
+    /// (its save failed, which was said on the desktop).
+    fn define(&mut self, outline: String, text: String) {
+        self.translator.define(&outline, &text);
+        self.defined.push(Defined {
+            outline,
+            text,
+            at: Instant::now(),
+        });
+    }
+
+    /// Put the entries added on the fly back in front of a dictionary that just arrived, oldest
+    /// first so the newest wins, forgetting the ones it holds.
+    fn redefine(&mut self) {
+        let now = Instant::now();
+        let dict = self.translator.chain();
+        self.defined.retain(|defined| {
+            now.duration_since(defined.at) < DEFINED_FOR
+                && !dict.holds(&defined.outline, &defined.text)
+        });
+        for defined in &self.defined {
+            self.translator.define(&defined.outline, &defined.text);
+        }
     }
 
     /// Whether this physical key is a stroke key on this layer.
@@ -1736,6 +1784,7 @@ impl StenoEngine {
             repeating: None,
             translator: Translator::new(dict),
             updates: None,
+            defined: Vec::new(),
             loading: false,
             too_small,
             backlog: Vec::new(),
@@ -1774,6 +1823,14 @@ impl StenoEngine {
             ),
             preview: Preview::Off,
             peeking: false,
+        }
+    }
+
+    /// Give the tape the notation in use, as a dictionary arriving with a new one does: for a
+    /// test that put in a tape of its own after the dictionaries loaded.
+    pub(crate) fn notation_to_tape(&mut self) {
+        if let Some(tape) = &mut self.tape {
+            tape.set_notation(self.notation.clone());
         }
     }
 
@@ -3417,6 +3474,10 @@ mod tests {
 #[cfg(test)]
 #[path = "engine_unload_tests.rs"]
 mod unload_tests;
+
+#[cfg(test)]
+#[path = "engine_swap_tests.rs"]
+mod swap_tests;
 
 #[cfg(test)]
 #[path = "send_early_tests.rs"]

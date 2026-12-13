@@ -173,6 +173,7 @@
 
 use super::dict::Dictionary;
 use super::layout::Layout;
+use super::notation::Notation;
 use super::parts::Parts;
 use super::run_control::Trust;
 use super::source::is_plugin_file;
@@ -802,6 +803,11 @@ pub struct Chain {
     /// say) included, or a plugin fallback call silently loses any bit the plain 23-key Plover
     /// layout has no name for - see [`Self::lookup`].
     layout: Layout,
+    /// How the theory writes and reads strokes, worked out with the dictionaries on the loader
+    /// thread (learning a notation that spells keys reads every dictionary file), so a layer that
+    /// takes this chain never reads a file between two strokes. `None` for a chain not loaded
+    /// from a folder (built in code), which leaves a layer's notation as it is.
+    notation: Option<Notation>,
 }
 
 impl fmt::Debug for Chain {
@@ -829,6 +835,7 @@ impl From<Dictionary> for Chain {
             steps: vec![Step::Dict(Arc::clone(&dict))],
             dict,
             layout: Layout::plover(),
+            notation: None,
         }
     }
 }
@@ -849,6 +856,7 @@ impl Chain {
             ],
             dict,
             layout: Layout::plover(),
+            notation: None,
         }
     }
 
@@ -886,6 +894,7 @@ impl Chain {
             ],
             dict,
             layout,
+            notation: None,
         }
     }
 
@@ -951,6 +960,7 @@ impl Chain {
                 steps: vec![Step::Dict(Arc::clone(&dict))],
                 dict,
                 layout: layout.clone(),
+                notation: None,
             };
         }
         let plugin_cache = cache_dir.join("plugins");
@@ -1007,6 +1017,7 @@ impl Chain {
             dict,
             steps,
             layout: layout.clone(),
+            notation: None,
         }
     }
 
@@ -1035,7 +1046,42 @@ impl Chain {
             dict: Arc::new(self.dict.under(&one)),
             steps,
             layout: self.layout.clone(),
+            notation: self.notation.clone(),
         })
+    }
+
+    /// The same chain (its dictionaries and plugins shared, not copied) with `notation`.
+    #[must_use]
+    pub fn with_notation(&self, notation: Notation) -> Self {
+        Self {
+            dict: Arc::clone(&self.dict),
+            steps: self.steps.clone(),
+            layout: self.layout.clone(),
+            notation: Some(notation),
+        }
+    }
+
+    /// The notation loaded with these dictionaries, if they were loaded from a folder.
+    #[must_use]
+    pub const fn notation(&self) -> Option<&Notation> {
+        self.notation.as_ref()
+    }
+
+    /// Whether some dictionary holds exactly this entry (`outline` in Plover notation, as
+    /// [`Self::with_entry`] takes it, `text` as written), wherever it is in the order: a
+    /// definition made before its file was read is in the files now.
+    #[must_use]
+    pub fn holds(&self, outline: &str, text: &str) -> bool {
+        let mut one = Dictionary::default();
+        let json = serde_json::json!({ outline: text }).to_string();
+        if one.merge_json(&json, &self.layout).is_err() {
+            return false;
+        }
+        let held = one
+            .iter()
+            .next()
+            .is_some_and(|(strokes, _)| self.dict.holds(strokes, text));
+        held
     }
 
     /// How a plugin split the strokes of an outline it read as `text` into sound groups, if it

@@ -216,7 +216,7 @@ fn the_outline_commands_write_the_theorys_notation_when_its_folder_has_one() {
     // The tape writes strokes the same way
     let path = rig.dict_dir.join("tape.txt");
     e.tape = Some(tape::Tape::with_layout(path.clone(), e.layout.clone()));
-    e.load_notation();
+    e.notation_to_tape();
     e.translate(e.layout.parse_stroke("TPHAT").unwrap(), false);
     e.tape.as_ref().unwrap().flush();
     let text = fs::read_to_string(&path).unwrap();
@@ -250,7 +250,7 @@ fn strict_engine(rig: &Rig, files: &[(&str, &str)]) -> StenoEngine {
         rig.dict_dir.join("tape.txt"),
         e.layout.clone(),
     ));
-    e.load_notation();
+    e.notation_to_tape();
     e
 }
 
@@ -392,7 +392,7 @@ fn raw_mode_runs_a_theorys_own_undo_and_the_view_controls() {
 fn tape_after(rig: &Rig, e: &mut StenoEngine, strokes: &str) -> Vec<String> {
     let path = rig.dict_dir.join("tape.txt");
     e.tape = Some(tape::Tape::with_layout(path.clone(), e.layout.clone()));
-    e.load_notation();
+    e.notation_to_tape();
     typed(e, strokes);
     e.tape.as_ref().unwrap().flush();
     fs::read_to_string(&path)

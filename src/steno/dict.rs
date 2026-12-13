@@ -548,6 +548,15 @@ impl Dictionary {
         own.put(strokes, text.into());
     }
 
+    /// Whether any table holds exactly this entry, `text` as written, whether or not an earlier
+    /// table hides it.
+    #[must_use]
+    pub fn holds(&self, strokes: &[u32], text: &str) -> bool {
+        self.tables
+            .iter()
+            .any(|table| table.get(strokes) == Some(text))
+    }
+
     /// Add an entry unless an earlier dictionary already has one for the outline.
     fn add(&mut self, strokes: Vec<u32>, text: String) -> bool {
         if self.has_entry(&strokes) {
