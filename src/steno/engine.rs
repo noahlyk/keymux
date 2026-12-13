@@ -483,6 +483,8 @@ impl StenoEngine {
         };
         if form.removes(owned.as_deref()) {
             // Unbound when the save command has rewritten its file and that has been read
+            // An entry added a moment ago must not keep being put back in front of the dictionaries
+            self.defined.retain(|defined| defined.outline != key);
             form.remove(key);
             self.close_lookup();
         } else if !form.text().is_empty() {
