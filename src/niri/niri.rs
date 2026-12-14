@@ -44,10 +44,7 @@ impl Niri {
     }
 
     fn get_focused_window_info() -> WindowInfo {
-        let Ok(output) = Command::new("niri")
-            .args(["msg", "focused-window"])
-            .output()
-        else {
+        let Ok(output) = niri_command().args(["msg", "focused-window"]).output() else {
             return WindowInfo {
                 app_id: None,
                 pid: None,
@@ -131,6 +128,16 @@ impl WindowManager for Niri {
     }
 }
 
+/// A `niri` command aimed at the live socket. A shell started before niri restarted keeps a
+/// stale `NIRI_SOCKET`, which makes a bare `niri msg` fail; the detected socket wins.
+pub fn niri_command() -> Command {
+    let mut cmd = Command::new("niri");
+    if let Some(socket) = Niri::detect_niri_socket() {
+        cmd.env("NIRI_SOCKET", socket);
+    }
+    cmd
+}
+
 pub fn is_niri_available() -> bool {
     Niri::new().is_available()
 }
@@ -140,6 +147,10 @@ pub fn start_niri_monitor_sync(tx: impl EventSink) {
     if !niri.is_available() {
         error!("Niri socket not found - is Niri running?");
         return;
+    }
+    // The generic monitor spawns a bare `niri msg event-stream`; make it inherit the live socket.
+    if let Some(socket) = niri.detect_socket() {
+        std::env::set_var("NIRI_SOCKET", socket);
     }
     niri.start_event_monitor_sync(tx);
 }

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::process::Command;
 
 use crate::gamemode_state::{GlobalOverride, WindowOverride};
 pub use crate::niri::gamemode_detection::GameModeState;
@@ -36,7 +35,7 @@ impl Window {
 
 /// Get all windows from niri
 pub fn get_all_windows() -> Result<Vec<Window>, String> {
-    let output = Command::new("niri")
+    let output = crate::niri::niri::niri_command()
         .args(["msg", "windows"])
         .output()
         .map_err(|e| format!("Failed to run niri: {}", e))?;
