@@ -6,9 +6,10 @@ use crate::config::KeyAction;
 use crate::event_processor::actions::{EmitResult, HandleContext, HeldAction};
 use crate::keycode::KeyCode;
 
-fn modifier_down(mods: &[KeyCode], ctx: &HandleContext<'_>) -> bool {
+fn modifier_down(mods: &[KeyAction], ctx: &HandleContext<'_>) -> bool {
     mods.iter()
-        .any(|&m| ctx.keys_down.contains(&m) || ctx.osm_processor.is_down(m))
+        .filter_map(KeyAction::as_keycode)
+        .any(|m| ctx.keys_down.contains(&m) || ctx.osm_processor.is_down(m))
 }
 
 pub fn emit_mm(
@@ -49,8 +50,8 @@ mod tests {
         let config: Config = ron::from_str(
             r"(
                 remaps: {
-                    KC_BSLS: MM(Key(KC_A), Key(KC_B), [KC_LSFT, KC_RSFT]),
-                    KC_F1: MM(Key(KC_A), MT(Key(KC_C), Key(KC_LCTL)), [KC_LSFT]),
+                    KC_BSLS: MM(Key(KC_A), Key(KC_B), [Key(KC_LSFT), Key(KC_RSFT)]),
+                    KC_F1: MM(Key(KC_A), MT(Key(KC_C), Key(KC_LCTL)), [Key(KC_LSFT)]),
                 },
             )",
         )

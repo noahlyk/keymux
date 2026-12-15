@@ -222,7 +222,7 @@ pub enum KeyAction {
     /// Either action can be anything, so an MT or another MM nests fine.
     /// Format: MM(default_action, morphed_action, [modifiers])
     /// Example: KC_BSLS: MM(TO("steno"), Key(KC_BSLS), [KC_LSFT, KC_RSFT])
-    MM(Box<Self>, Box<Self>, Vec<KeyCode>),
+    MM(Box<Self>, Box<Self>, Vec<Self>),
     /// Run arbitrary shell command
     /// Example: CMD("/usr/bin/notify-send 'Hello'")
     CMD(String),
@@ -3258,6 +3258,11 @@ mod tests {
         // TO action
         let input = r#"KC_LALT: TO("nav"),"#;
         assert_eq!(Config::preprocess_config(input), input);
+
+        // MM: the modifier list is wrapped like any other list of keys
+        let input = "KC_BSLS: MM(TO(\"steno\"), KC_BSLS, [KC_LCTL, KC_RCTL]),";
+        let expected = "KC_BSLS: MM(TO(\"steno\"), Key(KC_BSLS), [Key(KC_LCTL), Key(KC_RCTL)]),";
+        assert_eq!(Config::preprocess_config(input), expected);
 
         // SOCD action - KC inside function calls should be wrapped
         let input = "KC_W: SOCD(KC_W, [KC_S]),";
