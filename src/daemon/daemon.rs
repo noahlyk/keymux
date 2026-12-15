@@ -33,13 +33,23 @@ struct KeyboardMeta {
 }
 
 /// Active event processor thread handle
+/// Number each processor or group thread started, so a death notice can be told from the
+/// one of the thread that ran before it on the same device (a reload stops one and starts the
+/// next before the first one's notice is read).
+fn next_run_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct ProcessorHandle {
+    run: u64,
     control: Control,
     thread_handle: Option<thread::JoinHandle<()>>,
 }
 
 /// A running keyboard group: ONE thread reads every device of every member.
 struct GroupRun {
+    run: u64,
     uid: u32,
     control: Control,
     arrivals: Sender<Arrival<Device>>,
@@ -53,9 +63,9 @@ struct GroupRun {
 /// What a dying processor thread tells the daemon.
 enum Dead {
     /// The thread of one keyboard's event file
-    Processor(PathBuf),
+    Processor(PathBuf, u64),
     /// The thread of a keyboard group, by name
-    Group(String),
+    Group(String, u64),
 }
 
 /// A thread feeding the daemon's loop, named so a dead one can be taken out of the select
@@ -237,8 +247,8 @@ impl Daemon {
                 }
                 recv(processor_dead_rx) -> dead => {
                     match dead {
-                        Ok(Dead::Processor(path)) => self.processor_died(&path),
-                        Ok(Dead::Group(name)) => self.group_died(&name),
+                        Ok(Dead::Processor(path, run)) => self.processor_died(&path, run),
+                        Ok(Dead::Group(name, run)) => self.group_died(&name, run),
                         Err(_) => {}
                     }
                 }
@@ -639,6 +649,7 @@ impl Daemon {
             let event_path_clone = event_path.clone();
             let shared_keymap_clone = Arc::clone(&shared_keymap);
             let dead_tx = self.processor_dead_tx.clone();
+            let run = next_run_id();
 
             let handle = thread::spawn(move || {
                 info!(
@@ -655,7 +666,7 @@ impl Daemon {
                     controlled,
                 );
                 // Notify daemon that this processor is gone
-                let _ = dead_tx.send(Dead::Processor(event_path_clone));
+                let _ = dead_tx.send(Dead::Processor(event_path_clone, run));
             });
 
             // Send current game mode state to the new thread to preserve state across restarts
@@ -668,6 +679,7 @@ impl Daemon {
                     kbd_id.clone(),
                     uid,
                     ProcessorHandle {
+                        run,
                         control,
                         thread_handle: Some(handle),
                     },
@@ -902,6 +914,7 @@ impl Daemon {
         ));
         let dead_tx = self.processor_dead_tx.clone();
         let group_name = name.to_string();
+        let run = next_run_id();
         let thread_roster = Arc::clone(&roster);
         let handle = thread::spawn(move || {
             event_processor::run_group(
@@ -913,12 +926,13 @@ impl Daemon {
                 uid,
                 controlled,
             );
-            let _ = dead_tx.send(Dead::Group(group_name));
+            let _ = dead_tx.send(Dead::Group(group_name, run));
         });
         control.send(Signal::GameMode(self.game_mode_active));
         self.groups.insert(
             name.to_string(),
             GroupRun {
+                run,
                 uid,
                 control,
                 arrivals,
@@ -949,7 +963,11 @@ impl Daemon {
     }
 
     /// A group's thread ended by itself: the last of its devices went, or Alt+F12 released it.
-    fn group_died(&mut self, name: &str) {
+    fn group_died(&mut self, name: &str, run_id: u64) {
+        // The notice of a thread already stopped and replaced is not this group's
+        if self.groups.get(name).is_none_or(|run| run.run != run_id) {
+            return;
+        }
         let Some(mut run) = self.groups.remove(name) else {
             return;
         };
@@ -1892,7 +1910,15 @@ impl Daemon {
 
     /// A processor thread died (ENODEV or an error): clean up now rather than when a udev
     /// event next triggers rediscovery.
-    fn processor_died(&mut self, dead_path: &Path) {
+    fn processor_died(&mut self, dead_path: &Path, run: u64) {
+        // The notice of a thread already stopped and replaced is not the new one's
+        if self
+            .active_processors
+            .get(dead_path)
+            .is_none_or(|(_, _, handle)| handle.run != run)
+        {
+            return;
+        }
         let Some((kbd_id, _, _)) = self.active_processors.remove(dead_path) else {
             return;
         };
