@@ -53,7 +53,7 @@ impl OsmProcessor {
         self.held.values().any(|held| held.modifier == modifier)
     }
 
-    fn is_down(&self, modifier: KeyCode) -> bool {
+    pub fn is_down(&self, modifier: KeyCode) -> bool {
         self.is_held(modifier) || self.armed.iter().any(|armed| armed.modifier == modifier)
     }
 
@@ -159,7 +159,11 @@ pub const fn consumes_one_shot(action: &KeyAction, keycode: KeyCode) -> bool {
     match action {
         KeyAction::Key(key) => !key.is_modifier(),
         KeyAction::Transparent => !keycode.is_modifier(),
-        KeyAction::MT(..) | KeyAction::DT(..) | KeyAction::SOCD(..) | KeyAction::MULTI(..) => true,
+        KeyAction::MT(..)
+        | KeyAction::DT(..)
+        | KeyAction::SOCD(..)
+        | KeyAction::MM(..)
+        | KeyAction::MULTI(..) => true,
         KeyAction::OSM(..)
         | KeyAction::TO(..)
         | KeyAction::TG(..)

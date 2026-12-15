@@ -411,6 +411,13 @@ Tap dance: a single tap does the first action, a second tap within `double_tap_w
 KC_LALT: DT(KC_LALT, MO("nav")),   // Tap for Alt, double-tap for nav
 ```
 
+#### MM(default, morphed, [modifiers])
+Mod-morph (like QMK's): the key does `default`, or `morphed` when one of the listed modifiers is held as the key goes down. The modifier stays held, so shift with `KC_BSLS` types `|`. Either action can be any action, an MT or another MM included. A modifier made by a mod-tap hold does not count.
+```ron
+KC_BSLS: MM(TO("steno"), KC_BSLS, [KC_LSFT, KC_RSFT]),   // steno; with shift, \ (so |)
+KC_BSLS: MM(TO("steno"), MT(KC_BSLS, KC_LCTL), [KC_LSFT, KC_RSFT]),   // with shift: tap \, hold ctrl
+```
+
 #### SOCD(key, [opposing_keys...])
 SOCD cleaner for gaming (last-input-priority).
 ```ron

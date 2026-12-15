@@ -42,6 +42,7 @@ impl Remap {
     fn context<'a>(
         &'a mut self,
         layer_stack: &'a mut LayerStack,
+        keys_down: Vec<KeyCode>,
         at: Instant,
     ) -> HandleContext<'a> {
         HandleContext {
@@ -50,6 +51,7 @@ impl Remap {
             osm_processor: &mut self.osm,
             socd_processor: &mut self.socd,
             layer_stack,
+            keys_down,
             config_dir: &self.config_dir,
             user_id: self.user_id,
             at,
@@ -70,8 +72,11 @@ impl KeymapProcessor {
             .lookup_action(keycode)
             .cloned()
             .unwrap_or(KeyAction::Key(keycode));
-        let (result, held) =
-            action.emit(keycode, &mut self.remap.context(&mut self.layer_stack, at));
+        let down = self.keys_down();
+        let (result, held) = action.emit(
+            keycode,
+            &mut self.remap.context(&mut self.layer_stack, down, at),
+        );
         if let Some(held) = held {
             self.held_keys.insert(keycode, held);
         }
@@ -95,8 +100,9 @@ impl KeymapProcessor {
             .record_key_release(keycode, at, self.layer_stack.is_game_mode_active());
         let mut events = self.settle_tap_dances(at);
         events.extend(released(self.remap.osm.expire(at)));
+        let down = self.keys_down();
         if let Some(held) = self.held_keys.remove(&keycode) {
-            let ctx = self.remap.context(&mut self.layer_stack, at);
+            let ctx = self.remap.context(&mut self.layer_stack, down, at);
             match handle_action_release(held, keycode, ctx) {
                 ProcessResult::EmitKey(key, pressed) => events.push((key, pressed)),
                 ProcessResult::MultipleEvents(more) => events.extend(more),
@@ -109,6 +115,17 @@ impl KeymapProcessor {
         ProcessResult::from_events(events)
     }
 
+    /// The keys held down right now as plain keys: what a mod-morph reads as modifiers.
+    fn keys_down(&self) -> Vec<KeyCode> {
+        self.held_keys
+            .values()
+            .filter_map(|held| match held {
+                HeldAction::RegularKey(key) => Some(*key),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Perform what time has decided for the tap-dances as of `at`: a first press down past
     /// the term is pressed and held, a tap whose window passed is tapped.
     pub(super) fn settle_tap_dances(&mut self, at: Instant) -> Vec<(KeyCode, bool)> {
@@ -119,7 +136,8 @@ impl KeymapProcessor {
     fn perform_due(&mut self, due: Vec<Due>, at: Instant) -> Vec<(KeyCode, bool)> {
         let mut events = Vec::new();
         for item in due {
-            let mut ctx = self.remap.context(&mut self.layer_stack, at);
+            let down = self.keys_down();
+            let mut ctx = self.remap.context(&mut self.layer_stack, down, at);
             match item {
                 Due::Hold(key, action) => {
                     let (result, held) = action.emit(key, &mut ctx);

@@ -217,6 +217,12 @@ pub enum KeyAction {
     /// Format: DT(single_tap_action, double_tap_action)
     /// Example: DT(Key(KC_LALT), TO("nav")) - single tap for alt, double tap for nav layer
     DT(Box<Self>, Box<Self>),
+    /// Mod-morph (QMK's mod-morph): one key, two actions, chosen by whether a modifier is down
+    /// when the key is pressed. The modifier stays held, so shift + `Key(KC_BSLS)` types `|`.
+    /// Either action can be anything, so an MT or another MM nests fine.
+    /// Format: MM(default_action, morphed_action, [modifiers])
+    /// Example: KC_BSLS: MM(TO("steno"), Key(KC_BSLS), [KC_LSFT, KC_RSFT])
+    MM(Box<Self>, Box<Self>, Vec<KeyCode>),
     /// Run arbitrary shell command
     /// Example: CMD("/usr/bin/notify-send 'Hello'")
     CMD(String),
@@ -233,7 +239,7 @@ impl KeyAction {
             Self::TO(layer) | Self::TG(layer) | Self::MO(layer) => {
                 out.push(layer.0.clone());
             }
-            Self::MT(a, b) | Self::DT(a, b) => {
+            Self::MT(a, b) | Self::DT(a, b) | Self::MM(a, b, _) => {
                 a.layer_refs(out);
                 b.layer_refs(out);
             }
