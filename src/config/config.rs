@@ -223,6 +223,10 @@ pub enum KeyAction {
     /// Format: MM(default_action, morphed_action, [modifiers])
     /// Example: KC_BSLS: MM(TO("steno"), Key(KC_BSLS), [KC_LSFT, KC_RSFT])
     MM(Box<Self>, Box<Self>, Vec<Self>),
+    /// Like MM, but the modifier is let go while the morphed action is down and pressed again
+    /// after, if still held: it only picks the action and is not sent with it.
+    /// Example: KC_BSLS: MMX(TO("steno"), KC_BSLS, [KC_LCTL, KC_RCTL]) - ctrl gives a plain `\`
+    MMX(Box<Self>, Box<Self>, Vec<Self>),
     /// Run arbitrary shell command
     /// Example: CMD("/usr/bin/notify-send 'Hello'")
     CMD(String),
@@ -239,7 +243,7 @@ impl KeyAction {
             Self::TO(layer) | Self::TG(layer) | Self::MO(layer) => {
                 out.push(layer.0.clone());
             }
-            Self::MT(a, b) | Self::DT(a, b) | Self::MM(a, b, _) => {
+            Self::MT(a, b) | Self::DT(a, b) | Self::MM(a, b, _) | Self::MMX(a, b, _) => {
                 a.layer_refs(out);
                 b.layer_refs(out);
             }

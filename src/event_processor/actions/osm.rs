@@ -163,6 +163,7 @@ pub const fn consumes_one_shot(action: &KeyAction, keycode: KeyCode) -> bool {
         | KeyAction::DT(..)
         | KeyAction::SOCD(..)
         | KeyAction::MM(..)
+        | KeyAction::MMX(..)
         | KeyAction::MULTI(..) => true,
         KeyAction::OSM(..)
         | KeyAction::TO(..)

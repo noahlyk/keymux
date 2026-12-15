@@ -418,6 +418,12 @@ KC_BSLS: MM(TO("steno"), KC_BSLS, [KC_LSFT, KC_RSFT]),   // steno; with shift, \
 KC_BSLS: MM(TO("steno"), MT(KC_BSLS, KC_LCTL), [KC_LSFT, KC_RSFT]),   // with shift: tap \, hold ctrl
 ```
 
+#### MMX(default, morphed, [modifiers])
+Like `MM`, but the modifier is released while the morphed action is down and pressed again after if you still hold it. The modifier only picks the action and is not sent with it.
+```ron
+KC_BSLS: MMX(TO("steno"), KC_BSLS, [KC_LCTL, KC_RCTL]),   // ctrl: a plain \, not Ctrl+\
+```
+
 #### SOCD(key, [opposing_keys...])
 SOCD cleaner for gaming (last-input-priority).
 ```ron

@@ -87,7 +87,7 @@ pub enum HeldAction {
     DtManaged(Option<Box<(KeyAction, Self)>>),
     OsmManaged,
     /// A mod-morph key, with the branch its press chose and what that left held
-    MorphManaged(Box<(KeyAction, Self)>),
+    MorphManaged(Box<(KeyAction, Self)>, Vec<KeyCode>),
     /// A stroke key captured by the steno layer with this name. Released by the
     /// keymap processor, which owns the chord state.
     StenoManaged(Layer),
@@ -146,8 +146,8 @@ pub fn handle_action_release(
         HeldAction::MultiManaged(children) => {
             unemit_multi(children, keycode, &mut ctx).to_process_result()
         }
-        HeldAction::MorphManaged(chosen) => {
-            mm::release_mm(*chosen, keycode, &mut ctx).to_process_result()
+        HeldAction::MorphManaged(chosen, dropped) => {
+            mm::release_mm(*chosen, &dropped, keycode, &mut ctx).to_process_result()
         }
     }
 }
@@ -230,7 +230,7 @@ impl KeyAction {
             }
             Self::MULTI(children) => emit_multi(children, keycode, ctx),
             Self::SOCD(..) => emit_socd(self, ctx),
-            Self::MM(..) => mm::emit_mm(self, keycode, ctx),
+            Self::MM(..) | Self::MMX(..) => mm::emit_mm(self, keycode, ctx),
             Self::CMD(command) => emit_cmd(command, ctx),
             Self::OSM(..) => emit_osm(self, keycode, ctx),
             Self::DT(..) => emit_dt(self, keycode, ctx),
@@ -250,7 +250,9 @@ impl KeyAction {
             HeldAction::Layer(_) => unemit_layer(&held, ctx.layer_stack),
             HeldAction::SocdManaged(key) => EmitResult::EmitKeys(ctx.socd_processor.release(key)),
             HeldAction::MultiManaged(children) => unemit_multi(children, keycode, ctx),
-            HeldAction::MorphManaged(chosen) => mm::release_mm(*chosen, keycode, ctx),
+            HeldAction::MorphManaged(chosen, dropped) => {
+                mm::release_mm(*chosen, &dropped, keycode, ctx)
+            }
             HeldAction::MtManaged if matches!(self, Self::MT(..)) => {
                 unemit_mt(self, held, keycode, ctx)
             }
