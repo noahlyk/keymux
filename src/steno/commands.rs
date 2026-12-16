@@ -96,6 +96,7 @@ pub fn lookup(
         None => interactive::run_lines(
             &lookup,
             &session,
+            console::colors_enabled(),
             &mut std::io::stdin().lock(),
             &mut std::io::stdout().lock(),
         ),

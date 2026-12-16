@@ -257,6 +257,7 @@ fn draw(
 pub fn run_lines(
     lookup: &Lookup,
     session: &Session,
+    color: bool,
     input: &mut impl BufRead,
     out: &mut impl Write,
 ) -> Result<()> {
@@ -265,7 +266,7 @@ pub fn run_lines(
         stroke_mode: session.stroke_mode,
         extra: 8,
     };
-    let view = lookup.view(session.show_keys, console::colors_enabled());
+    let view = lookup.view(session.show_keys, color);
     let mut line = String::new();
     loop {
         line.clear();
@@ -415,6 +416,7 @@ mod tests {
         run_lines(
             &lookup,
             &session,
+            false,
             &mut &b"cat\ncandy\n\ncan\n"[..],
             &mut out,
         )
