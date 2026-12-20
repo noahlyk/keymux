@@ -100,6 +100,8 @@ pub struct Translation {
     pub run: Option<RunId>,
     /// `{:retro_join}`: the text that followed the space it took out, typed again without it
     pub rejoin: Option<String>,
+    /// `{:retro_space}`: the text it erased and typed again with a space in front of it
+    pub respace: Option<String>,
 }
 
 /// The most text `{:retro_join}` will erase and type again, in characters.
@@ -127,6 +129,7 @@ impl Translation {
             begins: None,
             run: None,
             rejoin: None,
+            respace: None,
         }
     }
 
@@ -365,6 +368,7 @@ macro_names! {
     RETROSPECTIVE_DELETE_SPACE = "retrospective_delete_space",
     RETRO_INSERT_SPACE = "retro_insert_space",
     RETRO_JOIN = "retro_join",
+    RETRO_SPACE = "retro_space",
     RETROSPECTIVE_INSERT_SPACE = "retrospective_insert_space",
     RETROSPECTIVE_TOGGLE_ASTERISK = "retrospective_toggle_asterisk",
 }
@@ -1521,6 +1525,7 @@ impl Translator {
                 self.macro_delete_space(found.stroke);
             }
             macro_name::RETRO_JOIN => self.macro_retro_join(found.stroke),
+            macro_name::RETRO_SPACE => self.macro_retro_space(found.stroke),
             macro_name::RETRO_INSERT_SPACE | macro_name::RETROSPECTIVE_INSERT_SPACE => {
                 self.macro_insert_space(found.stroke);
             }
@@ -1873,6 +1878,49 @@ impl Translator {
         self.translate_translation(t);
     }
 
+    /// `{:retro_space}`: put a space in front of the last word, whatever joined it to the text
+    /// before it, and another each time it is struck. The last word is what the last stroke
+    /// typed; a space it already starts with stays, so a second strike makes two. It looks only at
+    /// text that is still known to be before the cursor, like [`Self::macro_retro_join`], and
+    /// not further back than [`RETRO_JOIN_CHARS`]. `*` takes a space back.
+    fn macro_retro_space(&mut self, stroke: u32) {
+        let translations = &self.hist.state.translations;
+        let Some(last) = translations.last() else {
+            return;
+        };
+        // Struck again: the same word gets one more space
+        let tail = if let Some(tail) = &last.respace {
+            tail.clone()
+        } else {
+            if last.is_retrospective_command || !last.origin.is_stroke() {
+                return;
+            }
+            let Some(begins) = last.begins else {
+                return;
+            };
+            let screen = self.hist.screen.as_str();
+            let known = self.before(Some(screen.len()));
+            let floor = (screen.len() - known.len())
+                .max(self.hist.sure_from)
+                .max(self.hist.keys_at.unwrap_or(0))
+                .min(screen.len());
+            let Some(tail) = screen.get(begins.max(floor)..) else {
+                return;
+            };
+            if begins < floor || tail.contains(['\n', '\t']) {
+                return;
+            }
+            tail.to_string()
+        };
+        if tail.is_empty() || tail.chars().count() >= RETRO_JOIN_CHARS {
+            return;
+        }
+        let mut t = Translation::new(vec![stroke], Some(String::new()));
+        t.respace = Some(tail);
+        t.is_retrospective_command = true;
+        self.translate_translation(t);
+    }
+
     fn macro_insert_space(&mut self, stroke: u32) {
         let Some(last) = self.hist.state.translations.last().cloned() else {
             return;
@@ -1988,6 +2036,7 @@ impl Translator {
             if !t.origin.is_stroke()
                 || t.strokes.is_empty()
                 || t.rejoin.is_some()
+                || t.respace.is_some()
                 || t.machine != self.machine
             {
                 break;
@@ -3820,6 +3869,34 @@ pub extern "C" fn joins(bits: i64) -> i32 {
         typed(&t, &format!("a {}", "b".repeat(RETRO_JOIN_CHARS)));
         run(&mut t, &["SP-LS"]);
         assert!(t.text().starts_with("a b"));
+    }
+
+    const SPACE_JSON: &str = r#"{"KAT": "cat", "TKOG": "dog", "SP-S": "{^^}", "SP-LS": "{:retro_space}",
+        "R-R": "{^\n^}", "*": "=undo"}"#;
+
+    #[test]
+    fn retro_space_puts_a_space_before_the_last_word_each_time_and_undo_takes_it_back() {
+        let mut t = class_translator(SPACE_JSON, "retro-space");
+        run(&mut t, &["KAT", "SP-S", "TKOG"]);
+        assert_eq!(t.text(), "catdog");
+        run(&mut t, &["SP-LS"]);
+        assert_eq!(t.text(), "cat dog");
+        run(&mut t, &["SP-LS", "SP-LS", "SP-LS", "SP-LS"]);
+        assert_eq!(t.text(), "cat     dog", "five spaces in all");
+        run(&mut t, &["*"]);
+        assert_eq!(t.text(), "cat    dog");
+        run(&mut t, &["TKOG"]);
+        assert_eq!(t.text(), "cat    dog dog");
+    }
+
+    #[test]
+    fn retro_space_stays_on_its_line() {
+        let mut t = class_translator(SPACE_JSON, "retro-space-line");
+        run(&mut t, &["KAT", "R-R", "SP-S", "TKOG", "SP-LS"]);
+        assert_eq!(t.text(), "cat\n dog");
+        let mut t = class_translator(SPACE_JSON, "retro-space-none");
+        run(&mut t, &["SP-LS"]);
+        assert_eq!(t.text(), "");
     }
 
     // The stroke classes: transparent, normal, barrier.
