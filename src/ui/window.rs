@@ -34,14 +34,36 @@ impl Window {
 }
 
 /// Get all windows from niri
+///
+/// Asked on niri's socket first (it needs no `niri` binary, which cannot run after a system
+/// update replaced a library it links); `niri msg windows` is the fallback.
 pub fn get_all_windows() -> Result<Vec<Window>, String> {
+    if let Some(list) = crate::niri::niri::ipc::windows() {
+        return Ok(list
+            .into_iter()
+            .map(|w| Window {
+                id: w.id,
+                title: w.title.unwrap_or_default(),
+                app_id: w.app_id.unwrap_or_default(),
+                pid: w.pid.unwrap_or(0),
+                is_floating: w.is_floating,
+                is_focused: w.is_focused,
+            })
+            .collect());
+    }
     let output = crate::niri::niri::niri_command()
         .args(["msg", "windows"])
         .output()
         .map_err(|e| format!("Failed to run niri: {}", e))?;
 
     if !output.status.success() {
-        return Err("niri command failed".to_string());
+        let why = String::from_utf8_lossy(&output.stderr);
+        let why = why.lines().next().unwrap_or("").trim();
+        return Err(if why.is_empty() {
+            "niri command failed".to_string()
+        } else {
+            format!("niri command failed: {why}")
+        });
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
