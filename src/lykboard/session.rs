@@ -51,6 +51,11 @@ pub struct Timing {
     pub status: Duration,
     /// A failed tool run is tried again after this
     pub retry: Duration,
+    /// How often the board is asked again what it can do: the brain comes up after the board
+    /// and can reset on its own
+    pub caps: Duration,
+    /// The same while steno is not on the board
+    pub caps_waiting: Duration,
 }
 
 impl Default for Timing {
@@ -62,6 +67,8 @@ impl Default for Timing {
             probe: Duration::from_millis(1500),
             status: Duration::from_secs(10),
             retry: Duration::from_secs(60),
+            caps: Duration::from_secs(5),
+            caps_waiting: Duration::from_secs(1),
         }
     }
 }
@@ -109,6 +116,10 @@ pub trait Hooks: Send {
     fn command(&mut self, _text: &str) {}
     /// Fn+top-left on the board left game mode (`true`) or went back into it (`false`).
     fn game_left(&mut self, _left: bool) {}
+    /// What a stroke typed on the board: for the overlay only, nothing is typed from it.
+    fn echo(&mut self, _echo: wire::Echo) {}
+    /// The board is in its steno profile (`true`) or left it, for the overlay.
+    fn steno_shown(&mut self, _on: bool) {}
 }
 
 /// Where the steno dictionaries are, as the user's steno layer reads them.
@@ -259,6 +270,10 @@ pub struct Session<P: Port> {
     started: Instant,
     told_not_board: bool,
     last_hello: Option<Instant>,
+    /// When the board was last asked for its caps
+    last_caps: Instant,
+    /// The overlay was told the board is in its steno profile
+    steno_shown: bool,
     last_beat: Instant,
     beat_answered: Instant,
     settings_text: Option<Result<String, String>>,
@@ -311,6 +326,8 @@ impl<P: Port> Session<P> {
             started: now,
             told_not_board: false,
             last_hello: None,
+            last_caps: now,
+            steno_shown: false,
             last_beat: now,
             beat_answered: now,
             settings_text: None,
@@ -357,6 +374,7 @@ impl<P: Port> Session<P> {
             }
         }
         self.stop_jobs();
+        self.show_steno(false);
         self.show(|s| s.connected = false);
     }
 
@@ -474,6 +492,11 @@ impl<P: Port> Session<P> {
                     self.show(|s| s.strokes_handed_off += 1);
                 }
             }
+            wire::cmd::STROKE_ECHO => {
+                if let Some(echo) = wire::Echo::decode(report) {
+                    self.hooks.echo(echo);
+                }
+            }
             wire::cmd::STENO_COMMAND => {
                 if let Some(piece) = wire::StenoCommand::decode(report) {
                     self.command.push_str(&piece.text);
@@ -501,6 +524,9 @@ impl<P: Port> Session<P> {
                 if let Some(beat) = wire::Heartbeat::decode(&answer) {
                     self.beat_answered = Instant::now();
                     self.observe_game_key(beat);
+                    if self.agreed & caps::STROKE_ECHO != 0 {
+                        self.show_steno(beat.active_slot == wire::slot::STENO);
+                    }
                 }
             }
             Err(LinkError::Timeout | LinkError::Status(..)) => {}
@@ -515,6 +541,7 @@ impl<P: Port> Session<P> {
             );
             self.phase = Phase::Lapsed;
             self.stop_jobs();
+            self.show_steno(false);
             self.show(|s| s.connected = false);
         }
         Ok(())
@@ -541,17 +568,80 @@ impl<P: Port> Session<P> {
             return Ok(());
         }
         self.last_hello = Some(Instant::now());
+        if let Some(board) = self.ask_hello()? {
+            self.connected(board);
+        }
+        Ok(())
+    }
+
+    /// One hello and its answer, if one came.
+    fn ask_hello(&mut self) -> Result<Option<Hello>, LinkError> {
         let hello = Hello::keymux(&self.setup.keymux_version).encode();
-        let answer = match self.link.exchange(&hello, Duration::from_millis(700)) {
-            Ok(answer) => answer,
-            Err(LinkError::Timeout | LinkError::Status(..)) => return Ok(()),
-            Err(e) => return Err(e),
+        match self.link.exchange(&hello, Duration::from_millis(700)) {
+            Ok(answer) => Ok(Hello::decode(&answer)),
+            Err(LinkError::Timeout | LinkError::Status(..)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The board's caps follow its brain, which comes up after the board and can reset at any
+    /// time: ask again, often while steno is not on the board, and take what changed.
+    fn refresh_caps(&mut self) -> Result<(), LinkError> {
+        let waiting =
+            self.agreed & caps::STENO_ON_BOARD == 0 && self.agreed & caps::STROKE_HANDOFF != 0;
+        let every = if waiting {
+            self.timing.caps_waiting
+        } else {
+            self.timing.caps
         };
-        let Some(board) = Hello::decode(&answer) else {
+        if self.last_caps.elapsed() < every {
+            return Ok(());
+        }
+        self.last_caps = Instant::now();
+        let Some(board) = self.ask_hello()? else {
             return Ok(());
         };
-        self.connected(board);
+        let agreed = wire::caps::KEYMUX & board.caps;
+        let same_brain = crate::lock(&self.status).brain_fw == board.brain_fw;
+        if agreed == self.agreed && same_brain {
+            return Ok(());
+        }
+        let gained = agreed & !self.agreed;
+        self.agreed = agreed;
+        {
+            let state = self.board();
+            state.board_fw.clone_from(&board.board_fw);
+            state.brain_fw.clone_from(&board.brain_fw);
+            state.last_hello = state::now_unix();
+        }
+        self.save();
+        info!(
+            "lykboard {}: the board's caps changed (brain {}); agreed: {}",
+            self.setup.serial,
+            if board.brain_fw.is_empty() {
+                "-"
+            } else {
+                &board.brain_fw
+            },
+            caps::describe(agreed)
+        );
+        self.show(|s| {
+            s.board_fw.clone_from(&board.board_fw);
+            s.brain_fw.clone_from(&board.brain_fw);
+            s.agreed = agreed;
+        });
+        self.dict_dirty = true;
+        if gained & caps::SETTINGS_SYNC != 0 {
+            self.settings_dirty = true;
+        }
         Ok(())
+    }
+
+    fn show_steno(&mut self, on: bool) {
+        if self.steno_shown != on {
+            self.steno_shown = on;
+            self.hooks.steno_shown(on);
+        }
     }
 
     fn connected(&mut self, hello: Hello) {
@@ -601,12 +691,14 @@ impl<P: Port> Session<P> {
         let now = Instant::now();
         self.last_beat = now;
         self.beat_answered = now;
+        self.last_caps = now;
         self.settings_dirty = true;
         self.dict_dirty = true;
         self.next_status = now + self.timing.status;
     }
 
     fn up(&mut self) -> Result<(), LinkError> {
+        self.refresh_caps()?;
         self.advance_game()?;
         self.advance_settings()?;
         self.advance_push()?;

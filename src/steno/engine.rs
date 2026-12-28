@@ -1728,6 +1728,59 @@ impl StenoEngine {
         }
     }
 
+    /// A stroke a lykboard's brain translated, on the overlay: its keys and what it typed there
+    /// (`combo`: a key combination instead of text). Display only; `stroke` 0 is a line with no
+    /// stroke of its own.
+    pub fn show_board_stroke(&mut self, stroke: u32, backspaces: u16, text: &str, combo: bool) {
+        // The brain types a stroke nothing reads as the stroke itself, in this layer's keys or
+        // in Plover's
+        let unmatched = !combo
+            && stroke != 0
+            && backspaces == 0
+            && [&self.layout, &Layout::plover()]
+                .iter()
+                .any(|layout| layout.render_raw_stroke(stroke) == text.trim());
+        let description = if combo {
+            text.replace(' ', "")
+        } else {
+            let output = if backspaces == 0 {
+                StenoOutput::Type(text.to_string())
+            } else {
+                StenoOutput::Retype {
+                    backspaces: usize::from(backspaces),
+                    text: text.to_string(),
+                }
+            };
+            tape::describe(Some(&output), unmatched)
+        };
+        if stroke == 0 {
+            self.hub.push_late(description, unmatched);
+            return;
+        }
+        self.hub.set_keys(stroke, 0);
+        self.hub.push_stroke(stroke, description, unmatched);
+        let splits = self.display_splits(&[stroke], &[], &[]);
+        self.hub.set_splits(&[stroke], &splits);
+    }
+
+    /// An `overlay_control:NAME:PARAM` command from a board's stroke. The lookup is left out: it
+    /// reads strokes keymux translates, which the board's are not.
+    pub fn board_overlay_control(&mut self, command: &str) {
+        use super::overlay_control::{parse, Control, COMMAND};
+        let Some((name, param)) = command
+            .strip_prefix(COMMAND)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .and_then(|rest| rest.split_once(':'))
+        else {
+            return;
+        };
+        match parse(name, param) {
+            Some(Control::View(view)) => self.hub.control(view),
+            Some(Control::ClearTape) => self.hub.clear_tape(),
+            _ => {}
+        }
+    }
+
     /// `{PLOVER:set_config:'start_attached':True,...}`: the options of a session that keymux has.
     fn set_config(&mut self, args: &str) {
         let mut options = self.translator.options();

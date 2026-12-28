@@ -60,7 +60,7 @@ impl Board {
     fn new() -> Self {
         Self {
             answers: true,
-            caps: 0x7FF,
+            caps: 0xFFF,
             main_crc: 111,
             main_version: 1,
             main_loaded: true,
@@ -86,7 +86,12 @@ impl Board {
                     blob_id: 0,
                     dict_version: self.brain_version,
                     board_fw: "0.9.1".into(),
-                    brain_fw: "b1".into(),
+                    // As the board: the brain's version only while it is up
+                    brain_fw: if self.caps & wire::caps::STENO_ON_BOARD != 0 {
+                        "b1".into()
+                    } else {
+                        String::new()
+                    },
                 }
                 .encode()];
             }
@@ -350,6 +355,9 @@ struct Seen {
     not_a_board: usize,
     strokes: Vec<u32>,
     game_left: Vec<bool>,
+    echoes: Vec<wire::Echo>,
+    steno_shown: Vec<bool>,
+    commands: Vec<String>,
 }
 
 struct FakeHooks(Arc<Mutex<Seen>>);
@@ -366,6 +374,15 @@ impl Hooks for FakeHooks {
     }
     fn stroke(&mut self, stroke: wire::Stroke) {
         crate::lock(&self.0).strokes.push(stroke.bits);
+    }
+    fn echo(&mut self, echo: wire::Echo) {
+        crate::lock(&self.0).echoes.push(echo);
+    }
+    fn steno_shown(&mut self, on: bool) {
+        crate::lock(&self.0).steno_shown.push(on);
+    }
+    fn command(&mut self, text: &str) {
+        crate::lock(&self.0).commands.push(text.into());
     }
 }
 
@@ -467,6 +484,8 @@ fn rig(name: &str, state: Option<&State>, push_polls: usize) -> Rig {
         probe: Duration::from_millis(100),
         status: Duration::from_secs(60),
         retry: Duration::from_secs(60),
+        caps: Duration::from_millis(100),
+        caps_waiting: Duration::from_millis(40),
     };
     let (chains, feed) = mpsc::channel();
     chains.send(chain(&dir)).unwrap();
@@ -950,4 +969,73 @@ fn game_mode_is_applied_again_after_a_reconnect() {
     rig.until("gaming again", |r| slot(r) == 0);
     rig.control.send(Control::GameMode(Play::Off)).unwrap();
     rig.until("typing again", |r| slot(r) == 1);
+}
+
+/// The brain is up seconds after the board: keymux's first hello finds no steno on the board,
+/// and it must not stay that way, in either direction.
+#[test]
+fn the_caps_follow_the_brain_coming_up_and_resetting() {
+    use wire::caps;
+    let down = 0x7FF & !(caps::STENO_ON_BOARD | caps::DICT_OVERLAY | caps::SOLVER_OFFLOAD);
+    let mut rig = rig("lykboard-brain-late", None, 0);
+    crate::lock(&rig.board).caps = down;
+    rig.until("connected", |r| crate::lock(&r.status).connected);
+    let agreed = |r: &Rig| crate::lock(&r.status).agreed;
+    assert_eq!(agreed(&rig) & caps::STENO_ON_BOARD, 0);
+    // A handed-off stroke reaches the typer meanwhile
+    let stroke = wire::Stroke {
+        bits: bits("KAT")[0],
+        repeat: 0,
+        board_ms: 1,
+    };
+    crate::lock(&rig.inbox).push_back(stroke.encode());
+    rig.until("the stroke", |r| !crate::lock(&r.seen).strokes.is_empty());
+    crate::lock(&rig.board).caps = 0x7FF;
+    rig.until("steno on the board", |r| {
+        agreed(r) & caps::STENO_ON_BOARD != 0
+    });
+    assert_eq!(crate::lock(&rig.status).brain_fw, "b1");
+    assert_ne!(agreed(&rig) & caps::DICT_OVERLAY, 0);
+    rig.until("the dictionary synced", |r| {
+        crate::lock(&r.status).dictionary == "in sync"
+    });
+    // The brain resets under a running session, and comes back
+    crate::lock(&rig.board).caps = down;
+    rig.until("the brain gone", |r| agreed(r) & caps::STENO_ON_BOARD == 0);
+    assert_eq!(crate::lock(&rig.status).brain_fw, "");
+    crate::lock(&rig.board).caps = 0x7FF;
+    rig.until("the brain back", |r| agreed(r) & caps::STENO_ON_BOARD != 0);
+    assert_eq!(crate::lock(&rig.seen).backed_off.len(), 1, "one session");
+}
+
+#[test]
+fn the_boards_strokes_and_steno_profile_reach_the_overlay_hooks() {
+    let mut rig = rig("lykboard-echo", None, 0);
+    rig.until("connected", |r| crate::lock(&r.status).connected);
+    crate::lock(&rig.board).slot = wire::slot::STENO;
+    rig.until("the layer shown", |r| {
+        crate::lock(&r.seen).steno_shown == [true]
+    });
+    let echo = wire::Echo {
+        more: false,
+        combo: false,
+        bits: bits("KAT")[0],
+        backspaces: 4,
+        text: " cat".into(),
+    };
+    crate::lock(&rig.inbox).push_back(echo.encode());
+    rig.until("the echo", |r| {
+        crate::lock(&r.seen).echoes == [echo.clone()]
+    });
+    let text = b"overlay_control:tape:clear";
+    let mut command = [0u8; wire::REPORT_LEN];
+    command[0] = cmd::STENO_COMMAND;
+    command[3] = text.len() as u8;
+    command[4..4 + text.len()].copy_from_slice(text);
+    crate::lock(&rig.inbox).push_back(command);
+    rig.until("the command", |r| !crate::lock(&r.seen).commands.is_empty());
+    crate::lock(&rig.board).slot = wire::slot::TYPING;
+    rig.until("the layer gone", |r| {
+        crate::lock(&r.seen).steno_shown == [true, false]
+    });
 }

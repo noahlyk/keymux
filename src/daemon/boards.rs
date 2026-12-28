@@ -166,6 +166,7 @@ impl Boards {
                 uid: owner.uid,
                 typer: None,
                 typer_failed: false,
+                echo: wire::Echo::default(),
             };
             let session = Session::new(
                 port,
@@ -549,6 +550,30 @@ struct DaemonHooks {
     uid: u32,
     typer: Option<StrokeTyper>,
     typer_failed: bool,
+    /// Pieces of a stroke's echo until the last one is in
+    echo: wire::Echo,
+}
+
+impl DaemonHooks {
+    /// The typer of the user's steno layer, made on first use: handed-off strokes are typed
+    /// through it, and the board's strokes are shown on the overlay through its layer.
+    fn typer(&mut self) -> Option<&mut StrokeTyper> {
+        if self.typer.is_none() && !self.typer_failed {
+            match StrokeTyper::new(
+                &self.config,
+                &self.config_path,
+                self.uid,
+                "lykboard strokes",
+            ) {
+                Ok(typer) => self.typer = Some(typer),
+                Err(e) => {
+                    self.typer_failed = true;
+                    warn!("lykboard: cannot type or show its strokes: {e:#}");
+                }
+            }
+        }
+        self.typer.as_mut()
+    }
 }
 
 impl Hooks for DaemonHooks {
@@ -557,6 +582,8 @@ impl Hooks for DaemonHooks {
             usb_device: self.usb_device.clone(),
             serial: serial.to_string(),
         });
+        // Ready before the board's first stroke: the dictionaries load now, not under it
+        let _ = self.typer();
     }
 
     fn game_left(&mut self, left: bool) {
@@ -570,24 +597,35 @@ impl Hooks for DaemonHooks {
     }
 
     fn stroke(&mut self, stroke: wire::Stroke) {
-        if self.typer.is_none() && !self.typer_failed {
-            match StrokeTyper::new(
-                &self.config,
-                &self.config_path,
-                self.uid,
-                "lykboard strokes",
-            ) {
-                Ok(typer) => self.typer = Some(typer),
-                Err(e) => {
-                    self.typer_failed = true;
-                    warn!("lykboard: cannot type its handed-off strokes: {e:#}");
-                }
-            }
-        }
-        if let Some(typer) = &mut self.typer {
+        if let Some(typer) = self.typer() {
             if let Err(e) = typer.strike(stroke.bits) {
                 warn!("lykboard: typing a handed-off stroke failed: {e}");
             }
+        }
+    }
+
+    fn echo(&mut self, piece: wire::Echo) {
+        self.echo.bits = piece.bits;
+        self.echo.combo = piece.combo;
+        self.echo.backspaces = self.echo.backspaces.saturating_add(piece.backspaces);
+        self.echo.text.push_str(&piece.text);
+        if !piece.more {
+            let echo = std::mem::take(&mut self.echo);
+            if let Some(typer) = self.typer() {
+                typer.machine().show_board_stroke(&echo);
+            }
+        }
+    }
+
+    fn steno_shown(&mut self, on: bool) {
+        if let Some(typer) = self.typer() {
+            typer.machine().show_layer(on);
+        }
+    }
+
+    fn command(&mut self, text: &str) {
+        if let Some(typer) = self.typer() {
+            typer.machine().board_command(text);
         }
     }
 

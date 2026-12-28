@@ -40,6 +40,8 @@ pub mod cmd {
     pub const DICT_CLEAR: u8 = 0x8C;
     pub const SETTINGS_FINGERPRINT: u8 = 0x8D;
     pub const STROKE: u8 = 0x8E;
+    /// What a stroke the board's brain translated typed, unasked ([`super::Echo`]).
+    pub const STROKE_ECHO: u8 = 0x8F;
 }
 
 /// Status bytes of the board's answers.
@@ -88,14 +90,16 @@ pub mod caps {
     pub const STROKE_HANDOFF: u32 = 1 << 9;
     /// The board answers the settings fingerprint (`0x8D`).
     pub const SETTINGS_SYNC: u32 = 1 << 10;
+    /// The board reports what each stroke typed (`0x8F`), for keymux's overlay.
+    pub const STROKE_ECHO: u32 = 1 << 11;
 
     /// What keymux implements: it backs off the board's keyboard (steno on the board, the
     /// board's keymap), keeps its dictionary and settings in step, and types handed-off strokes.
     pub const KEYMUX: u32 =
-        STENO_ON_BOARD | DICT_OVERLAY | BOARD_KEYMAP | STROKE_HANDOFF | SETTINGS_SYNC;
+        STENO_ON_BOARD | DICT_OVERLAY | BOARD_KEYMAP | STROKE_HANDOFF | SETTINGS_SYNC | STROKE_ECHO;
 
     /// The names of the bits, bit 0 first.
-    pub const NAMES: [&str; 11] = [
+    pub const NAMES: [&str; 12] = [
         "cmd-keys",
         "profile-events",
         "unicode",
@@ -107,6 +111,7 @@ pub mod caps {
         "board-keymap",
         "stroke-handoff",
         "settings-sync",
+        "stroke-echo",
     ];
 
     /// The names of the bits set in `bits`, comma separated.
@@ -138,6 +143,7 @@ pub const fn is_unasked(report: &Report) -> bool {
                 | cmd::SOLVER_OFFLOAD
                 | cmd::STENO_COMMAND
                 | cmd::STROKE
+                | cmd::STROKE_ECHO
     )
 }
 
@@ -247,6 +253,7 @@ impl Hello {
 pub mod slot {
     pub const GAMING: u8 = 0;
     pub const TYPING: u8 = 1;
+    pub const STENO: u8 = 2;
 }
 
 /// `0x41 ActivateProfile`: `[1]` slot, `[2]` 1 = caused by a window or focus change on the host
@@ -832,6 +839,47 @@ impl Stroke {
     }
 }
 
+/// What a stroke typed on the board (`0x8F`, unasked, display only).
+///
+/// `[1]` bit 0 more pieces
+/// follow, bit 1 the text is a key combination `[2..6]` stroke bits (0: not known) `[6..8]`
+/// backspaces `[8]` length `[9..]` UTF-8.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Echo {
+    pub more: bool,
+    pub combo: bool,
+    pub bits: u32,
+    pub backspaces: u16,
+    pub text: String,
+}
+
+impl Echo {
+    #[must_use]
+    pub fn decode(r: &Report) -> Option<Self> {
+        let n = usize::from(r[8]);
+        (r[0] == cmd::STROKE_ECHO && n <= REPORT_LEN - 9).then(|| Self {
+            more: r[1] & 1 != 0,
+            combo: r[1] & 2 != 0,
+            bits: u32_at(r, 2),
+            backspaces: u16_at(r, 6),
+            text: String::from_utf8_lossy(&r[9..9 + n]).into_owned(),
+        })
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> Report {
+        let mut r = [0u8; REPORT_LEN];
+        r[0] = cmd::STROKE_ECHO;
+        r[1] = u8::from(self.more) | u8::from(self.combo) << 1;
+        put_u32(&mut r, 2, self.bits);
+        r[6..8].copy_from_slice(&self.backspaces.to_le_bytes());
+        let n = self.text.len().min(REPORT_LEN - 9);
+        r[8] = n as u8;
+        r[9..9 + n].copy_from_slice(&self.text.as_bytes()[..n]);
+        r
+    }
+}
+
 /// An engine command the board's text made (`0x86`, unasked): `[1]` more pieces follow `[2]`
 /// kind (0 engine) `[3]` length `[4..]` UTF-8.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -914,8 +962,8 @@ mod tests {
         let r = hello.encode();
         assert_eq!(r[0], 0x80);
         assert_eq!(r[1], 3);
-        // Bits 3, 7, 8, 9 and 10
-        assert_eq!(&r[2..6], &[0x88, 0x07, 0, 0]);
+        // Bits 3, 7, 8, 9, 10 and 11
+        assert_eq!(&r[2..6], &[0x88, 0x0F, 0, 0]);
         assert_eq!(r[18] as usize, "1.27.0+3.gabc".len());
         assert_eq!(&r[19..19 + 13], b"1.27.0+3.gabc");
         assert_eq!(r[41], 0);
@@ -1129,7 +1177,7 @@ mod tests {
     fn caps_are_named() {
         assert_eq!(
             caps::describe(caps::KEYMUX),
-            "steno-on-board, dict-overlay, board-keymap, stroke-handoff, settings-sync"
+            "steno-on-board, dict-overlay, board-keymap, stroke-handoff, settings-sync, stroke-echo"
         );
         assert_eq!(caps::describe(0), "none");
     }

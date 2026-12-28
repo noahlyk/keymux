@@ -162,6 +162,27 @@ impl Machine {
 }
 
 impl Machine {
+    /// What a lykboard's brain typed for a stroke, on the overlay as this layer's own strokes
+    /// are. Nothing is typed or translated, and the engine's history is left alone.
+    pub fn show_board_stroke(&mut self, echo: &crate::lykboard::wire::Echo) {
+        self.show_layer(true);
+        self.engine
+            .show_board_stroke(echo.bits, echo.backspaces, &echo.text, echo.combo);
+    }
+
+    /// The board went into its steno profile, or left it.
+    pub fn show_layer(&mut self, on: bool) {
+        self.hub.set_layer(on.then_some(self.layer.as_str()));
+        if on {
+            self.hub.set_notation(self.engine.notation_source());
+        }
+    }
+
+    /// An engine command the board's text made: the overlay's own are run here.
+    pub fn board_command(&mut self, text: &str) {
+        self.engine.board_overlay_control(text);
+    }
+
     /// One whole stroke, `bits` in the layer's stroke bits (a lykboard hands its strokes over
     /// whole): its keys go down and come up. What to type.
     pub fn strike(&mut self, bits: u32, now: Instant) -> ProcessResult {
@@ -204,6 +225,11 @@ impl StrokeTyper {
             helper: crate::unicode::UserHelper(user_id),
             mode: config.unicode_output,
         })
+    }
+
+    /// The machine behind the typer, for what only shows.
+    pub const fn machine(&mut self) -> &mut Machine {
+        &mut self.machine
     }
 
     /// Translate and type one stroke.
@@ -432,6 +458,41 @@ mod tests {
             ProcessResult::TypeString(text) => Some(text),
             _ => None,
         }
+    }
+
+    #[test]
+    fn what_a_boards_stroke_typed_shows_on_the_overlay_and_types_nothing() {
+        use crate::lykboard::wire::Echo;
+        let mut machine = machine(r#"{"KAT": "cat"}"#);
+        let hub: &'static OverlayHub = Box::leak(Box::default());
+        machine.set_hub(hub);
+        let layout = Layout::plover();
+        let kat = layout.parse_stroke("KAT").unwrap();
+        let undo = layout.parse_stroke("*").unwrap();
+        let echo = |bits, backspaces, text: &str| Echo {
+            bits,
+            backspaces,
+            text: text.into(),
+            ..Echo::default()
+        };
+        machine.show_board_stroke(&echo(kat, 0, " cat"));
+        let shown = hub.snapshot();
+        assert_eq!(shown.tape.back().unwrap().stroke, kat);
+        assert_eq!(shown.tape.back().unwrap().text, "\" cat\"");
+        assert!(!shown.tape.back().unwrap().unmatched);
+        machine.show_board_stroke(&echo(undo, 4, ""));
+        let shown = hub.snapshot();
+        assert_eq!(shown.tape.len(), 2);
+        assert_eq!(shown.tape.back().unwrap().text, "-4 \"\"");
+        // The undone characters are greyed on the first line
+        assert_eq!(shown.tape.front().unwrap().gone, [[0, 4]]);
+        // A stroke the brain had no translation for is typed as itself
+        let miss = layout.parse_stroke("TKOG").unwrap();
+        let raw = format!("{} ", layout.render_raw_stroke(miss));
+        machine.show_board_stroke(&echo(miss, 0, &raw));
+        assert!(hub.snapshot().tape.back().unwrap().unmatched);
+        machine.board_command("overlay_control:tape:clear");
+        assert!(hub.snapshot().tape.is_empty());
     }
 
     #[test]
