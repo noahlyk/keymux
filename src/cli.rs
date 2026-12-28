@@ -239,6 +239,13 @@ pub enum Commands {
     /// moment what it became was sent
     Latency,
 
+    /// The lykboard: is it connected and backed off, are its settings and dictionary in step
+    /// with this config (no action: the status)
+    Board {
+        #[command(subcommand)]
+        action: Option<BoardAction>,
+    },
+
     /// Reload configuration from disk
     Reload,
 
@@ -471,4 +478,29 @@ pub fn print_help() {
         "Enable all keyboards".dimmed()
     );
     println!();
+}
+
+/// `keymux board` actions.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum BoardAction {
+    /// Each board: connected, caps agreed, settings and dictionary in sync, last sync
+    Status,
+    /// Sync every connected board now (settings and dictionary)
+    Sync {
+        /// Now, not at the next check (the only way there is; kept for clarity)
+        #[arg(long)]
+        now: bool,
+    },
+    /// Grab a board again as any keyboard (until it answers keymux's hello again)
+    Forget {
+        /// Its USB serial, as `keymux board` shows it
+        serial: String,
+    },
+    /// Print a `lykboard:` block for config.ron made from the board's own settings dump
+    /// (`lykboard-calib config dump FILE`): calibration left out, and the timings keymux
+    /// already has taken out so they follow keymux
+    Block {
+        /// The dump
+        dump: std::path::PathBuf,
+    },
 }

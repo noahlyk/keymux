@@ -1,0 +1,582 @@
+//! The daemon's lykboards: one session thread per board connected (see [`crate::lykboard`]),
+//! and the back-off the keyboard sync asks about.
+//!
+//! A board is served for the first active user with a config (lowest uid), as Plover HID
+//! machines are. Its keyboard is left alone (never grabbed) while its serial is backed off (it
+//! answered a hello, now or ever, by any active user's state) or while its first hello is still
+//! out; a device that does not answer is then grabbed as any keyboard.
+
+use crate::config::Config;
+use crate::event_processor::machine::StrokeTyper;
+use crate::lykboard::find::BoardNode;
+use crate::lykboard::session::{Control, DictSource, Hooks, Inputs, Session, Setup, Status};
+use crate::lykboard::state::{self, State};
+use crate::lykboard::tools::{self, RunAs};
+use crate::lykboard::{self as board, link::Hidraw, wire, ToolJobs};
+use crossbeam_channel::Sender;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use tracing::{info, warn};
+
+/// What a session tells the daemon.
+pub enum BoardEvent {
+    /// The board answered a hello: release its keyboard
+    BackedOff { usb_device: PathBuf, serial: String },
+    /// The device did not answer: it may be grabbed
+    NotABoard { usb_device: PathBuf },
+    /// A session's thread ended (unplugged)
+    Ended { node: PathBuf, run: u64 },
+}
+
+/// Who a board is served for.
+pub struct Owner {
+    pub uid: u32,
+    pub config: Config,
+    pub config_path: PathBuf,
+}
+
+struct Run {
+    id: u64,
+    uid: u32,
+    usb_device: PathBuf,
+    control: mpsc::Sender<Control>,
+    status: Arc<Mutex<Status>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+/// Every board being served.
+#[derive(Default)]
+pub struct Boards {
+    runs: HashMap<PathBuf, Run>,
+    /// Serials that answered a hello once, from the active users' state and the sessions
+    backed_off: HashSet<String>,
+    /// USB devices whose first hello is still out
+    probing: HashSet<PathBuf>,
+    /// USB devices that answered this time
+    answered: HashSet<PathBuf>,
+}
+
+impl Boards {
+    /// Read the backed-off serials of the users whose homes are `homes`.
+    pub fn load_backed_off(&mut self, homes: &[PathBuf]) {
+        for home in homes {
+            self.backed_off
+                .extend(State::load(&state::dir_for(home)).backed_off());
+        }
+    }
+
+    /// Whether the keyboard of the USB device `usb_device` (serial `serial`) is left alone.
+    #[must_use]
+    pub fn leaves_alone(&self, usb_device: &Path, serial: &str) -> bool {
+        self.backed_off.contains(serial)
+            || self.probing.contains(usb_device)
+            || self.answered.contains(usb_device)
+    }
+
+    /// Whether any board is known at all (so the keyboard sync need not look in sysfs).
+    #[must_use]
+    pub fn any(&self) -> bool {
+        !self.backed_off.is_empty() || !self.probing.is_empty() || !self.answered.is_empty()
+    }
+
+    /// Serve exactly the boards `found`, for `owner`. Sessions of boards gone, or of another
+    /// user, are stopped.
+    pub fn sync(
+        &mut self,
+        found: &[BoardNode],
+        owner: Option<&Owner>,
+        events: &Sender<BoardEvent>,
+        run_id: impl Fn() -> u64,
+    ) {
+        let stale: Vec<PathBuf> = self
+            .runs
+            .iter()
+            .filter(|(node, run)| {
+                !found.iter().any(|f| &f.node == *node) || owner.is_none_or(|o| o.uid != run.uid)
+            })
+            .map(|(node, _)| node.clone())
+            .collect();
+        for node in stale {
+            self.stop(&node);
+        }
+        self.probing
+            .retain(|usb| found.iter().any(|f| &f.usb_device == usb));
+        self.answered
+            .retain(|usb| found.iter().any(|f| &f.usb_device == usb));
+        let Some(owner) = owner else {
+            return;
+        };
+        for board_node in found {
+            if self.runs.contains_key(&board_node.node) {
+                continue;
+            }
+            let port = match Hidraw::open(&board_node.node) {
+                Ok(port) => port,
+                Err(e) => {
+                    warn!(
+                        "lykboard {}: cannot open it: {e}",
+                        board_node.node.display()
+                    );
+                    continue;
+                }
+            };
+            if !self.backed_off.contains(&board_node.serial) {
+                self.probing.insert(board_node.usb_device.clone());
+            }
+            let home = crate::get_user_home_dir(owner.uid).unwrap_or_else(|_| PathBuf::from("/"));
+            let user = RunAs::owner_of(&home);
+            let (control, controlled) = mpsc::channel();
+            let status = Arc::new(Mutex::new(Status::default()));
+            let id = run_id();
+            let setup = Setup {
+                serial: board_node.serial.clone(),
+                node: board_node.node.clone(),
+                state_dir: state::dir_for(&home),
+                keymux_version: crate::running::VERSION.to_string(),
+            };
+            let tools_dir = tools_dir(&owner.config, &home);
+            let jobs = ToolJobs::find(user, tools_dir.as_deref(), &board_node.serial);
+            let hooks = DaemonHooks {
+                events: events.clone(),
+                usb_device: board_node.usb_device.clone(),
+                config: owner.config.clone(),
+                config_path: owner.config_path.clone(),
+                uid: owner.uid,
+                typer: None,
+                typer_failed: false,
+            };
+            let session = Session::new(
+                port,
+                setup,
+                Box::new(hooks),
+                Box::new(jobs),
+                controlled,
+                Arc::clone(&status),
+            );
+            let _ = control.send(Control::Inputs(Box::new(inputs_for(owner, &home))));
+            let node = board_node.node.clone();
+            let ended = events.clone();
+            info!(
+                "lykboard {} (serial {:?}): saying hello for user {}",
+                node.display(),
+                board_node.serial,
+                owner.uid
+            );
+            let thread = thread::Builder::new()
+                .name("lykboard".into())
+                .spawn(move || {
+                    session.run();
+                    let _ = ended.send(BoardEvent::Ended { node, run: id });
+                })
+                .ok();
+            self.runs.insert(
+                board_node.node.clone(),
+                Run {
+                    id,
+                    uid: owner.uid,
+                    usb_device: board_node.usb_device.clone(),
+                    control,
+                    status,
+                    thread,
+                },
+            );
+        }
+    }
+
+    /// The config of `owner` changed: what its boards sync now.
+    pub fn config_changed(&mut self, owner: &Owner) {
+        let home = crate::get_user_home_dir(owner.uid).unwrap_or_else(|_| PathBuf::from("/"));
+        let user = RunAs::owner_of(&home);
+        for run in self.runs.values().filter(|run| run.uid == owner.uid) {
+            let mut inputs = inputs_for(owner, &home);
+            let serial = crate::lock(&run.status).serial.clone();
+            inputs.jobs = Some(Box::new(ToolJobs::find(
+                user.clone(),
+                tools_dir(&owner.config, &home).as_deref(),
+                &serial,
+            )));
+            let _ = run.control.send(Control::Inputs(Box::new(inputs)));
+        }
+    }
+
+    /// A session told the daemon something. Whether the keyboards need a resync.
+    pub fn event(&mut self, event: BoardEvent) -> bool {
+        match event {
+            BoardEvent::BackedOff { usb_device, serial } => {
+                self.probing.remove(&usb_device);
+                self.answered.insert(usb_device);
+                self.backed_off.insert(serial);
+                true
+            }
+            BoardEvent::NotABoard { usb_device } => self.probing.remove(&usb_device),
+            BoardEvent::Ended { node, run } => {
+                if self.runs.get(&node).is_some_and(|r| r.id == run) {
+                    if let Some(mut ended) = self.runs.remove(&node) {
+                        self.answered.remove(&ended.usb_device);
+                        if let Some(thread) = ended.thread.take() {
+                            let _ = thread.join();
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn stop(&mut self, node: &Path) {
+        if let Some(mut run) = self.runs.remove(node) {
+            let _ = run.control.send(Control::Shutdown);
+            if let Some(thread) = run.thread.take() {
+                if thread.join().is_err() {
+                    warn!("lykboard thread panicked: {}", node.display());
+                }
+            }
+            self.answered.remove(&run.usb_device);
+            info!("Stopped lykboard session {}", node.display());
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        let nodes: Vec<PathBuf> = self.runs.keys().cloned().collect();
+        for node in nodes {
+            self.stop(&node);
+        }
+    }
+
+    /// `keymux board sync --now`.
+    pub fn sync_now(&self) -> usize {
+        for run in self.runs.values() {
+            let _ = run.control.send(Control::SyncNow);
+        }
+        self.runs.len()
+    }
+
+    /// `keymux board forget SERIAL`: the board is grabbed again as any keyboard (until it
+    /// answers a hello again, which a connected one does at once). Whether it was known.
+    pub fn forget(&mut self, serial: &str, homes: &[PathBuf]) -> bool {
+        let mut known = self.backed_off.remove(serial);
+        for home in homes {
+            let dir = state::dir_for(home);
+            let mut state = State::load(&dir);
+            if let Some(board) = state.boards.get_mut(serial) {
+                board.backed_off = false;
+                known = true;
+                let _ = state.save(&dir);
+            }
+        }
+        known
+    }
+
+    /// What `keymux board` prints.
+    #[must_use]
+    pub fn report(&self, homes: &[PathBuf]) -> String {
+        let mut out = String::new();
+        let mut shown = HashSet::new();
+        let mut runs: Vec<&Run> = self.runs.values().collect();
+        runs.sort_by_key(|run| crate::lock(&run.status).node.clone());
+        for run in runs {
+            let status = crate::lock(&run.status).clone();
+            shown.insert(status.serial.clone());
+            out.push_str(&render(&status));
+        }
+        for home in homes {
+            for (serial, board) in State::load(&state::dir_for(home)).boards {
+                if shown.insert(serial.clone()) && board.backed_off {
+                    out.push_str(&format!(
+                        "lykboard {serial:?}: not connected; backed off (answered hello {}); `keymux board forget {serial}` undoes it\n",
+                        when(board.last_hello)
+                    ));
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push_str("No lykboard connected or known.\n");
+        }
+        out
+    }
+}
+
+/// The block's `keymux.tools` folder.
+fn tools_dir(config: &Config, home: &Path) -> Option<PathBuf> {
+    config
+        .lykboard
+        .as_ref()
+        .and_then(|block| block.options.tools.as_deref())
+        .map(|raw| tools::expand_home(raw, home))
+}
+
+fn when(unix: u64) -> String {
+    if unix == 0 {
+        "never".to_string()
+    } else {
+        let ago = state::now_unix().saturating_sub(unix);
+        match ago {
+            0..=119 => format!("{ago} s ago"),
+            120..=7199 => format!("{} min ago", ago / 60),
+            _ => format!("{} h ago", ago / 3600),
+        }
+    }
+}
+
+/// One board's status as text.
+#[must_use]
+pub fn render(status: &Status) -> String {
+    let mut out = format!(
+        "lykboard {:?} ({}): {}\n",
+        status.serial,
+        status.node,
+        if status.connected {
+            "connected, keyboard backed off"
+        } else {
+            "not answering (backed off)"
+        }
+    );
+    out.push_str(&format!(
+        "  firmware: board {}, brain {}\n",
+        if status.board_fw.is_empty() {
+            "?"
+        } else {
+            &status.board_fw
+        },
+        if status.brain_fw.is_empty() {
+            "-"
+        } else {
+            &status.brain_fw
+        }
+    ));
+    out.push_str(&format!(
+        "  caps agreed: {}\n",
+        wire::caps::describe(status.agreed)
+    ));
+    out.push_str(&format!(
+        "  settings: {} (last synced {})\n",
+        if status.settings.is_empty() {
+            "-"
+        } else {
+            &status.settings
+        },
+        when(status.settings_synced)
+    ));
+    out.push_str(&format!(
+        "  dictionary: {} (last synced {})\n",
+        if status.dictionary.is_empty() {
+            "-"
+        } else {
+            &status.dictionary
+        },
+        when(status.dict_synced)
+    ));
+    if let Some(base) = status.base {
+        out.push_str(&format!(
+            "  dictionary base: version {}, crc {:08x}, {} bytes; overlay seq {}, {} entries\n",
+            base.version, base.crc, base.length, status.overlay_seq, status.overlay_entries
+        ));
+    }
+    if status.strokes_handed_off > 0 {
+        out.push_str(&format!(
+            "  strokes typed by keymux during full pushes: {}\n",
+            status.strokes_handed_off
+        ));
+    }
+    out
+}
+
+/// What a board syncs for `owner`: the settings text, the dictionaries.
+fn inputs_for(owner: &Owner, home: &Path) -> Inputs {
+    let config = &owner.config;
+    let block = config.lykboard.as_ref();
+    let settings = block
+        .filter(|block| block.options.settings)
+        .map(|block| block.board_text(config));
+    let dict = if block.is_none_or(|block| block.options.dictionary) {
+        dict_source(config, &owner.config_path, home)
+    } else {
+        None
+    };
+    Inputs {
+        settings,
+        dict,
+        jobs: None,
+    }
+}
+
+/// The steno layer's dictionaries (the one Plover HID strokes go to), and a live copy of them.
+fn dict_source(
+    config: &Config,
+    config_path: &Path,
+    home: &Path,
+) -> Option<(DictSource, mpsc::Receiver<Arc<crate::steno::plugin::Chain>>)> {
+    let (_, _, steno) = config.plover_hid_layer()?;
+    let Some(pack_layout) = board::pack_layout(&steno.extra_keys) else {
+        warn!(
+            "lykboard: the steno layer's extra keys {:?} are neither Plover's nor lyk's: the board's dictionary is not synced",
+            steno.extra_keys
+        );
+        return None;
+    };
+    let layout =
+        crate::steno::layout::Layout::plover_with_joins(&steno.extra_keys, &steno.join_keys)
+            .ok()?;
+    let config_dir = config_path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let roots: Vec<PathBuf> = if steno.dictionaries.is_empty() {
+        crate::steno::setup::default_dictionaries(&config_dir)
+    } else {
+        steno
+            .dictionaries
+            .iter()
+            .map(|raw| crate::steno::engine::resolve_dictionary_path(raw, &config_dir, Some(home)))
+            .collect()
+    };
+    let cache_dir = crate::steno::setup::cache_dir(&config_dir);
+    let trust = crate::steno::run_control::Trust::of_config(config, &config_dir);
+    let feed =
+        crate::steno::live::subscribe_trusting(roots.clone(), cache_dir, layout.clone(), trust);
+    Some((
+        DictSource {
+            roots,
+            layout,
+            pack_layout,
+            options: (
+                steno.spaces_after,
+                steno.start_attached,
+                steno.start_capitalized,
+            ),
+        },
+        feed,
+    ))
+}
+
+/// What a session asks of the daemon.
+struct DaemonHooks {
+    events: Sender<BoardEvent>,
+    usb_device: PathBuf,
+    config: Config,
+    config_path: PathBuf,
+    uid: u32,
+    typer: Option<StrokeTyper>,
+    typer_failed: bool,
+}
+
+impl Hooks for DaemonHooks {
+    fn backed_off(&mut self, serial: &str) {
+        let _ = self.events.send(BoardEvent::BackedOff {
+            usb_device: self.usb_device.clone(),
+            serial: serial.to_string(),
+        });
+    }
+
+    fn not_a_board(&mut self) {
+        let _ = self.events.send(BoardEvent::NotABoard {
+            usb_device: self.usb_device.clone(),
+        });
+    }
+
+    fn stroke(&mut self, stroke: wire::Stroke) {
+        if self.typer.is_none() && !self.typer_failed {
+            match StrokeTyper::new(
+                &self.config,
+                &self.config_path,
+                self.uid,
+                "lykboard strokes",
+            ) {
+                Ok(typer) => self.typer = Some(typer),
+                Err(e) => {
+                    self.typer_failed = true;
+                    warn!("lykboard: cannot type its handed-off strokes: {e:#}");
+                }
+            }
+        }
+        if let Some(typer) = &mut self.typer {
+            if let Err(e) = typer.strike(stroke.bits) {
+                warn!("lykboard: typing a handed-off stroke failed: {e}");
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Some(typer) = &mut self.typer {
+            let _ = typer.tick();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_board_is_left_alone_while_its_hello_is_out_and_once_it_answered() {
+        let mut boards = Boards::default();
+        let usb = PathBuf::from("/sys/devices/usb3/3-4");
+        assert!(!boards.any());
+        assert!(!boards.leaves_alone(&usb, "0.9.1"));
+        boards.probing.insert(usb.clone());
+        assert!(boards.leaves_alone(&usb, "0.9.1"));
+        // No answer: grabbed as any keyboard
+        assert!(boards.event(BoardEvent::NotABoard {
+            usb_device: usb.clone()
+        }));
+        assert!(!boards.leaves_alone(&usb, "0.9.1"));
+        // An answer: backed off by serial, on any port, for good
+        assert!(boards.event(BoardEvent::BackedOff {
+            usb_device: usb,
+            serial: "0.9.1".into()
+        }));
+        assert!(boards.leaves_alone(Path::new("/sys/devices/usb1/1-1"), "0.9.1"));
+        assert!(!boards.leaves_alone(Path::new("/sys/devices/usb1/1-1"), "other"));
+    }
+
+    #[test]
+    fn forgetting_a_board_clears_it_in_every_users_state() {
+        let dir = crate::test_dir::TestDir::new("keymux-boards-forget");
+        let home = dir.to_path_buf();
+        let state_dir = home.join(".local/state/keymux/lykboard");
+        let mut known = State::default();
+        known.boards.insert(
+            "0.9.1".into(),
+            state::BoardState {
+                backed_off: true,
+                ..state::BoardState::default()
+            },
+        );
+        known.save(&state_dir).unwrap();
+        let mut boards = Boards::default();
+        boards.load_backed_off(std::slice::from_ref(&home));
+        assert!(boards.leaves_alone(Path::new("/x"), "0.9.1"));
+        assert!(boards
+            .report(std::slice::from_ref(&home))
+            .contains("backed off"));
+        assert!(boards.forget("0.9.1", std::slice::from_ref(&home)));
+        assert!(!boards.leaves_alone(Path::new("/x"), "0.9.1"));
+        assert!(!State::load(&state_dir).boards["0.9.1"].backed_off);
+        assert!(!boards.forget("nope", &[home]));
+    }
+
+    #[test]
+    fn a_status_reads_as_text() {
+        let text = render(&Status {
+            serial: "0.9.1".into(),
+            node: "/dev/hidraw4".into(),
+            connected: true,
+            agreed: wire::caps::KEYMUX,
+            settings: "in sync".into(),
+            dictionary: "in sync".into(),
+            base: Some(state::Base {
+                crc: 0xABCD,
+                version: 7,
+                length: 9,
+            }),
+            overlay_seq: 12,
+            ..Status::default()
+        });
+        assert!(text.contains("connected, keyboard backed off"));
+        assert!(text.contains("settings: in sync"));
+        assert!(text.contains("overlay seq 12"));
+        assert!(text.contains("caps agreed: steno-on-board"));
+    }
+}

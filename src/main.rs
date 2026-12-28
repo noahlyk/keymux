@@ -186,6 +186,9 @@ fn main() -> Result<()> {
                 Err(e) => anyhow::bail!("the daemon did not answer ({e}); is keymux running?"),
             }
         }
+        Some(cli::Commands::Board { action }) => {
+            run_board(action.as_ref())?;
+        }
         Some(cli::Commands::Reload) => {
             run_reload()?;
         }
@@ -596,4 +599,37 @@ set -e COMPLETE
 fn session_home() -> Option<std::path::PathBuf> {
     let (uid, _) = keymux::get_actual_user_uid();
     keymux::get_user_home_dir(uid).ok()
+}
+
+/// `keymux board`: ask the daemon, or make a block from a dump.
+fn run_board(action: Option<&cli::BoardAction>) -> anyhow::Result<()> {
+    use keymux::ipc::{BoardRequest, IpcRequest, IpcResponse};
+    let request = match action {
+        None | Some(cli::BoardAction::Status) => BoardRequest::Status,
+        Some(cli::BoardAction::Sync { .. }) => BoardRequest::SyncNow,
+        Some(cli::BoardAction::Forget { serial }) => BoardRequest::Forget(serial.clone()),
+        Some(cli::BoardAction::Block { dump }) => {
+            let text = std::fs::read_to_string(dump)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", dump.display()))?;
+            let config_path = keymux::config::Config::default_path()?;
+            let config = keymux::config::Config::load_or_hint(&config_path)?;
+            let block = keymux::lykboard::block::from_dump(&text, &config)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", dump.display()))?;
+            let indented: Vec<String> = block
+                .lines()
+                .map(|line| format!("    {line}").trim_end().to_string())
+                .collect();
+            println!("    lykboard: {},", indented.join("\n").trim_start());
+            return Ok(());
+        }
+    };
+    match keymux::ipc::send_request(&IpcRequest::Board(request)) {
+        Ok(IpcResponse::Text(text)) => print!("{text}"),
+        Ok(IpcResponse::Error(e)) => anyhow::bail!("{e}"),
+        Ok(other) => anyhow::bail!("unexpected answer: {other:?}"),
+        Err(e) => {
+            anyhow::bail!("the daemon did not answer ({e}); is keymux running (and new enough)?")
+        }
+    }
+    Ok(())
 }

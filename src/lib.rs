@@ -37,6 +37,7 @@ pub mod ipc;
 pub mod keyboard_id;
 pub mod keycode;
 pub mod latency;
+pub mod lykboard;
 pub mod niri;
 #[cfg(feature = "overlay")]
 pub mod overlay;

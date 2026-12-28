@@ -161,6 +161,72 @@ impl Machine {
     }
 }
 
+impl Machine {
+    /// One whole stroke, `bits` in the layer's stroke bits (a lykboard hands its strokes over
+    /// whole): its keys go down and come up. What to type.
+    pub fn strike(&mut self, bits: u32, now: Instant) -> ProcessResult {
+        if self.stopped() || bits == 0 {
+            return ProcessResult::None;
+        }
+        self.hub.set_layer(Some(&self.layer));
+        self.hub.set_notation(self.engine.notation_source());
+        let _ = self.engine.machine_keys(bits, now);
+        let output = self.engine.machine_keys(0, now);
+        self.take_leave_request();
+        steno_result(output)
+    }
+}
+
+/// Types strokes that come whole from somewhere else (a lykboard's handed-off strokes during a
+/// full dictionary push) through the user's steno layer, on a virtual keyboard of its own.
+pub struct StrokeTyper {
+    machine: Machine,
+    device: evdev::uinput::VirtualDevice,
+    pacer: Pacer,
+    helper: crate::unicode::UserHelper,
+    mode: crate::config::UnicodeOutput,
+}
+
+impl StrokeTyper {
+    /// The typer of user `user_id`'s steno layer (the one Plover HID strokes go to), its
+    /// virtual keyboard named `name`.
+    pub fn new(config: &Config, config_path: &Path, user_id: u32, name: &str) -> Result<Self> {
+        let machine = Machine::from_config(config, config_path, user_id)?;
+        let mut keys = AttributeSet::<Key>::new();
+        for key in KeyCode::ALL {
+            keys.insert(Key::new(key.code()));
+        }
+        let (device, budget) = super::build_virtual_device(&keys, name)?;
+        Ok(Self {
+            machine,
+            device,
+            pacer: Pacer::with_budget(budget),
+            helper: crate::unicode::UserHelper(user_id),
+            mode: config.unicode_output,
+        })
+    }
+
+    /// Translate and type one stroke.
+    pub fn strike(&mut self, bits: u32) -> io::Result<()> {
+        let result = self.machine.strike(bits, Instant::now());
+        let unicode = Unicode {
+            mode: self.mode,
+            helper: Some(&self.helper),
+        };
+        output::emit_result(&mut self.device, &mut self.pacer, unicode, result)
+    }
+
+    /// The engine's timed work (dictionaries that arrived, a plugin's late reading).
+    pub fn tick(&mut self) -> io::Result<()> {
+        let result = self.machine.tick(Instant::now());
+        let unicode = Unicode {
+            mode: self.mode,
+            helper: Some(&self.helper),
+        };
+        output::emit_result(&mut self.device, &mut self.pacer, unicode, result)
+    }
+}
+
 /// Run one machine until it is unplugged or the daemon says stop. `path` is its hidraw node,
 /// `name` the name it gives.
 pub fn run_machine(

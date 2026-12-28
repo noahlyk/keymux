@@ -1,0 +1,1369 @@
+//! One connected lykboard, on a thread of its own: the handshake, the back-off, the settings
+//! sync and the dictionary sync, in that order on every connect (`docs/board-sync.md`).
+//!
+//! The thread owns the board's vendor interface ([`Link`]) and runs one loop: it answers
+//! nothing and waits on nothing for long, so the heartbeat goes out every half second and a
+//! stroke the board hands over is typed as it comes, also while one of the board's tools runs
+//! (a settings apply, a full dictionary push). Each step:
+//!
+//! - **Hello** (`0x80`) until one is answered; then the board is backed off for good (the
+//!   daemon releases its keyboard). A heartbeat (`0x62`) unanswered for 3 s is a lapse: the
+//!   jobs stop, a hello goes out every 2 s, and the sync runs again when one is answered.
+//! - **Settings**: the `lykboard` block's text (shared fields filled in) against the pair
+//!   `{fingerprint, block hash}` of the last apply. Only a difference runs
+//!   `lykboard-calib config apply --save`; a change made on the board is dumped to the state
+//!   folder first.
+//! - **Dictionary**: board-origin overlay entries are pulled into `00-user.json`, then what
+//!   the overlay should hold is written to it, or a full push runs in the background when the
+//!   base is unknown or the difference too big.
+
+use super::block;
+use super::dictsync::{self, Want};
+use super::link::{Link, LinkError, Port};
+use super::state::{
+    self, Base, BoardState, DictState, OverlayEntry, SettingsPair, Snapshot, State,
+};
+use super::tools::Outcome;
+use super::userdict;
+use super::wire::{self, caps, status, Hello, Item, Op, Origin, Report};
+use crate::steno::dict::Dictionary;
+use crate::steno::layout::Layout;
+use crate::steno::plugin::Chain;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+/// The session's clock: how often each thing happens.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// How often the heartbeat goes out
+    pub beat: Duration,
+    /// A heartbeat unanswered this long is a lapse
+    pub lapse: Duration,
+    /// How often a hello goes out while the board is not answering
+    pub hello: Duration,
+    /// How long a first hello waits before the daemon is told the device is not a lykboard
+    pub probe: Duration,
+    /// How often the overlay is looked at for edits made on the board
+    pub status: Duration,
+    /// A failed tool run is tried again after this
+    pub retry: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            beat: Duration::from_millis(500),
+            lapse: Duration::from_secs(3),
+            hello: Duration::from_secs(2),
+            probe: Duration::from_millis(1500),
+            status: Duration::from_secs(10),
+            retry: Duration::from_secs(60),
+        }
+    }
+}
+
+/// How long an entry pulled into `00-user.json` stands in for the files read again with it.
+const PULLED_KEPT: Duration = Duration::from_secs(10);
+
+/// A tool run in the background.
+pub trait Job: Send {
+    /// `Some` once it has ended.
+    fn poll(&mut self) -> Option<Outcome>;
+    /// Stop it (the board went away).
+    fn kill(&mut self);
+}
+
+/// The board's tools, as the session uses them.
+pub trait Jobs: Send {
+    /// Whether `lykboard-calib` and `steno-dict-pack` are there.
+    fn have(&self) -> (bool, bool);
+    /// `lykboard-calib config apply FILE --save` of `text`.
+    fn apply_settings(&mut self, text: &str) -> std::io::Result<Box<dyn Job>>;
+    /// `lykboard-calib config dump FILE`.
+    fn dump_settings(&mut self, to: &Path) -> std::io::Result<Box<dyn Job>>;
+    /// `steno-dict-pack` of `source` with `version` into the file it returns.
+    fn pack(
+        &mut self,
+        source: &DictSource,
+        version: u32,
+    ) -> std::io::Result<(Box<dyn Job>, PathBuf)>;
+    /// `lykboard-calib dict push FILE --version N`.
+    fn push(&mut self, image: &Path, version: u32) -> std::io::Result<Box<dyn Job>>;
+}
+
+/// What the session does for keymux beyond the board.
+pub trait Hooks: Send {
+    /// The board answered its first hello: the daemon backs off its keyboard.
+    fn backed_off(&mut self, serial: &str);
+    /// The device did not answer a hello: the daemon may grab it as any keyboard.
+    fn not_a_board(&mut self);
+    /// A stroke the board handed over during a full push: translate and type it.
+    fn stroke(&mut self, stroke: wire::Stroke);
+    /// Time passed: a typer's timed work (a plugin's late reading).
+    fn tick(&mut self) {}
+    /// An engine command the board's text made (`{:run:NAME}`).
+    fn command(&mut self, _text: &str) {}
+}
+
+/// Where the steno dictionaries are, as the user's steno layer reads them.
+#[derive(Clone, Debug)]
+pub struct DictSource {
+    pub roots: Vec<PathBuf>,
+    pub layout: Layout,
+    /// `steno-dict-pack --layout`: `lyk` or `plover`
+    pub pack_layout: &'static str,
+    /// The layer's `spaces_after`, `start_attached`, `start_capitalized`
+    pub options: (bool, bool, bool),
+}
+
+/// What the session takes from the user's config.
+#[derive(Default)]
+pub struct Inputs {
+    /// The board's settings text (the `lykboard` block, shared fields filled in), or why it
+    /// cannot be made; `None` when there is no block or settings sync is off
+    pub settings: Option<Result<String, String>>,
+    /// The dictionaries, and the live copy of them; `None` when there is no steno layer or
+    /// dictionary sync is off
+    pub dict: Option<(DictSource, Receiver<Arc<Chain>>)>,
+    /// The board's tools, when where they are changed
+    pub jobs: Option<Box<dyn Jobs>>,
+}
+
+/// What the daemon tells a session.
+pub enum Control {
+    /// The config changed: what to sync now
+    Inputs(Box<Inputs>),
+    /// `keymux board sync --now`
+    SyncNow,
+    Shutdown,
+}
+
+/// A board's state as `keymux board` shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Status {
+    pub serial: String,
+    pub node: String,
+    pub connected: bool,
+    pub board_fw: String,
+    pub brain_fw: String,
+    pub agreed: u32,
+    pub settings: String,
+    pub settings_synced: u64,
+    pub dictionary: String,
+    pub base: Option<Base>,
+    pub overlay_seq: u32,
+    pub overlay_entries: usize,
+    pub dict_synced: u64,
+    pub strokes_handed_off: u64,
+}
+
+/// Unix time as the board's 32-bit field.
+fn now32() -> u32 {
+    u32::try_from(state::now_unix()).unwrap_or(u32::MAX)
+}
+
+/// Who a session is.
+pub struct Setup {
+    pub serial: String,
+    pub node: PathBuf,
+    pub state_dir: PathBuf,
+    pub keymux_version: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// No hello answered since the session started
+    Probing,
+    Up,
+    /// Answered once, not answering now
+    Lapsed,
+}
+
+enum SettingsRun {
+    Dumping(Box<dyn Job>, String),
+    Applying(Box<dyn Job>, String),
+}
+
+enum PushStage {
+    Packing(Box<dyn Job>),
+    /// The overlay's seq just before the push began
+    Pushing(Box<dyn Job>, u32),
+    /// Waiting for the brain to come back with the new version
+    Coming {
+        since: Instant,
+        asked: Option<Instant>,
+        seq_before: u32,
+    },
+}
+
+struct PushRun {
+    stage: PushStage,
+    image: PathBuf,
+    version: u32,
+    snapshot: Snapshot,
+}
+
+/// One board's session.
+pub struct Session<P: Port> {
+    link: Link<P>,
+    setup: Setup,
+    hooks: Box<dyn Hooks>,
+    jobs: Box<dyn Jobs>,
+    control: Receiver<Control>,
+    status: Arc<Mutex<Status>>,
+    state: State,
+    phase: Phase,
+    agreed: u32,
+    started: Instant,
+    told_not_board: bool,
+    last_hello: Option<Instant>,
+    last_beat: Instant,
+    beat_answered: Instant,
+    settings_text: Option<Result<String, String>>,
+    settings_dirty: bool,
+    settings_run: Option<SettingsRun>,
+    settings_retry: Option<Instant>,
+    source: Option<DictSource>,
+    dict_feed: Option<Receiver<Arc<Chain>>>,
+    dict: Option<Arc<Dictionary>>,
+    snapshot: Option<Snapshot>,
+    dict_dirty: bool,
+    next_status: Instant,
+    push: Option<PushRun>,
+    push_retry: Option<Instant>,
+    /// Entries pulled from the board into `00-user.json` that the dictionary keymux holds does
+    /// not have yet (until the files are read again)
+    pulled: BTreeMap<Vec<u32>, (Want, Instant)>,
+    /// Lines of a stroke command in pieces
+    command: String,
+    pub timing: Timing,
+}
+
+impl<P: Port> Session<P> {
+    pub fn new(
+        port: P,
+        setup: Setup,
+        hooks: Box<dyn Hooks>,
+        jobs: Box<dyn Jobs>,
+        control: Receiver<Control>,
+        status: Arc<Mutex<Status>>,
+    ) -> Self {
+        let state = State::load(&setup.state_dir);
+        let now = Instant::now();
+        {
+            let mut shown = crate::lock(&status);
+            shown.serial.clone_from(&setup.serial);
+            shown.node = setup.node.display().to_string();
+        }
+        Self {
+            link: Link::new(port),
+            setup,
+            hooks,
+            jobs,
+            control,
+            status,
+            state,
+            phase: Phase::Probing,
+            agreed: 0,
+            started: now,
+            told_not_board: false,
+            last_hello: None,
+            last_beat: now,
+            beat_answered: now,
+            settings_text: None,
+            settings_dirty: true,
+            settings_run: None,
+            settings_retry: None,
+            source: None,
+            dict_feed: None,
+            dict: None,
+            snapshot: None,
+            dict_dirty: true,
+            next_status: now,
+            push: None,
+            push_retry: None,
+            pulled: BTreeMap::new(),
+            command: String::new(),
+            timing: Timing::default(),
+        }
+    }
+
+    fn board(&mut self) -> &mut BoardState {
+        self.state
+            .boards
+            .entry(self.setup.serial.clone())
+            .or_default()
+    }
+
+    fn save(&self) {
+        if let Err(e) = self.state.save(&self.setup.state_dir) {
+            warn!("lykboard {}: cannot save its state: {e}", self.setup.serial);
+        }
+    }
+
+    fn show(&self, edit: impl FnOnce(&mut Status)) {
+        edit(&mut crate::lock(&self.status));
+    }
+
+    /// Run until the board is gone or the daemon says stop.
+    pub fn run(mut self) {
+        loop {
+            if !self.step(Duration::from_millis(20)) {
+                break;
+            }
+        }
+        self.stop_jobs();
+        self.show(|s| s.connected = false);
+    }
+
+    /// One round: control, the handshake, the jobs, what the board sent. False when the
+    /// session ends.
+    pub fn step(&mut self, wait: Duration) -> bool {
+        loop {
+            match self.control.try_recv() {
+                Ok(Control::Inputs(inputs)) => self.take_inputs(*inputs),
+                Ok(Control::SyncNow) => {
+                    self.settings_dirty = true;
+                    self.dict_dirty = true;
+                    self.settings_retry = None;
+                    self.push_retry = None;
+                }
+                Ok(Control::Shutdown) | Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        if let Some(feed) = &self.dict_feed {
+            let mut latest = None;
+            while let Ok(chain) = feed.try_recv() {
+                latest = Some(chain);
+            }
+            if let Some(chain) = latest {
+                let dict = chain.dictionary();
+                // A pulled entry counts until the files are read with it in (or for a while)
+                self.pulled.retain(|strokes, (want, at)| {
+                    at.elapsed() < PULLED_KEPT
+                        && match want {
+                            Want::Put(text) => dict.lookup(strokes) != Some(text.as_str()),
+                            Want::Delete => dict.lookup(strokes).is_some(),
+                        }
+                });
+                self.dict = Some(dict);
+                self.dict_dirty = true;
+            }
+        }
+        let result = match self.phase {
+            Phase::Probing | Phase::Lapsed => self.hello_if_due(),
+            Phase::Up => self.up(),
+        };
+        match result {
+            Ok(()) => {}
+            Err(LinkError::Io(e)) => {
+                info!("lykboard {} gone: {e}", self.setup.serial);
+                return false;
+            }
+            Err(e) => warn!("lykboard {}: {e}", self.setup.serial),
+        }
+        self.pump(wait).is_ok()
+    }
+
+    fn take_inputs(&mut self, inputs: Inputs) {
+        if let Some(jobs) = inputs.jobs {
+            self.jobs = jobs;
+        }
+        let changed = self.settings_text != inputs.settings;
+        self.settings_text = inputs.settings;
+        if changed {
+            self.settings_dirty = true;
+            self.settings_retry = None;
+        }
+        if let Some((source, feed)) = inputs.dict {
+            self.source = Some(source);
+            self.dict_feed = Some(feed);
+        } else {
+            self.source = None;
+            self.dict_feed = None;
+            self.dict = None;
+        }
+        self.dict_dirty = true;
+    }
+
+    /// Read what the board sent unasked for up to `wait`; heartbeat when due.
+    fn pump(&mut self, wait: Duration) -> Result<(), LinkError> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if self.phase == Phase::Up && self.last_beat.elapsed() >= self.timing.beat {
+                self.beat()?;
+            }
+            self.hooks.tick();
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.link.next_unasked(left.min(self.timing.beat))? {
+                Some(report) => self.unasked(&report),
+                None if left.is_zero() => return Ok(()),
+                None => {}
+            }
+            if Instant::now() >= deadline {
+                return Ok(());
+            }
+        }
+    }
+
+    fn unasked(&mut self, report: &Report) {
+        match report[0] {
+            wire::cmd::STROKE => {
+                if let Some(stroke) = wire::Stroke::decode(report) {
+                    self.hooks.stroke(stroke);
+                    self.show(|s| s.strokes_handed_off += 1);
+                }
+            }
+            wire::cmd::STENO_COMMAND => {
+                if let Some(piece) = wire::StenoCommand::decode(report) {
+                    self.command.push_str(&piece.text);
+                    if !piece.more {
+                        let text = std::mem::take(&mut self.command);
+                        if text.contains("add_translation") {
+                            // The add window saves to the files; look at the overlay soon after
+                            self.next_status = Instant::now() + Duration::from_secs(2);
+                        }
+                        self.hooks.command(&text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn beat(&mut self) -> Result<(), LinkError> {
+        self.last_beat = Instant::now();
+        match self
+            .link
+            .exchange(&wire::heartbeat(), Duration::from_millis(400))
+        {
+            Ok(answer) if wire::Heartbeat::decode(&answer).is_some() => {
+                self.beat_answered = Instant::now();
+            }
+            Ok(_) | Err(LinkError::Timeout | LinkError::Status(..)) => {}
+            Err(e) => return Err(e),
+        }
+        if self.beat_answered.elapsed() >= self.timing.lapse {
+            info!(
+                "lykboard {}: no heartbeat answer for {} s; it stays backed off, hello every {} s",
+                self.setup.serial,
+                self.timing.lapse.as_secs(),
+                self.timing.hello.as_secs()
+            );
+            self.phase = Phase::Lapsed;
+            self.stop_jobs();
+            self.show(|s| s.connected = false);
+        }
+        Ok(())
+    }
+
+    fn hello_if_due(&mut self) -> Result<(), LinkError> {
+        if self.phase == Phase::Probing
+            && !self.told_not_board
+            && self.started.elapsed() >= self.timing.probe
+            && !self.board().backed_off
+        {
+            self.told_not_board = true;
+            info!(
+                "{} (serial {:?}) did not answer the lykboard hello: treated as a plain keyboard",
+                self.setup.node.display(),
+                self.setup.serial
+            );
+            self.hooks.not_a_board();
+        }
+        if self
+            .last_hello
+            .is_some_and(|at| at.elapsed() < self.timing.hello)
+        {
+            return Ok(());
+        }
+        self.last_hello = Some(Instant::now());
+        let hello = Hello::keymux(&self.setup.keymux_version).encode();
+        let answer = match self.link.exchange(&hello, Duration::from_millis(700)) {
+            Ok(answer) => answer,
+            Err(LinkError::Timeout | LinkError::Status(..)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let Some(board) = Hello::decode(&answer) else {
+            return Ok(());
+        };
+        self.connected(board);
+        Ok(())
+    }
+
+    fn connected(&mut self, hello: Hello) {
+        self.agreed = wire::caps::KEYMUX & hello.caps;
+        let now = state::now_unix();
+        let serial = self.setup.serial.clone();
+        let first = !self.board().backed_off;
+        {
+            let board = self.board();
+            board.backed_off = true;
+            if board.first_hello == 0 {
+                board.first_hello = now;
+            }
+            board.last_hello = now;
+            board.board_fw.clone_from(&hello.board_fw);
+            board.brain_fw.clone_from(&hello.brain_fw);
+        }
+        self.save();
+        if first || self.phase == Phase::Probing {
+            self.hooks.backed_off(&serial);
+        }
+        info!(
+            "lykboard {} answered hello (tag-team {}, board {}, brain {}): backed off; agreed: {}",
+            serial,
+            hello.version,
+            hello.board_fw,
+            if hello.brain_fw.is_empty() {
+                "-"
+            } else {
+                &hello.brain_fw
+            },
+            caps::describe(self.agreed)
+        );
+        let agreed = self.agreed;
+        self.show(|s| {
+            s.connected = true;
+            s.board_fw.clone_from(&hello.board_fw);
+            s.brain_fw.clone_from(&hello.brain_fw);
+            s.agreed = agreed;
+        });
+        self.phase = Phase::Up;
+        let now = Instant::now();
+        self.last_beat = now;
+        self.beat_answered = now;
+        self.settings_dirty = true;
+        self.dict_dirty = true;
+        self.next_status = now + self.timing.status;
+    }
+
+    fn up(&mut self) -> Result<(), LinkError> {
+        self.advance_settings()?;
+        self.advance_push()?;
+        if self.push.is_none() && Instant::now() >= self.next_status {
+            self.next_status = Instant::now() + self.timing.status;
+            self.dict_dirty = true;
+        }
+        if self.dict_dirty && self.push.is_none() {
+            self.dict_dirty = false;
+            self.sync_dict()?;
+        }
+        Ok(())
+    }
+
+    fn stop_jobs(&mut self) {
+        if let Some(run) = self.settings_run.take() {
+            let (SettingsRun::Dumping(mut job, _) | SettingsRun::Applying(mut job, _)) = run;
+            job.kill();
+            self.settings_dirty = true;
+        }
+        if let Some(push) = self.push.take() {
+            match push.stage {
+                PushStage::Packing(mut job) | PushStage::Pushing(mut job, _) => job.kill(),
+                PushStage::Coming { .. } => {}
+            }
+            let _ = std::fs::remove_file(&push.image);
+            self.dict_dirty = true;
+        }
+    }
+
+    // ---- settings
+
+    fn advance_settings(&mut self) -> Result<(), LinkError> {
+        if let Some(run) = self.settings_run.as_mut() {
+            let (SettingsRun::Dumping(job, _) | SettingsRun::Applying(job, _)) = run;
+            let Some(outcome) = job.poll() else {
+                return Ok(());
+            };
+            let run = self.settings_run.take();
+            match run {
+                Some(SettingsRun::Dumping(_, hash)) => {
+                    if !outcome.ok {
+                        warn!(
+                            "lykboard {}: the board's settings could not be dumped before keymux overwrites them: {}",
+                            self.setup.serial,
+                            last_line(&outcome.output)
+                        );
+                    }
+                    self.start_apply(hash);
+                }
+                Some(SettingsRun::Applying(_, hash)) => self.applied(&outcome, hash)?,
+                None => {}
+            }
+            return Ok(());
+        }
+        if !self.settings_dirty || self.settings_retry.is_some_and(|at| Instant::now() < at) {
+            return Ok(());
+        }
+        self.settings_dirty = false;
+        let text = match &self.settings_text {
+            None => {
+                self.show(|s| s.settings = "no lykboard block: left as they are".into());
+                return Ok(());
+            }
+            Some(Err(e)) => {
+                let e = e.clone();
+                warn!("lykboard {}: settings not synced: {e}", self.setup.serial);
+                self.show(|s| s.settings = format!("not synced: {e}"));
+                return Ok(());
+            }
+            Some(Ok(text)) => text.clone(),
+        };
+        if self.agreed & caps::SETTINGS_SYNC == 0 {
+            self.show(|s| s.settings = "the board's firmware has no settings fingerprint".into());
+            return Ok(());
+        }
+        let fingerprint = self.fingerprint()?;
+        let hash = block::hash(&text);
+        let stored = self.board().settings.clone();
+        if stored
+            .as_ref()
+            .is_some_and(|p| p.fingerprint == fingerprint && p.block_hash == hash)
+        {
+            self.show(|s| s.settings = "in sync".into());
+            return Ok(());
+        }
+        if !self.jobs.have().0 {
+            self.show(|s| s.settings = "differ; lykboard-calib is not installed".into());
+            warn!(
+                "lykboard {}: settings differ but lykboard-calib is not found (install it, or set the block's keymux.tools)",
+                self.setup.serial
+            );
+            return Ok(());
+        }
+        // The block is what keymux applied last, the board is not: changed on the board
+        if stored.as_ref().is_some_and(|p| p.block_hash == hash) {
+            let to = state::settings_backup_path(
+                &self.setup.state_dir,
+                &self.setup.serial,
+                &state::stamp(state::now_unix()),
+            );
+            info!(
+                "lykboard {}: its settings were changed on the board; keymux's block wins, the board's are kept in {}",
+                self.setup.serial,
+                to.display()
+            );
+            let _ = crate::steno::setup::create_dir_owned(&self.setup.state_dir);
+            match self.jobs.dump_settings(&to) {
+                Ok(job) => {
+                    self.settings_run = Some(SettingsRun::Dumping(job, hash));
+                    self.show(|s| {
+                        s.settings = "changed on the board: saving them, then applying".into();
+                    });
+                    return Ok(());
+                }
+                Err(e) => warn!(
+                    "lykboard {}: cannot dump its settings: {e}",
+                    self.setup.serial
+                ),
+            }
+        }
+        self.start_apply(hash);
+        Ok(())
+    }
+
+    fn start_apply(&mut self, hash: String) {
+        let Some(Ok(text)) = self.settings_text.clone() else {
+            return;
+        };
+        match self.jobs.apply_settings(&text) {
+            Ok(job) => {
+                self.settings_run = Some(SettingsRun::Applying(job, hash));
+                self.show(|s| s.settings = "applying".into());
+            }
+            Err(e) => {
+                warn!(
+                    "lykboard {}: cannot run lykboard-calib: {e}",
+                    self.setup.serial
+                );
+                self.show(|s| s.settings = format!("not applied: {e}"));
+                self.settings_retry = Some(Instant::now() + self.timing.retry);
+                self.settings_dirty = true;
+            }
+        }
+    }
+
+    fn applied(&mut self, outcome: &Outcome, hash: String) -> Result<(), LinkError> {
+        if !outcome.ok {
+            let why = last_line(&outcome.output);
+            warn!(
+                "lykboard {}: settings not applied: {why}",
+                self.setup.serial
+            );
+            self.show(|s| s.settings = format!("not applied: {why}"));
+            self.settings_retry = Some(Instant::now() + self.timing.retry);
+            self.settings_dirty = true;
+            return Ok(());
+        }
+        let changes = changes_written(&outcome.output);
+        let fingerprint = self.fingerprint()?;
+        let now = state::now_unix();
+        {
+            let board = self.board();
+            board.settings = Some(SettingsPair {
+                fingerprint,
+                block_hash: hash,
+            });
+            board.settings_synced = now;
+        }
+        self.save();
+        info!(
+            "lykboard {}: settings synced ({changes} changes written and saved; fingerprint {fingerprint:08x})",
+            self.setup.serial
+        );
+        self.show(|s| {
+            s.settings = "in sync".into();
+            s.settings_synced = now;
+        });
+        Ok(())
+    }
+
+    fn fingerprint(&mut self) -> Result<u32, LinkError> {
+        let id = self.link.id();
+        let answer = self.link.request(&wire::settings_fingerprint(id))?;
+        wire::Fingerprint::decode(&answer)
+            .map(|f| f.fingerprint)
+            .ok_or(LinkError::Status(answer[1], answer[2]))
+    }
+
+    // ---- dictionary
+
+    fn dict_status(&mut self) -> Result<wire::DictStatus, LinkError> {
+        let id = self.link.id();
+        let answer = self.link.request(&wire::dict_status(id, now32()))?;
+        wire::DictStatus::decode(&answer).ok_or(LinkError::Status(answer[1], answer[2]))
+    }
+
+    fn show_dict(&self, what: impl Into<String>) {
+        let what = what.into();
+        let dict = self
+            .state
+            .boards
+            .get(&self.setup.serial)
+            .and_then(|b| b.dict.clone());
+        self.show(|s| {
+            s.dictionary = what;
+            if let Some(dict) = dict {
+                s.base = Some(dict.base);
+                s.overlay_seq = dict.last_seq;
+                s.overlay_entries = dict.overlay.len();
+                s.dict_synced = dict.synced;
+            }
+        });
+    }
+
+    fn sync_dict(&mut self) -> Result<(), LinkError> {
+        if self.source.is_none() {
+            self.show_dict("not synced: no steno layer, or the block's keymux.dictionary is off");
+            return Ok(());
+        }
+        if self.agreed & caps::DICT_OVERLAY == 0 {
+            self.show_dict("the brain has no overlay (or no brain): not synced");
+            return Ok(());
+        }
+        let Some(dict) = self.dict.clone() else {
+            self.show_dict("waiting for keymux's dictionaries to load");
+            return Ok(());
+        };
+        let board_status = match self.dict_status() {
+            Ok(status) => status,
+            Err(LinkError::Status(status::UNSUPPORTED | status::UNKNOWN_COMMAND, _)) => {
+                self.show_dict("the brain has no overlay: not synced");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        if self.snapshot.is_none() {
+            self.snapshot = state::load_snapshot(&self.setup.state_dir, &self.setup.serial);
+        }
+        let known = self.board().dict.clone();
+        let base_known = known.as_ref().is_some_and(|d| {
+            d.base.crc == board_status.main_crc
+                && board_status.flags & wire::DictStatus::MAIN_LOADED != 0
+        }) && self.snapshot.is_some();
+        if !base_known {
+            self.start_push(&dict);
+            return Ok(());
+        }
+        let mut known = known.unwrap_or_default();
+        // The overlay changed since keymux last looked (an edit on the board, another computer)
+        let seen = (known.last_seq, known.generation);
+        if (board_status.seq, board_status.generation) != seen {
+            let listed = self.list_overlay()?;
+            let pulled = self.pull(&dict, &known, &listed);
+            known.overlay = listed;
+            known.last_seq = board_status.seq;
+            known.generation = board_status.generation;
+            if pulled > 0 {
+                info!(
+                    "lykboard {}: {pulled} board entries pulled into the user dictionary",
+                    self.setup.serial
+                );
+            }
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return Ok(());
+        };
+        let mut wanted = dictsync::wanted(&dict, snapshot);
+        for (strokes, (want, _)) in &self.pulled {
+            wanted.insert(strokes.clone(), want.clone());
+        }
+        if dictsync::too_big(&wanted) {
+            info!(
+                "lykboard {}: {} dictionary changes since the last full push: a full push instead",
+                self.setup.serial,
+                wanted.len()
+            );
+            self.board().dict = Some(known);
+            self.save();
+            self.start_push(&dict);
+            return Ok(());
+        }
+        let plan = dictsync::plan(&wanted, &known.overlay);
+        if plan.is_empty() {
+            known.synced = state::now_unix();
+            self.board().dict = Some(known);
+            self.save();
+            self.show_dict("in sync");
+            return Ok(());
+        }
+        let started = Instant::now();
+        let time = now32();
+        let mut seq = board_status.seq;
+        let mut interleaved = false;
+        for batch in dictsync::batches(&plan.items) {
+            match self.write_batch(time, &batch) {
+                Ok(done) => {
+                    if done.seq != seq.wrapping_add(batch.len() as u32) {
+                        interleaved = true;
+                    }
+                    seq = done.seq;
+                    dictsync::apply_to_copy(&mut known.overlay, &batch, done.seq, time);
+                }
+                Err(LinkError::Status(status::BRAIN, wire::brain_code::FULL)) => {
+                    info!(
+                        "lykboard {}: the overlay is full: a full push instead",
+                        self.setup.serial
+                    );
+                    self.board().dict = Some(known);
+                    self.save();
+                    self.start_push(&dict);
+                    return Ok(());
+                }
+                Err(e) => {
+                    // What was written is in the copy; the rest goes next time
+                    self.board().dict = Some(known);
+                    self.save();
+                    self.dict_dirty = true;
+                    return Err(e);
+                }
+            }
+        }
+        // A board edit between keymux's writes: read the overlay again next time
+        known.last_seq = if interleaved { board_status.seq } else { seq };
+        known.synced = state::now_unix();
+        self.board().dict = Some(known);
+        self.save();
+        info!(
+            "lykboard {}: dictionary synced: {} puts, {} deletes, {} reverts in {} ms (overlay seq {seq}){}",
+            self.setup.serial,
+            plan.puts,
+            plan.deletes,
+            plan.reverts,
+            started.elapsed().as_millis(),
+            if plan.unfit > 0 {
+                format!("; {} too long for the overlay wait for the next full push", plan.unfit)
+            } else {
+                String::new()
+            }
+        );
+        self.show_dict("in sync");
+        Ok(())
+    }
+
+    fn write_batch(&mut self, time: u32, items: &[Item]) -> Result<wire::WriteDone, LinkError> {
+        let bytes = wire::encode_batch(time, items);
+        let pieces = wire::dict_write_pieces(0, &bytes);
+        let first = self.link.ids(pieces.len());
+        let mut last = None;
+        for (i, mut piece) in pieces.into_iter().enumerate() {
+            piece[1] = first.wrapping_add(i as u8);
+            if piece[1] == 0 {
+                piece[1] = 1;
+            }
+            last = Some(self.link.request(&piece)?);
+        }
+        last.and_then(|answer| wire::WriteDone::decode(&answer))
+            .ok_or(LinkError::Status(status::BAD_ARGUMENT, 0))
+    }
+
+    /// Every live overlay entry, in seq order, with its whole text.
+    fn list_overlay(&mut self) -> Result<Vec<OverlayEntry>, LinkError> {
+        let mut out = Vec::new();
+        let mut after = 0;
+        loop {
+            let id = self.link.id();
+            let answer = self
+                .link
+                .request(&wire::dict_list(id, after, wire::Filter::All))?;
+            let Some(listed) = wire::Listed::decode(&answer) else {
+                return Err(LinkError::Status(answer[1], answer[2]));
+            };
+            let Some(entry) = listed else {
+                return Ok(out);
+            };
+            if entry.seq <= after {
+                // A board that does not walk forward would loop forever
+                return Ok(out);
+            }
+            after = entry.seq;
+            let mut text = entry.text_start.clone();
+            while text.len() < entry.text_len as usize {
+                let id = self.link.id();
+                let answer =
+                    self.link
+                        .request(&wire::dict_get(id, &entry.strokes, text.len() as u16))?;
+                let Some(got) = wire::Got::decode(&answer) else {
+                    break;
+                };
+                if got.piece.is_empty() {
+                    break;
+                }
+                text.extend_from_slice(&got.piece);
+            }
+            out.push(OverlayEntry {
+                strokes: entry.strokes,
+                op: entry.op,
+                text: String::from_utf8_lossy(&text).into_owned(),
+                origin: entry.origin,
+                seq: entry.seq,
+                time: entry.time,
+            });
+        }
+    }
+
+    /// Board-origin entries newer than keymux's last look go into the user dictionary, unless
+    /// the conflict rule keeps keymux's. How many were written.
+    fn pull(&mut self, dict: &Dictionary, known: &DictState, listed: &[OverlayEntry]) -> usize {
+        let fresh: Vec<&OverlayEntry> = listed
+            .iter()
+            .filter(|e| e.origin == Origin::Board && e.seq > known.last_seq)
+            .collect();
+        if fresh.is_empty() {
+            return 0;
+        }
+        let Some(source) = self.source.clone() else {
+            return 0;
+        };
+        let layout = &source.layout;
+        let host_time = newest_mtime(&source.roots);
+        let previous: BTreeMap<&[u32], &OverlayEntry> = known
+            .overlay
+            .iter()
+            .map(|e| (e.strokes.as_slice(), e))
+            .collect();
+        let mut writes = Vec::new();
+        let mut log = Vec::new();
+        let stamp = state::stamp(state::now_unix());
+        for entry in fresh {
+            let host_now = dict.lookup(&entry.strokes).map(str::to_string);
+            // What keymux last knew the board had for it: its overlay entry, else the base
+            let known_hash = match previous.get(entry.strokes.as_slice()) {
+                Some(prev) if prev.op == Op::Put => Some(dictsync::text_hash(&prev.text)),
+                Some(_) => None,
+                None => self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.get(&entry.strokes).copied()),
+            };
+            let host_changed = host_now.as_deref().map(dictsync::text_hash) != known_hash;
+            let board_wins = !host_changed || dictsync::board_wins(entry.time, host_time);
+            let outline = layout.render_strokes(&entry.strokes);
+            let board_text = if entry.op == Op::Put {
+                entry.text.clone()
+            } else {
+                crate::steno::dict::DELETED.to_string()
+            };
+            log.push(format!(
+                "{stamp} {}: {outline}: board {board_text:?} at {} / keymux {:?} at {}{}: {} wins",
+                self.setup.serial,
+                entry.time,
+                host_now.as_deref().unwrap_or(""),
+                host_time,
+                if host_changed {
+                    " (changed on both sides)"
+                } else {
+                    ""
+                },
+                if board_wins { "board" } else { "keymux" }
+            ));
+            if board_wins {
+                writes.push((outline, board_text));
+                let want = if entry.op == Op::Put {
+                    Want::Put(entry.text.clone())
+                } else {
+                    Want::Delete
+                };
+                self.pulled
+                    .insert(entry.strokes.clone(), (want, Instant::now()));
+            }
+        }
+        state::log(&self.setup.state_dir, &log);
+        if writes.is_empty() {
+            return 0;
+        }
+        let Some(path) = userdict::path_for(&source.roots) else {
+            return 0;
+        };
+        match userdict::write(&path, &writes, &stamp) {
+            Ok(backup) => {
+                if let Some(backup) = backup {
+                    info!(
+                        "lykboard {}: {} backed up to {}",
+                        self.setup.serial,
+                        path.display(),
+                        backup.display()
+                    );
+                }
+                writes.len()
+            }
+            Err(e) => {
+                warn!(
+                    "lykboard {}: board entries not written: {e}",
+                    self.setup.serial
+                );
+                self.pulled.clear();
+                0
+            }
+        }
+    }
+
+    // ---- full push
+
+    /// Pack the dictionary; once packed, it is compared with the board's (equal: taken as the
+    /// base, nothing pushed) and pushed otherwise.
+    fn start_push(&mut self, dict: &Dictionary) {
+        if self.push_retry.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        if !self.jobs.have().1 {
+            self.show_dict(
+                "the board's dictionary is not one keymux knows: a full push needs steno-dict-pack and lykboard-calib",
+            );
+            warn!(
+                "lykboard {}: the board's dictionary needs a full push, but steno-dict-pack is not found",
+                self.setup.serial
+            );
+            self.push_retry = Some(Instant::now() + self.timing.retry);
+            return;
+        }
+        let snapshot = dictsync::snapshot_of(dict);
+        let version = now32();
+        match self.jobs.pack(&source, version) {
+            Ok((job, image)) => {
+                info!(
+                    "lykboard {}: packing the dictionary ({} outlines, version {version})",
+                    self.setup.serial,
+                    snapshot.len()
+                );
+                self.show_dict("packing");
+                self.push = Some(PushRun {
+                    stage: PushStage::Packing(job),
+                    image,
+                    version,
+                    snapshot,
+                });
+            }
+            Err(e) => {
+                warn!(
+                    "lykboard {}: cannot run steno-dict-pack: {e}",
+                    self.setup.serial
+                );
+                self.push_retry = Some(Instant::now() + self.timing.retry);
+            }
+        }
+    }
+
+    fn advance_push(&mut self) -> Result<(), LinkError> {
+        let Some(mut run) = self.push.take() else {
+            return Ok(());
+        };
+        let next = match &mut run.stage {
+            PushStage::Packing(job) => match job.poll() {
+                None => None,
+                Some(outcome) if !outcome.ok => {
+                    warn!(
+                        "lykboard {}: packing failed: {}",
+                        self.setup.serial,
+                        last_line(&outcome.output)
+                    );
+                    self.push_failed(&run);
+                    return Ok(());
+                }
+                Some(_) => match self.packed(&run)? {
+                    Some(stage) => Some(stage),
+                    None => return Ok(()),
+                },
+            },
+            PushStage::Pushing(job, seq_before) => match job.poll() {
+                None => None,
+                Some(outcome) if !outcome.ok => {
+                    warn!(
+                        "lykboard {}: the full push failed: {}",
+                        self.setup.serial,
+                        last_line(&outcome.output)
+                    );
+                    self.push_failed(&run);
+                    return Ok(());
+                }
+                Some(_) => {
+                    info!(
+                        "lykboard {}: dictionary pushed; waiting for the brain",
+                        self.setup.serial
+                    );
+                    Some(PushStage::Coming {
+                        since: Instant::now(),
+                        asked: None,
+                        seq_before: *seq_before,
+                    })
+                }
+            },
+            PushStage::Coming {
+                since,
+                asked,
+                seq_before,
+            } => {
+                if !asked.is_some_and(|at| at.elapsed() < self.timing.beat) {
+                    *asked = Some(Instant::now());
+                    let back = match self.link.request(&wire::brain_status()) {
+                        Ok(answer) => wire::BrainStatus::decode(&answer).is_some_and(|b| {
+                            b.flags & wire::BrainStatus::UP != 0 && b.dict_version == run.version
+                        }),
+                        Err(LinkError::Io(e)) => return Err(LinkError::Io(e)),
+                        Err(_) => false,
+                    };
+                    if back {
+                        let seq_before = *seq_before;
+                        return self.pushed(run, seq_before);
+                    }
+                    if since.elapsed() > Duration::from_secs(120) {
+                        warn!(
+                            "lykboard {}: the brain did not come back with the new dictionary",
+                            self.setup.serial
+                        );
+                        self.push_failed(&run);
+                        return Ok(());
+                    }
+                }
+                None
+            }
+        };
+        if let Some(stage) = next {
+            run.stage = stage;
+        }
+        self.push = Some(run);
+        Ok(())
+    }
+
+    fn push_failed(&mut self, run: &PushRun) {
+        let _ = std::fs::remove_file(&run.image);
+        self.push_retry = Some(Instant::now() + self.timing.retry);
+        self.show_dict("full push failed; tried again in a minute");
+        self.dict_dirty = true;
+    }
+
+    /// The image is packed: the same as the board's is taken as the base, else it is pushed.
+    /// `None` when the run is over.
+    fn packed(&mut self, run: &PushRun) -> Result<Option<PushStage>, LinkError> {
+        let Some((crc, length)) = read_header(&run.image) else {
+            warn!(
+                "lykboard {}: steno-dict-pack made no dictionary image",
+                self.setup.serial
+            );
+            self.push_failed(run);
+            return Ok(None);
+        };
+        let board_status = self.dict_status()?;
+        if crc == board_status.main_crc && board_status.flags & wire::DictStatus::MAIN_LOADED != 0 {
+            info!(
+                "lykboard {}: the board's dictionary is the one keymux would push: taken as the base, no push",
+                self.setup.serial
+            );
+            let _ = std::fs::remove_file(&run.image);
+            // Its overlay is read whole next: none of it is known yet
+            self.set_base(
+                Base {
+                    crc,
+                    version: board_status.main_version,
+                    length,
+                },
+                &run.snapshot,
+                DictState::default(),
+            );
+            self.dict_dirty = true;
+            return Ok(None);
+        }
+        if !self.jobs.have().0 {
+            warn!(
+                "lykboard {}: the board's dictionary differs from keymux's, and lykboard-calib is not found to push it",
+                self.setup.serial
+            );
+            self.push_failed(run);
+            return Ok(None);
+        }
+        info!(
+            "lykboard {}: full dictionary push started (version {}); strokes go through keymux meanwhile",
+            self.setup.serial, run.version
+        );
+        self.show_dict("full push running");
+        match self.jobs.push(&run.image, run.version) {
+            Ok(job) => Ok(Some(PushStage::Pushing(job, board_status.seq))),
+            Err(e) => {
+                warn!(
+                    "lykboard {}: cannot run lykboard-calib: {e}",
+                    self.setup.serial
+                );
+                self.push_failed(run);
+                Ok(None)
+            }
+        }
+    }
+
+    fn set_base(&mut self, base: Base, snapshot: &Snapshot, mut dict: DictState) {
+        if let Err(e) = state::save_snapshot(&self.setup.state_dir, &self.setup.serial, snapshot) {
+            warn!(
+                "lykboard {}: cannot save the dictionary snapshot: {e}",
+                self.setup.serial
+            );
+        }
+        self.snapshot = Some(snapshot.clone());
+        dict.base = base;
+        self.board().dict = Some(dict);
+        self.save();
+    }
+
+    /// The brain is back with the pushed dictionary: clear the overlay (pulling what the board
+    /// made meanwhile first), and take the image as the base.
+    fn pushed(&mut self, run: PushRun, seq_before: u32) -> Result<(), LinkError> {
+        let _ = std::fs::remove_file(&run.image);
+        let id = self.link.id();
+        let cleared = match self.link.request(&wire::dict_clear(id, seq_before)) {
+            Ok(answer) => wire::dict_cleared(&answer),
+            Err(LinkError::Status(status::BRAIN, wire::brain_code::CONFLICT)) => {
+                // A board edit during the push: pull it, then clear anyway
+                let known = self.board().dict.clone().unwrap_or_default();
+                if let (Ok(listed), Some(dict)) = (self.list_overlay(), self.dict.clone()) {
+                    self.pull(&dict, &known, &listed);
+                }
+                let id = self.link.id();
+                wire::dict_cleared(&self.link.request(&wire::dict_clear(id, 0))?)
+            }
+            Err(e) => return Err(e),
+        };
+        let board_status = self.dict_status()?;
+        self.set_base(
+            Base {
+                crc: board_status.main_crc,
+                version: board_status.main_version,
+                length: board_status.main_length,
+            },
+            &run.snapshot,
+            DictState {
+                last_seq: cleared.unwrap_or(board_status.seq),
+                generation: board_status.generation,
+                synced: state::now_unix(),
+                ..DictState::default()
+            },
+        );
+        info!(
+            "lykboard {}: full push done (version {}, {} outlines); overlay cleared",
+            self.setup.serial,
+            run.version,
+            run.snapshot.len()
+        );
+        // What changed during the push goes into the overlay now
+        self.dict_dirty = true;
+        Ok(())
+    }
+}
+
+/// The CRC and length a packed image's header gives (words 17 and 16).
+fn read_header(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut head = [0u8; 72];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    if &head[..4] != b"SDCT" {
+        return None;
+    }
+    let word = |i: usize| {
+        u32::from_le_bytes([
+            head[4 * i],
+            head[4 * i + 1],
+            head[4 * i + 2],
+            head[4 * i + 3],
+        ])
+    };
+    Some((word(17), word(16)))
+}
+
+/// The newest change time of the dictionary files, unix seconds.
+fn newest_mtime(roots: &[PathBuf]) -> u32 {
+    let skip = PathBuf::from("/nonexistent");
+    crate::steno::source::expand(roots, &skip)
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The last line of a tool's output that says something.
+fn last_line(output: &str) -> String {
+    output
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("no output")
+        .trim()
+        .to_string()
+}
+
+/// How many changes `lykboard-calib config apply` wrote: its `N changes written` line, 0 for
+/// `nothing to change`.
+fn changes_written(output: &str) -> usize {
+    output
+        .lines()
+        .find_map(|l| {
+            l.split_once(" changes written")
+                .and_then(|(n, _)| n.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tools_output_is_read_for_counts() {
+        assert_eq!(
+            changes_written("note: x\n3 changes written (RAM only)\nslot 1 saved"),
+            3
+        );
+        assert_eq!(changes_written("nothing to change on the board\n"), 0);
+        assert_eq!(
+            last_line("a\nerror: no lykboard found\n\n"),
+            "error: no lykboard found"
+        );
+    }
+}

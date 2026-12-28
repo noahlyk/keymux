@@ -72,6 +72,20 @@ pub enum IpcRequest {
     ServeUnicode,
     /// How long the daemon takes for a key, as text. Answered by the IPC thread itself.
     Latency,
+    /// `keymux board`: the lykboards' sync (see [`crate::lykboard`]). Answered with `Text`.
+    Board(BoardRequest),
+}
+
+/// What `keymux board` asks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum BoardRequest {
+    /// Each board: connected, caps agreed, settings and dictionary in sync, last sync
+    Status,
+    /// Look at every connected board's settings and dictionary now
+    SyncNow,
+    /// Grab the board with this serial again as any keyboard (it stays grabbed until it
+    /// answers a hello again)
+    Forget(String),
 }
 
 /// IPC response from daemon to client

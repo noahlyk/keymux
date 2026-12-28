@@ -1,3 +1,4 @@
+pub mod boards;
 pub mod daemon;
 pub mod daemon_display;
 pub mod plover_hid;

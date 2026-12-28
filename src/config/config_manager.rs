@@ -40,4 +40,14 @@ impl ConfigManager {
     pub fn get_config_path(&self) -> PathBuf {
         self.config_path.clone()
     }
+
+    /// A manager of the same file holding `config` instead (a save that changed nothing a
+    /// keyboard does: the `lykboard` block).
+    #[must_use]
+    pub fn with_config(&self, config: Config) -> Self {
+        Self {
+            config: Arc::new(config),
+            config_path: self.config_path.clone(),
+        }
+    }
 }

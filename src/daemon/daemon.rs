@@ -1,6 +1,7 @@
 /// The daemon: one loop that reacts to hotplug, IPC, window focus, config changes and
 /// session changes, each arriving from a thread of its own, while every keyboard's event
 /// processor runs on its own thread and never waits on any of it.
+use super::boards::{BoardEvent, Boards, Owner};
 use super::plover_hid::{Machines, Wanting};
 use crate::config::ConfigManager;
 use crate::event_processor::merge::Arrival;
@@ -71,6 +72,11 @@ enum Dead {
     Machine(PathBuf, u64),
 }
 
+/// Whether a keyboard id is a lykboard's (`1209:0001:...`).
+fn is_lykboard_id(id: &KeyboardId) -> bool {
+    id.to_string().starts_with("1209:0001")
+}
+
 /// A thread feeding the daemon's loop, named so a dead one can be taken out of the select
 /// instead of being selected on forever.
 #[derive(Clone, Copy)]
@@ -126,6 +132,10 @@ pub struct Daemon {
     warned_missing_config: HashSet<u32>,
     /// The Plover HID steno machines being read, one thread each
     machines: Machines,
+    /// The lykboards connected, one session thread each, and which are backed off
+    boards: Boards,
+    board_events_tx: Sender<BoardEvent>,
+    board_events_rx: Receiver<BoardEvent>,
 }
 
 impl Daemon {
@@ -152,6 +162,7 @@ impl Daemon {
 
         let session_manager = SessionManager::new();
         let (processor_dead_tx, processor_dead_rx) = unbounded();
+        let (board_events_tx, board_events_rx) = unbounded();
 
         Ok(Self {
             user_configs: HashMap::new(),
@@ -169,6 +180,9 @@ impl Daemon {
             last_focused_window: None,
             warned_missing_config: HashSet::new(),
             machines: Machines::default(),
+            boards: Boards::default(),
+            board_events_tx,
+            board_events_rx,
         })
     }
 
@@ -182,6 +196,7 @@ impl Daemon {
         let mut niri_rx = self.start_niri_monitor();
         let mut config_watch_rx = self.start_config_watcher();
         let processor_dead_rx = self.processor_dead_rx.clone();
+        let board_events_rx = self.board_events_rx.clone();
 
         // Initial session and keyboard discovery
         info!("Refreshing user sessions...");
@@ -250,6 +265,14 @@ impl Daemon {
                 recv(session_check) -> _ => {
                     self.refresh_sessions();
                     self.sync_keyboards_to_users();
+                }
+                recv(board_events_rx) -> event => {
+                    if let Ok(event) = event {
+                        if self.boards.event(event) {
+                            info!("lykboard answered or did not: resyncing keyboards");
+                            self.sync_keyboards_to_users();
+                        }
+                    }
                 }
                 recv(processor_dead_rx) -> dead => {
                     match dead {
@@ -327,6 +350,9 @@ impl Daemon {
         // Load configs for active users (if not already loaded)
         self.load_user_configs();
 
+        // The lykboards first: one that answers hello, or still may, is not grabbed below
+        self.sync_boards();
+
         // Keyboard groups first: their members are theirs, not each a keyboard of its own
         let claimed = self.sync_groups();
 
@@ -351,10 +377,30 @@ impl Daemon {
             .filter(|(id, meta)| meta.connected && !claimed.contains(*id)) // Only connected keyboards no group works
             .map(|(id, meta)| (id.clone(), meta.clone()))
             .collect();
+        let left_alone: HashSet<KeyboardId> = keyboards
+            .iter()
+            .filter(|(id, meta)| self.is_backed_off_board(id, meta))
+            .map(|(id, _)| id.clone())
+            .collect();
 
         // For each keyboard, check if any active user wants it
         for (kbd_id, meta) in keyboards {
             let mut assigned_uid = None;
+            if left_alone.contains(&kbd_id) {
+                if meta
+                    .paths
+                    .iter()
+                    .any(|path| self.active_processors.contains_key(path))
+                {
+                    info!(
+                        "lykboard {} runs its own keymaps and steno: releasing it",
+                        meta.name
+                    );
+                    self.stop_processors_for_keyboard(&kbd_id);
+                    self.keyboard_owners.remove(&kbd_id);
+                }
+                continue;
+            }
 
             // Check existing ownership first
             if let Some(&owner_uid) = self.keyboard_owners.get(&kbd_id) {
@@ -462,6 +508,71 @@ impl Daemon {
         self.sync_plover_hid();
     }
 
+    /// The user lykboards are served for: the first active user with a config (lowest uid).
+    fn board_owner(&self) -> Option<Owner> {
+        let mut uids: Vec<u32> = self
+            .user_configs
+            .keys()
+            .copied()
+            .filter(|uid| self.session_manager.is_user_active(*uid))
+            .collect();
+        uids.sort_unstable();
+        let uid = *uids.first()?;
+        let mgr = self.user_configs.get(&uid)?;
+        Some(Owner {
+            uid,
+            config: mgr.get_config(),
+            config_path: mgr.get_config_path(),
+        })
+    }
+
+    /// The homes of the active users with a config.
+    fn active_homes(&self) -> Vec<PathBuf> {
+        self.user_configs
+            .keys()
+            .filter(|uid| self.session_manager.is_user_active(**uid))
+            .filter_map(|uid| crate::get_user_home_dir(*uid).ok())
+            .collect()
+    }
+
+    /// Serve the lykboards connected: one session each, saying hello.
+    fn sync_boards(&mut self) {
+        let found = crate::lykboard::find::boards();
+        let owner = self.board_owner();
+        let events = self.board_events_tx.clone();
+        self.boards
+            .sync(&found, owner.as_ref(), &events, next_run_id);
+    }
+
+    /// Whether `id` is a lykboard to leave alone: it answered a hello (now or ever), or its
+    /// first hello is still out.
+    fn is_backed_off_board(&self, id: &KeyboardId, meta: &KeyboardMeta) -> bool {
+        if !is_lykboard_id(id) || !self.boards.any() {
+            return false;
+        }
+        meta.paths.iter().any(|path| {
+            crate::lykboard::find::usb_of_event(path)
+                .is_some_and(|(usb, _, _, serial)| self.boards.leaves_alone(&usb, &serial))
+        })
+    }
+
+    /// Whether a hidraw node belongs to a lykboard that is left alone.
+    fn is_board_node(&self, node: &Path) -> bool {
+        let Some(name) = node.file_name() else {
+            return false;
+        };
+        let device = std::path::Path::new("/sys/class/hidraw")
+            .join(name)
+            .join("device");
+        std::fs::canonicalize(device)
+            .ok()
+            .and_then(|dir| crate::lykboard::find::usb_device_above(&dir))
+            .is_some_and(|(usb, vendor, product, serial)| {
+                (vendor, product) == (crate::lykboard::find::VID, crate::lykboard::find::PID)
+                    && self.boards.leaves_alone(&usb, &serial)
+            })
+    }
+
     /// Read the Plover HID machines connected, for the active users whose config enables them
     /// (lowest uid first); stop the ones gone or no longer wanted. sysfs is only looked at while
     /// someone wants them.
@@ -485,7 +596,13 @@ impl Daemon {
         let found = if users.is_empty() {
             Vec::new()
         } else {
-            crate::plover_hid::find()
+            let mut found = crate::plover_hid::find();
+            // A lykboard's own Plover HID interface would type its steno a second time: only
+            // when the config asks for it
+            if !users.iter().any(|user| user.config.plover_hid.lykboard) {
+                found.retain(|machine| !self.is_board_node(&machine.node));
+            }
+            found
         };
         let dead_tx = self.processor_dead_tx.clone();
         self.machines.sync(
@@ -546,6 +663,8 @@ impl Daemon {
 
         // Remove configs for inactive users
         self.user_configs.retain(|uid, _| active_uids.contains(uid));
+        let homes = self.active_homes();
+        self.boards.load_backed_off(&homes);
         self.warned_missing_config
             .retain(|uid| active_uids.contains(uid));
     }
@@ -1416,6 +1535,32 @@ impl Daemon {
         false
     }
 
+    /// A save that changed only a user's `lykboard` block: the user's config takes it and the
+    /// boards sync it, with no keyboard restarted. Whether there was one.
+    fn lykboard_block_changed_on_disk(&mut self) -> bool {
+        let mut changed = false;
+        let uids: Vec<u32> = self.user_configs.keys().copied().collect();
+        for uid in uids {
+            let Some(mgr) = self.user_configs.get_mut(&uid) else {
+                continue;
+            };
+            let Ok(on_disk) = crate::config::Config::load(&mgr.get_config_path()) else {
+                continue;
+            };
+            if on_disk.lykboard == mgr.config().lykboard || on_disk.validate_silent().is_err() {
+                continue;
+            }
+            *mgr = mgr.with_config(on_disk);
+            changed = true;
+        }
+        if changed {
+            if let Some(owner) = self.board_owner() {
+                self.boards.config_changed(&owner);
+            }
+        }
+        changed
+    }
+
     /// Reload all user configs and restart processors
     fn reload_all_configs(&mut self) -> Result<()> {
         info!("Reloading all user configs...");
@@ -1499,6 +1644,9 @@ impl Daemon {
         // Step 4: Restart all processors with new configs
         info!("Restarting processors with new configs...");
         self.sync_keyboards_to_users();
+        if let Some(owner) = self.board_owner() {
+            self.boards.config_changed(&owner);
+        }
 
         info!("Config reload complete!");
 
@@ -1583,6 +1731,7 @@ impl Daemon {
             self.stop_group(&name);
         }
         self.machines.stop_all();
+        self.boards.stop_all();
 
         let mut join_tasks = Vec::new();
         for path in paths {
@@ -1606,6 +1755,32 @@ impl Daemon {
     fn handle_ipc_request(&mut self, request: IpcRequest) -> IpcResponse {
         match request {
             IpcRequest::Ping => IpcResponse::Pong,
+            IpcRequest::Board(board) => {
+                let homes = self.active_homes();
+                match board {
+                    crate::ipc::BoardRequest::Status => {
+                        IpcResponse::Text(self.boards.report(&homes))
+                    }
+                    crate::ipc::BoardRequest::SyncNow => {
+                        let count = self.boards.sync_now();
+                        IpcResponse::Text(format!(
+                            "Asked {count} connected lykboard(s) to sync now: see `keymux board` or the daemon's log\n"
+                        ))
+                    }
+                    crate::ipc::BoardRequest::Forget(serial) => {
+                        if self.boards.forget(&serial, &homes) {
+                            self.sync_keyboards_to_users();
+                            IpcResponse::Text(format!(
+                                "lykboard {serial:?} forgotten: grabbed as any keyboard until it answers a hello again\n"
+                            ))
+                        } else {
+                            IpcResponse::Error(format!(
+                                "no lykboard with serial {serial:?} is known"
+                            ))
+                        }
+                    }
+                }
+            }
             IpcRequest::WindowFocusChanged { app_id, pid, title } => {
                 self.handle_window_focus_changed(WindowInfo { app_id, pid, title });
                 IpcResponse::Ok
@@ -1955,6 +2130,8 @@ impl Daemon {
             if let Err(e) = self.reload_all_configs() {
                 error!("Config reload failed: {}", e);
             }
+        } else if self.lykboard_block_changed_on_disk() {
+            info!("The lykboard block changed: syncing the board, keyboards untouched");
         } else {
             debug!("Config file saved with no change to how it behaves, not reloading");
         }

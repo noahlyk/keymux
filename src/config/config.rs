@@ -1146,6 +1146,12 @@ pub struct Config {
     /// `enabled`. See [`PloverHidConfig`].
     #[serde(default)]
     pub plover_hid: PloverHidConfig,
+
+    /// The lykboard's settings, in the board's own settings-file format, kept in step with the
+    /// board while it is connected (see [`crate::lykboard`]). Read from the config text before
+    /// the rest of it, never by serde: the block is the board's dialect, applied by its tool.
+    #[serde(skip)]
+    pub lykboard: Option<crate::lykboard::block::LykboardBlock>,
 }
 
 /// Strokes from a Plover HID steno machine.
@@ -1168,6 +1174,10 @@ pub struct PloverHidConfig {
     /// or `""` for none. By default both `S` keys are `S-`, every `*` is `*`, every `#` is `#`,
     /// the other steno keys are themselves, and `X1` .. `X26` are nothing.
     pub keys: BTreeMap<String, String>,
+    /// Read a lykboard's own Plover HID interface too. Off by default: a board that answered
+    /// keymux's hello types its steno itself, and its Plover HID reports (in its `Mirror`
+    /// mode) would type every stroke a second time.
+    pub lykboard: bool,
 }
 
 impl Config {
@@ -1595,12 +1605,23 @@ impl Config {
     #[allow(clippy::missing_errors_doc)]
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
+        Self::from_text(&content)
+    }
+
+    /// A config from its text, as [`Self::load`] reads a file.
+    #[allow(clippy::missing_errors_doc)]
+    pub fn from_text(content: &str) -> anyhow::Result<Self> {
+        // The lykboard block is the board's settings format: cut out before anything else
+        // reads the text, and kept as text
+        let (content, lykboard) = crate::lykboard::block::split_config(content)
+            .map_err(|e| anyhow::anyhow!("Config parsing error: {}", e))?;
 
         // Preprocess to support bare KeyCode syntax
         let preprocessed = Self::preprocess_config(&content);
 
-        let config = ron::from_str(&preprocessed)
+        let mut config: Self = ron::from_str(&preprocessed)
             .map_err(|e| anyhow::anyhow!("Config parsing error: {}", e))?;
+        config.lykboard = lykboard;
         Ok(config)
     }
 
@@ -1659,6 +1680,9 @@ impl Config {
     pub fn behaves_like(&self, other: &Self) -> bool {
         let mut mine = self.clone();
         mine.overlay = other.overlay.clone();
+        // The lykboard block is the board's: its changes are synced to the board, no keyboard
+        // of keymux's restarts for them
+        mine.lykboard.clone_from(&other.lykboard);
         // Leaving a setting out of a global layer is writing its default; only a keyboard's
         // own layers inherit what they leave out
         let mut other = other.clone();
@@ -1903,6 +1927,7 @@ impl Config {
                     trusted_dictionaries: self.trusted_dictionaries.clone(),
                     unicode_output: self.unicode_output, // One per user, like the overlay
                     plover_hid: self.plover_hid.clone(), // Machines are not keyboards
+                    lykboard: self.lykboard.clone(),     // The board is one, not per keyboard
                 }
             }
         } else {
@@ -2059,6 +2084,7 @@ impl Config {
                 self.check_steno_layers(dictionaries),
                 self.check_overlay(),
                 self.check_plover_hid(),
+                self.check_lykboard(),
             ],
         }
     }
@@ -2358,6 +2384,43 @@ impl Config {
     /// in `overlay_overrides` names an extra key and a standard key to draw it over.
     /// `plover_hid`: its layer is a steno layer, and its keys are machine keys onto keys that
     /// layer has. Checked when it is enabled or says anything at all.
+    /// The `lykboard` block: its outline was checked when the config was read; here, that the
+    /// text the board gets can be made, and what the owner may have meant to write.
+    fn check_lykboard(&self) -> Check {
+        let mut check = Check::new("lykboard");
+        let Some(block) = &self.lykboard else {
+            check.summary = "no block: a lykboard's settings are left as they are".to_string();
+            return check;
+        };
+        if let Err(e) = block.board_text(self) {
+            check.errors.push(format!("lykboard: {e}"));
+            return check;
+        }
+        check.warnings.extend(block.warnings(self));
+        let options = &block.options;
+        if let Some(tools) = &options.tools {
+            let home = dirs::home_dir().unwrap_or_default();
+            let dir = crate::lykboard::tools::expand_home(tools, &home);
+            if !dir.is_dir() {
+                check.warnings.push(format!(
+                    "lykboard keymux.tools: {} is not a folder",
+                    dir.display()
+                ));
+            }
+        }
+        check.summary = format!(
+            "settings sync {}, dictionary sync {}{}",
+            if options.settings { "on" } else { "off" },
+            if options.dictionary { "on" } else { "off" },
+            if options.fill_from_keymux {
+                ", shared fields from keymux"
+            } else {
+                ""
+            }
+        );
+        check
+    }
+
     fn check_plover_hid(&self) -> Check {
         let mut check = Check::new("Plover HID");
         let plover_hid = &self.plover_hid;
