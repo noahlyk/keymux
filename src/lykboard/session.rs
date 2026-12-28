@@ -120,6 +120,15 @@ pub trait Hooks: Send {
     fn echo(&mut self, _echo: wire::Echo) {}
     /// The board is in its steno profile (`true`) or left it, for the overlay.
     fn steno_shown(&mut self, _on: bool) {}
+    /// keymux reads the board's Plover HID interface now, for the overlay: the hello asks for
+    /// `KEYS_MIRROR` only while this holds. Asked every round (only once the board answered a
+    /// hello): keep it cheap.
+    fn mirror_ready(&mut self) -> bool {
+        false
+    }
+    /// The board agreed (`true`) or stopped agreeing (or the handshake was lost) to mirror its
+    /// steno keys: the overlay shows them only while it is on.
+    fn mirror_agreed(&mut self, _on: bool) {}
 }
 
 /// Where the steno dictionaries are, as the user's steno layer reads them.
@@ -187,6 +196,9 @@ pub struct Status {
     pub overlay_entries: usize,
     pub dict_synced: u64,
     pub strokes_handed_off: u64,
+    /// The board mirrors its steno keys on Plover HID for the overlay
+    #[serde(default)]
+    pub keys_mirror: bool,
     /// What the game mode did to the board's profile, for `keymux board`
     #[serde(default)]
     pub game: String,
@@ -267,6 +279,8 @@ pub struct Session<P: Port> {
     state: State,
     phase: Phase,
     agreed: u32,
+    /// The caps keymux asked for in its last hello
+    asked: u32,
     started: Instant,
     told_not_board: bool,
     last_hello: Option<Instant>,
@@ -291,6 +305,10 @@ pub struct Session<P: Port> {
     /// Entries pulled from the board into `00-user.json` that the dictionary keymux holds does
     /// not have yet (until the files are read again)
     pulled: BTreeMap<Vec<u32>, (Want, Instant)>,
+    /// The dictionary and the board's overlay as they were the last time the two were found in
+    /// sync: (the dictionary's address, seq, generation, main CRC). The same again: no diff of
+    /// the whole dictionary (hundreds of thousands of entries) on every status round
+    in_sync: Option<(usize, u32, u32, u32)>,
     /// Lines of a stroke command in pieces
     command: String,
     game: Game,
@@ -323,6 +341,7 @@ impl<P: Port> Session<P> {
             state,
             phase: Phase::Probing,
             agreed: 0,
+            asked: 0,
             started: now,
             told_not_board: false,
             last_hello: None,
@@ -343,6 +362,7 @@ impl<P: Port> Session<P> {
             push: None,
             push_retry: None,
             pulled: BTreeMap::new(),
+            in_sync: None,
             command: String::new(),
             game: Game::default(),
             timing: Timing::default(),
@@ -373,6 +393,7 @@ impl<P: Port> Session<P> {
                 break;
             }
         }
+        self.goodbye();
         self.stop_jobs();
         self.show_steno(false);
         self.show(|s| s.connected = false);
@@ -486,6 +507,13 @@ impl<P: Port> Session<P> {
 
     fn unasked(&mut self, report: &Report) {
         match report[0] {
+            // The board switched profile: the overlay shows its steno layer from this moment,
+            // or hides it, not at the next heartbeat (up to half a second later)
+            wire::cmd::EVENT_PROFILE => {
+                if self.phase == Phase::Up && self.agreed & caps::STROKE_ECHO != 0 {
+                    self.show_steno(report[2] == wire::slot::STENO);
+                }
+            }
             wire::cmd::STROKE => {
                 if let Some(stroke) = wire::Stroke::decode(report) {
                     self.hooks.stroke(stroke);
@@ -540,6 +568,9 @@ impl<P: Port> Session<P> {
                 self.timing.hello.as_secs()
             );
             self.phase = Phase::Lapsed;
+            // The handshake is lost: nothing of the board's shows live (it stops mirroring by
+            // itself, not hearing keymux either)
+            self.set_agreed(0);
             self.stop_jobs();
             self.show_steno(false);
             self.show(|s| s.connected = false);
@@ -576,7 +607,8 @@ impl<P: Port> Session<P> {
 
     /// One hello and its answer, if one came.
     fn ask_hello(&mut self) -> Result<Option<Hello>, LinkError> {
-        let hello = Hello::keymux(&self.setup.keymux_version).encode();
+        self.asked = self.host_caps();
+        let hello = Hello::keymux_with(&self.setup.keymux_version, self.asked).encode();
         match self.link.exchange(&hello, Duration::from_millis(700)) {
             Ok(answer) => Ok(Hello::decode(&answer)),
             Err(LinkError::Timeout | LinkError::Status(..)) => Ok(None),
@@ -594,20 +626,23 @@ impl<P: Port> Session<P> {
         } else {
             self.timing.caps
         };
-        if self.last_caps.elapsed() < every {
+        // keymux's own side changed (its reader of the board's Plover HID came or went): say so
+        // at once, the board's mirror follows it
+        let ours = self.host_caps() != self.asked;
+        if self.last_caps.elapsed() < every && !ours {
             return Ok(());
         }
         self.last_caps = Instant::now();
         let Some(board) = self.ask_hello()? else {
             return Ok(());
         };
-        let agreed = wire::caps::KEYMUX & board.caps;
+        let agreed = self.asked & board.caps;
         let same_brain = crate::lock(&self.status).brain_fw == board.brain_fw;
         if agreed == self.agreed && same_brain {
             return Ok(());
         }
         let gained = agreed & !self.agreed;
-        self.agreed = agreed;
+        self.set_agreed(agreed);
         {
             let state = self.board();
             state.board_fw.clone_from(&board.board_fw);
@@ -637,6 +672,54 @@ impl<P: Port> Session<P> {
         Ok(())
     }
 
+    /// The caps keymux asks for now: its own, and the keys mirror while it reads the board's
+    /// Plover HID (only once the board answered a hello: a device that never did gets none).
+    fn host_caps(&mut self) -> u32 {
+        let mirror = if self.board_answered() && self.hooks.mirror_ready() {
+            caps::KEYS_MIRROR
+        } else {
+            0
+        };
+        caps::KEYMUX | mirror
+    }
+
+    /// The board answered a hello in this session.
+    fn board_answered(&self) -> bool {
+        self.phase != Phase::Probing
+    }
+
+    /// The agreed set changed: the overlay's keys mirror follows it.
+    fn set_agreed(&mut self, agreed: u32) {
+        let before = self.agreed & caps::KEYS_MIRROR != 0;
+        let now = agreed & caps::KEYS_MIRROR != 0;
+        self.agreed = agreed;
+        if before != now {
+            info!(
+                "lykboard {}: its steno keys {} on the overlay",
+                self.setup.serial,
+                if now {
+                    "show live"
+                } else {
+                    "no longer show live"
+                }
+            );
+            self.hooks.mirror_agreed(now);
+            self.show(|s| s.keys_mirror = now);
+        }
+    }
+
+    /// The session ends with the board still there (the daemon stops, the user changes): a
+    /// hello without `KEYS_MIRROR`, so the board stops mirroring at once.
+    fn goodbye(&mut self) {
+        if self.phase != Phase::Up || self.asked & caps::KEYS_MIRROR == 0 {
+            return;
+        }
+        self.asked = caps::KEYMUX;
+        let hello = Hello::keymux_with(&self.setup.keymux_version, self.asked).encode();
+        let _ = self.link.exchange(&hello, Duration::from_millis(300));
+        self.set_agreed(self.agreed & !caps::KEYS_MIRROR);
+    }
+
     fn show_steno(&mut self, on: bool) {
         if self.steno_shown != on {
             self.steno_shown = on;
@@ -645,7 +728,7 @@ impl<P: Port> Session<P> {
     }
 
     fn connected(&mut self, hello: Hello) {
-        self.agreed = wire::caps::KEYMUX & hello.caps;
+        self.set_agreed(self.asked & hello.caps);
         let now = state::now_unix();
         let serial = self.setup.serial.clone();
         let first = !self.board().backed_off;
@@ -1115,6 +1198,16 @@ impl<P: Port> Session<P> {
             self.start_push(&dict);
             return Ok(());
         }
+        let synced_as = (
+            Arc::as_ptr(&dict) as usize,
+            board_status.seq,
+            board_status.generation,
+            board_status.main_crc,
+        );
+        if self.in_sync == Some(synced_as) && self.pulled.is_empty() {
+            return Ok(());
+        }
+        self.in_sync = None;
         let mut known = known.unwrap_or_default();
         // The overlay changed since keymux last looked (an edit on the board, another computer)
         let seen = (known.last_seq, known.generation);
@@ -1155,6 +1248,7 @@ impl<P: Port> Session<P> {
             self.board().dict = Some(known);
             self.save();
             self.show_dict("in sync");
+            self.in_sync = Some(synced_as);
             return Ok(());
         }
         let started = Instant::now();

@@ -101,6 +101,28 @@ pub fn usb_of_event_in(
     usb_device_above(&device)
 }
 
+/// The Plover HID node of the lykboard at `usb_device` among `sys_class_hidraw`'s nodes (named
+/// under `dev`): its own interface, never another device's Plover HID machine.
+#[must_use]
+pub fn plover_node_in(
+    sys_class_hidraw: &Path,
+    dev: &Path,
+    usb_device: &Path,
+) -> Option<crate::plover_hid::Found> {
+    crate::plover_hid::find_in(sys_class_hidraw, dev)
+        .into_iter()
+        .find(|found| {
+            found
+                .node
+                .file_name()
+                .and_then(|name| {
+                    std::fs::canonicalize(sys_class_hidraw.join(name).join("device")).ok()
+                })
+                .and_then(|dir| usb_device_above(&dir))
+                .is_some_and(|(usb, ..)| usb == usb_device)
+        })
+}
+
 /// [`usb_of_event_in`] on the real sysfs.
 #[must_use]
 pub fn usb_of_event(event: &Path) -> Option<(PathBuf, u16, u16, String)> {
@@ -113,6 +135,12 @@ pub mod fake_sys {
     //! keyboard.
 
     use std::path::{Path, PathBuf};
+
+    /// The Plover HID report descriptor (dnaq/plover-machine-hid's README).
+    const PLOVER_DESCRIPTOR: &[u8] = &[
+        0x06, 0x50, 0xFF, 0x0A, 0x56, 0x4C, 0xA1, 0x02, 0x85, 0x50, 0x25, 0x01, 0x75, 0x01, 0x95,
+        0x40, 0x05, 0x0A, 0x19, 0x00, 0x29, 0x3F, 0x81, 0x02, 0xC0,
+    ];
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -137,6 +165,7 @@ pub mod fake_sys {
             (&usb, 2, "hidraw4", None),
             (&usb, 7, "hidraw5", None),
             (&other, 2, "hidraw6", Some("event21")),
+            (&other, 3, "hidraw7", None),
         ] {
             let iface = usb.join(format!("3-4:1.{interface}"));
             write(
@@ -145,6 +174,10 @@ pub mod fake_sys {
             );
             let hid = iface.join(format!("0003:1209:0001.000{interface}"));
             std::fs::create_dir_all(&hid).unwrap();
+            // The lykboard's interface 7 and the other device's 3 speak Plover HID
+            if interface == 7 || interface == 3 {
+                std::fs::write(hid.join("report_descriptor"), PLOVER_DESCRIPTOR).unwrap();
+            }
             std::fs::create_dir_all(hidraw.join(node)).unwrap();
             std::os::unix::fs::symlink(&hid, hidraw.join(node).join("device")).unwrap();
             if let Some(event) = event {
@@ -177,6 +210,27 @@ mod tests {
         assert_eq!(found[0].serial, "0.9.1");
         assert!(found[0].usb_device.ends_with("devices/usb3/3-4"));
         assert_eq!(boards_in(Path::new("/nonexistent"), Path::new("/dev")), []);
+    }
+
+    #[test]
+    fn a_boards_own_plover_hid_node_is_found_and_no_other_devices() {
+        let dir = TestDir::new("keymux-lykboard-plover-node");
+        let (hidraw, _) = fake_sys::build(&dir, "S1");
+        let board = std::fs::canonicalize(dir.join("devices/usb3/3-4")).unwrap();
+        let other = std::fs::canonicalize(dir.join("devices/usb3/3-5")).unwrap();
+        let found = plover_node_in(&hidraw, Path::new("/dev"), &board).unwrap();
+        assert_eq!(found.node, PathBuf::from("/dev/hidraw5"));
+        // Another device's Plover HID machine is never read as a board's mirror (it stays the
+        // daemon's own Plover HID machines', as ever), and a device with none has none
+        assert_ne!(
+            plover_node_in(&hidraw, Path::new("/dev"), &other).map(|f| f.node),
+            Some(PathBuf::from("/dev/hidraw5"))
+        );
+        assert!(plover_node_in(&hidraw, Path::new("/dev"), Path::new("/nowhere")).is_none());
+        assert_eq!(
+            crate::plover_hid::find_in(&hidraw, Path::new("/dev")).len(),
+            2
+        );
     }
 
     #[test]

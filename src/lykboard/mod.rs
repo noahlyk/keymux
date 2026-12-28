@@ -18,6 +18,7 @@ pub mod block;
 pub mod dictsync;
 pub mod find;
 pub mod link;
+pub mod mirror;
 pub mod owner;
 pub mod ronscan;
 pub mod session;

@@ -50,6 +50,8 @@ struct Board {
     /// Answers to `ActivateProfile` still Busy
     busy: usize,
     activations: Vec<u8>,
+    /// The caps of keymux's last hello
+    last_hello_caps: u32,
 }
 
 fn u32_at(r: &[u8], at: usize) -> u32 {
@@ -80,6 +82,7 @@ impl Board {
         match r[0] {
             cmd::HELLO => {
                 self.hellos += 1;
+                self.last_hello_caps = u32_at(r, 2);
                 return vec![wire::Hello {
                     version: 3,
                     caps: self.caps,
@@ -358,6 +361,9 @@ struct Seen {
     echoes: Vec<wire::Echo>,
     steno_shown: Vec<bool>,
     commands: Vec<String>,
+    /// What `mirror_ready` answers
+    mirror_ready: bool,
+    mirror_agreed: Vec<bool>,
 }
 
 struct FakeHooks(Arc<Mutex<Seen>>);
@@ -383,6 +389,12 @@ impl Hooks for FakeHooks {
     }
     fn command(&mut self, text: &str) {
         crate::lock(&self.0).commands.push(text.into());
+    }
+    fn mirror_ready(&mut self) -> bool {
+        crate::lock(&self.0).mirror_ready
+    }
+    fn mirror_agreed(&mut self, on: bool) {
+        crate::lock(&self.0).mirror_agreed.push(on);
     }
 }
 
@@ -1038,4 +1050,114 @@ fn the_boards_strokes_and_steno_profile_reach_the_overlay_hooks() {
     rig.until("the layer gone", |r| {
         crate::lock(&r.seen).steno_shown == [true, false]
     });
+}
+
+#[test]
+fn keymux_asks_for_the_keys_mirror_only_while_it_reads_it_and_says_goodbye() {
+    let mut rig = rig("keymux-lykboard-keys-mirror", None, 5);
+    crate::lock(&rig.board).caps = 0x1FFF;
+    rig.until("backed off", |r| {
+        !crate::lock(&r.seen).backed_off.is_empty()
+    });
+    let hello_caps = |rig: &Rig| crate::lock(&rig.board).last_hello_caps;
+    assert_eq!(
+        hello_caps(&rig) & wire::caps::KEYS_MIRROR,
+        0,
+        "not reading it yet"
+    );
+    assert!(!crate::lock(&rig.status).keys_mirror);
+    // The reader is ready: a hello at once, not at the next caps round (100 ms here)
+    let hellos = crate::lock(&rig.board).hellos;
+    crate::lock(&rig.seen).mirror_ready = true;
+    rig.steps(2);
+    assert_eq!(crate::lock(&rig.board).hellos, hellos + 1);
+    assert_ne!(hello_caps(&rig) & wire::caps::KEYS_MIRROR, 0);
+    assert_eq!(crate::lock(&rig.seen).mirror_agreed, [true]);
+    assert!(crate::lock(&rig.status).keys_mirror);
+    // The reader stops: the board is told at once
+    crate::lock(&rig.seen).mirror_ready = false;
+    rig.steps(2);
+    assert_eq!(hello_caps(&rig) & wire::caps::KEYS_MIRROR, 0);
+    assert_eq!(crate::lock(&rig.seen).mirror_agreed, [true, false]);
+    // Ready again, then the session ends: a goodbye without the bit
+    crate::lock(&rig.seen).mirror_ready = true;
+    rig.steps(2);
+    assert_eq!(crate::lock(&rig.seen).mirror_agreed, [true, false, true]);
+    let board = Arc::clone(&rig.board);
+    rig.control.send(Control::Shutdown).unwrap();
+    rig.session.run();
+    assert_eq!(
+        crate::lock(&board).last_hello_caps & wire::caps::KEYS_MIRROR,
+        0
+    );
+}
+
+#[test]
+fn a_board_without_the_mirror_agrees_to_none_however_keymux_asks() {
+    let mut rig = rig("keymux-lykboard-mirror-old-board", None, 5);
+    crate::lock(&rig.seen).mirror_ready = true;
+    rig.until("backed off", |r| {
+        !crate::lock(&r.seen).backed_off.is_empty()
+    });
+    rig.steps(4);
+    assert_eq!(crate::lock(&rig.seen).mirror_agreed, Vec::<bool>::new());
+    assert_eq!(crate::lock(&rig.status).agreed, wire::caps::KEYMUX);
+}
+
+#[test]
+fn a_device_that_never_answers_is_never_asked_for_the_mirror() {
+    let mut rig = rig("keymux-lykboard-mirror-no-hello", None, 5);
+    crate::lock(&rig.board).answers = false;
+    crate::lock(&rig.seen).mirror_ready = true;
+    rig.until("not a board", |r| crate::lock(&r.seen).not_a_board > 0);
+    assert_eq!(
+        crate::lock(&rig.board).last_hello_caps & wire::caps::KEYS_MIRROR,
+        0
+    );
+    assert_eq!(crate::lock(&rig.seen).mirror_agreed, Vec::<bool>::new());
+    assert_eq!(crate::lock(&rig.seen).backed_off, Vec::<String>::new());
+}
+
+#[test]
+fn losing_the_handshake_turns_the_mirror_off_and_a_new_one_turns_it_on_again() {
+    let mut rig = rig("keymux-lykboard-mirror-lapse", None, 5);
+    crate::lock(&rig.board).caps = 0x1FFF;
+    crate::lock(&rig.seen).mirror_ready = true;
+    rig.until("mirror on", |r| {
+        crate::lock(&r.seen).mirror_agreed == [true]
+    });
+    assert!(crate::lock(&rig.status).keys_mirror);
+    // The board stops answering: a lapse, the mirror off
+    crate::lock(&rig.board).answers = false;
+    rig.until("mirror off", |r| {
+        crate::lock(&r.seen).mirror_agreed == [true, false]
+    });
+    assert!(!crate::lock(&rig.status).keys_mirror);
+    // It answers again: a new hello asks for it, and it is on
+    crate::lock(&rig.board).answers = true;
+    rig.until("mirror on again", |r| {
+        crate::lock(&r.seen).mirror_agreed == [true, false, true]
+    });
+}
+
+#[test]
+fn the_boards_profile_switch_shows_and_hides_the_steno_layer_at_once() {
+    let mut rig = rig("keymux-lykboard-profile-event", None, 5);
+    // Heartbeats far apart: only the event can show it in time
+    rig.session.timing.beat = Duration::from_secs(60);
+    rig.until("backed off", |r| {
+        !crate::lock(&r.seen).backed_off.is_empty()
+    });
+    let event = |slot: u8| {
+        let mut r = [0u8; wire::REPORT_LEN];
+        r[0] = cmd::EVENT_PROFILE;
+        r[2] = slot;
+        r
+    };
+    crate::lock(&rig.inbox).push_back(event(wire::slot::STENO));
+    rig.steps(1);
+    assert_eq!(crate::lock(&rig.seen).steno_shown, [true]);
+    crate::lock(&rig.inbox).push_back(event(wire::slot::TYPING));
+    rig.steps(1);
+    assert_eq!(crate::lock(&rig.seen).steno_shown, [true, false]);
 }

@@ -1,0 +1,286 @@
+//! A lykboard's steno keys, live on the overlay.
+//!
+//! The board mirrors them on its Plover HID interface while its brain translates (tag-team cap `KEYS_MIRROR`, the board's
+//! `docs/board-sync.md`), and a thread of keymux's reads them here for the overlay only.
+//!
+//! Nothing is typed or translated from them: the board types its own strokes, and what a stroke
+//! typed comes as its echo (`0x8F`) through the session. Only a board that answered keymux's
+//! hello is read this way, and only while it agreed to the mirror; every other keyboard and
+//! machine goes through keymux's own engine as ever.
+
+use crate::event_processor::control::{Controlled, Signal};
+use crate::event_processor::machine::{Next, Node};
+use crate::plover_hid::{self, KeyMap};
+use crate::steno::overlay::OverlayHub;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tracing::{error, info};
+
+/// The chord the board's keys make, as the overlay draws a stroke being written.
+///
+/// Every key pressed since the hand came down, and the keys down now. When the last key comes up the
+/// chord stays lit, whole, until the stroke's echo puts it on the tape.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Chord {
+    pub chord: u32,
+    pub held: u32,
+}
+
+impl Chord {
+    /// A report with the layer's stroke bits `down`: the chord to show.
+    #[must_use]
+    pub const fn report(&mut self, down: u32) -> Self {
+        if self.held == 0 && down != 0 {
+            // A new stroke
+            self.chord = 0;
+        }
+        self.chord |= down;
+        self.held = down;
+        *self
+    }
+
+    /// The pair as one word, for [`Live`].
+    const fn word(self) -> u64 {
+        (self.chord as u64) << 32 | self.held as u64
+    }
+}
+
+/// The keys being held on the board now, shared with the session's echo.
+///
+/// The echo of a stroke puts it on the tape, which clears the keys shown, and the keys of the next stroke (already
+/// coming down) are shown again.
+#[derive(Debug, Default)]
+pub struct Live(AtomicU64);
+
+impl Live {
+    fn set(&self, chord: Chord) {
+        self.0.store(chord.word(), Ordering::Release);
+    }
+
+    /// The chord in progress, if keys are held.
+    #[must_use]
+    pub fn held(&self) -> Option<Chord> {
+        let word = self.0.load(Ordering::Acquire);
+        let chord = Chord {
+            chord: (word >> 32) as u32,
+            held: word as u32,
+        };
+        (chord.held != 0).then_some(chord)
+    }
+}
+
+/// What the overlay is told of one report, while the board agreed to the mirror (`active`):
+/// the chord, or nothing. Reports while it is off are dropped, and a chord in progress when it
+/// goes off is cleared.
+pub fn show(
+    keys: &KeyMap,
+    chord: &mut Chord,
+    report: &[u8],
+    active: bool,
+    hub: &OverlayHub,
+    live: &Live,
+) {
+    let Some(down) = plover_hid::parse_report(report) else {
+        return;
+    };
+    if !active {
+        if chord.held != 0 {
+            *chord = Chord::default();
+            live.set(*chord);
+            hub.set_keys(0, 0);
+        }
+        return;
+    }
+    let shown = chord.report(keys.stroke_bits(down));
+    live.set(shown);
+    hub.set_keys(shown.chord, shown.held);
+}
+
+/// Read the board's Plover HID node `path` until it is unplugged or the session says stop.
+///
+/// Its keys show on `hub` while `active`. `ready` says the node is open: only then does the
+/// session ask the board for the mirror. Runs on a thread of its own, woken by each report, so
+/// a key reaches the overlay whatever the session is doing.
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    path: &Path,
+    keys: &KeyMap,
+    hub: &OverlayHub,
+    control: &Controlled,
+    ready: &AtomicBool,
+    active: &AtomicBool,
+    live: &Live,
+) {
+    crate::realtime::tune_key_thread();
+    let mut node = match Node::open(path) {
+        Ok(node) => node,
+        Err(e) => {
+            error!("lykboard keys ({}): cannot open it: {e}", path.display());
+            return;
+        }
+    };
+    info!(
+        "lykboard keys ({}): shown on the overlay while the board mirrors them",
+        path.display()
+    );
+    ready.store(true, Ordering::Release);
+    let mut chord = Chord::default();
+    loop {
+        while let Some(signal) = control.take() {
+            if signal == Signal::Shutdown {
+                ready.store(false, Ordering::Release);
+                return;
+            }
+        }
+        match node.read() {
+            Next::Report(report) => {
+                show(
+                    keys,
+                    &mut chord,
+                    report,
+                    active.load(Ordering::Acquire),
+                    hub,
+                    live,
+                );
+            }
+            Next::Nothing => {
+                if !node.wait(None, control.bell()) {
+                    break;
+                }
+            }
+            Next::Gone(why) => {
+                info!("lykboard keys ({}) gone: {why}", path.display());
+                break;
+            }
+        }
+    }
+    ready.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plover_hid::{encode_report, key_index};
+    use crate::steno::layout::Layout;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    fn down(names: &[&str]) -> [u8; 9] {
+        encode_report(
+            names
+                .iter()
+                .fold(0, |bits, name| bits | 1 << key_index(name).unwrap()),
+        )
+    }
+
+    fn lyk() -> (Layout, KeyMap) {
+        let layout = Layout::plover_with_joins(&['+', 'ə'], &['+']).unwrap();
+        let keys = KeyMap::new(
+            &layout,
+            &plover_hid::lykboard_keys(&layout, &BTreeMap::new()),
+        )
+        .unwrap();
+        (layout, keys)
+    }
+
+    #[test]
+    fn each_key_lights_as_it_goes_down_and_the_chord_stays_lit_when_it_is_up() {
+        let (layout, keys) = lyk();
+        let hub: &'static OverlayHub = Box::leak(Box::default());
+        let live = Live::default();
+        let mut chord = Chord::default();
+        let bits = |s: &str| layout.parse_stroke(s).unwrap();
+        let mut see = |names: &[&str]| {
+            show(&keys, &mut chord, &down(names), true, hub, &live);
+            let s = hub.snapshot();
+            (s.chord, s.held)
+        };
+        assert_eq!(see(&["K-"]), (bits("K"), bits("K")));
+        assert_eq!(see(&["K-", "A-"]), (bits("KA"), bits("KA")));
+        assert_eq!(see(&["A-", "-T"]), (bits("KAT"), bits("AT")));
+        assert_eq!(live.held().unwrap().chord, bits("KAT"));
+        // All up: the stroke stays lit for its echo
+        let (chord_up, held_up) = see(&[]);
+        assert_eq!(chord_up, bits("KAT"));
+        assert_eq!(held_up, 0);
+        assert_eq!(live.held(), None);
+        // The next stroke starts fresh; the lyk join key arrives as X1
+        assert_eq!(see(&["X1"]), (bits("+"), bits("+")));
+        assert!(
+            hub.snapshot().tape.is_empty(),
+            "nothing is translated or typed"
+        );
+    }
+
+    #[test]
+    fn nothing_shows_while_the_mirror_is_off_and_a_chord_is_cleared_when_it_goes_off() {
+        let (_, keys) = lyk();
+        let hub: &'static OverlayHub = Box::leak(Box::default());
+        let live = Live::default();
+        let mut chord = Chord::default();
+        show(&keys, &mut chord, &down(&["K-"]), false, hub, &live);
+        assert_eq!(hub.snapshot().chord, 0);
+        show(&keys, &mut chord, &down(&["K-"]), true, hub, &live);
+        assert_ne!(hub.snapshot().held, 0);
+        // The handshake lost mid-chord: the keys go dark, and later reports show nothing
+        show(&keys, &mut chord, &down(&["K-", "A-"]), false, hub, &live);
+        let s = hub.snapshot();
+        assert_eq!((s.chord, s.held), (0, 0));
+        assert_eq!(live.held(), None);
+        show(&keys, &mut chord, &down(&["A-"]), false, hub, &live);
+        assert_eq!(hub.snapshot().chord, 0);
+    }
+
+    /// From a report landing on the node to the overlay's hub having it, through the reader's
+    /// wait (`run`'s loop). Prints the numbers; run by hand with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_report_to_overlay() {
+        use std::fs::File;
+        use std::os::unix::net::UnixDatagram;
+        let (_, keys) = lyk();
+        let hub: &'static OverlayHub = Box::leak(Box::default());
+        let live = Live::default();
+        let (ours, theirs) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut node = Node::from_file(File::from(std::os::fd::OwnedFd::from(ours)));
+        let (_control, controlled) = crate::event_processor::control::channel().unwrap();
+        let reports: Vec<[u8; 9]> = [&["K-"][..], &["K-", "A-"], &["K-", "A-", "-T"], &[]]
+            .iter()
+            .map(|names| down(names))
+            .collect();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stamps = std::sync::Arc::clone(&sent);
+        let writer = std::thread::spawn(move || {
+            for _ in 0..250 {
+                for report in &reports {
+                    std::thread::sleep(Duration::from_millis(2));
+                    crate::lock(&stamps).push(Instant::now());
+                    theirs.send(report).unwrap();
+                }
+            }
+        });
+        let mut chord = Chord::default();
+        let mut lags = Vec::new();
+        while lags.len() < 1000 {
+            match node.read() {
+                Next::Report(report) => {
+                    show(&keys, &mut chord, report, true, hub, &live);
+                    let at = crate::lock(&sent)[lags.len()];
+                    lags.push(at.elapsed());
+                }
+                Next::Nothing => assert!(node.wait(None, controlled.bell())),
+                Next::Gone(e) => panic!("{e}"),
+            }
+        }
+        writer.join().unwrap();
+        lags.sort();
+        println!(
+            "report to overlay hub: median {} us, p99 {} us, max {} us ({} reports)",
+            lags[lags.len() / 2].as_micros(),
+            lags[lags.len() * 99 / 100].as_micros(),
+            lags[lags.len() - 1].as_micros(),
+            lags.len()
+        );
+    }
+}

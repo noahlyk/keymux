@@ -7,6 +7,7 @@
 //! out; a device that does not answer is then grabbed as any keyboard.
 
 use crate::config::Config;
+use crate::event_processor::control;
 use crate::event_processor::machine::StrokeTyper;
 use crate::lykboard::find::BoardNode;
 use crate::lykboard::session::{Control, DictSource, Hooks, Inputs, Play, Session, Setup, Status};
@@ -16,9 +17,11 @@ use crate::lykboard::{self as board, link::Hidraw, wire, ToolJobs};
 use crossbeam_channel::Sender;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 /// What a session tells the daemon.
@@ -167,6 +170,11 @@ impl Boards {
                 typer: None,
                 typer_failed: false,
                 echo: wire::Echo::default(),
+                answered: false,
+                mirror: None,
+                steno_retry: None,
+                mirror_off: false,
+                live: Arc::default(),
             };
             let session = Session::new(
                 port,
@@ -465,6 +473,13 @@ pub fn render(status: &Status) -> String {
             base.version, base.crc, base.length, status.overlay_seq, status.overlay_entries
         ));
     }
+    if status.connected {
+        out.push_str(if status.keys_mirror {
+            "  steno keys: live on the overlay (the board's Plover HID mirror)\n"
+        } else {
+            "  steno keys: shown when each stroke is done\n"
+        });
+    }
     if status.strokes_handed_off > 0 {
         out.push_str(&format!(
             "  strokes typed by keymux while the board could not: {}\n",
@@ -552,6 +567,40 @@ struct DaemonHooks {
     typer_failed: bool,
     /// Pieces of a stroke's echo until the last one is in
     echo: wire::Echo,
+    /// The board answered a hello: its Plover HID interface may be read
+    answered: bool,
+    /// keymux's reader of the board's Plover HID interface: its keys live on the overlay
+    mirror: Option<BoardMirror>,
+    /// When to try to start that reader again (it failed, or the node was not there yet)
+    steno_retry: Option<Instant>,
+    /// The reader is not keymux's to start: the daemon's own Plover HID machines read the
+    /// board (`plover_hid.lykboard`), or there is no steno layer
+    mirror_off: bool,
+    /// The keys held on the board now, as the reader last showed them
+    live: Arc<board::mirror::Live>,
+}
+
+/// The thread that reads a board's Plover HID interface for the overlay
+/// (`lykboard::mirror::run`). Dropping it stops the thread.
+struct BoardMirror {
+    _control: control::Control,
+    ready: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
+}
+
+/// A reader that failed waits this long before it is tried again.
+const STENO_RETRY: Duration = Duration::from_secs(30);
+/// A board whose Plover HID node is not there yet (still enumerating) is looked at again soon.
+const STENO_LOOK_AGAIN: Duration = Duration::from_secs(2);
+
+/// The Plover HID node of the lykboard at `usb_device` (`/sys/devices/.../1-4`), if any.
+fn plover_node_of(usb_device: &Path) -> Option<crate::plover_hid::Found> {
+    board::find::plover_node_in(
+        Path::new("/sys/class/hidraw"),
+        Path::new("/dev"),
+        usb_device,
+    )
 }
 
 impl DaemonHooks {
@@ -576,8 +625,104 @@ impl DaemonHooks {
     }
 }
 
+/// Whether keymux reads a board's Plover HID interface for its overlay: only a board that
+/// answered keymux's hello, whose Plover HID the daemon's own machines leave alone
+/// (`plover_hid.lykboard` off), with a steno layer to show it on.
+fn wants_mirror(answered: bool, config: &Config) -> bool {
+    let plover = &config.plover_hid;
+    answered && !(plover.enabled && plover.lykboard) && config.plover_hid_layer().is_some()
+}
+
+/// The board's Plover HID keys onto the steno layer's stroke bits (its lyk keys included).
+fn mirror_keys(config: &Config) -> Option<crate::plover_hid::KeyMap> {
+    let (_, _, steno) = config.plover_hid_layer()?;
+    let layout =
+        crate::steno::layout::Layout::plover_with_joins(&steno.extra_keys, &steno.join_keys)
+            .ok()?;
+    let keys = crate::plover_hid::lykboard_keys(&layout, &config.plover_hid.keys);
+    crate::plover_hid::KeyMap::new(&layout, &keys).ok()
+}
+
+impl DaemonHooks {
+    /// Start reading the board's Plover HID interface for the overlay.
+    fn start_mirror(&mut self) {
+        let now = Instant::now();
+        if self.steno_retry.is_some_and(|at| now < at) {
+            return;
+        }
+        let Some(keys) = mirror_keys(&self.config) else {
+            self.mirror_off = true;
+            return;
+        };
+        let Some(found) = plover_node_of(&self.usb_device) else {
+            self.steno_retry = Some(now + STENO_LOOK_AGAIN);
+            return;
+        };
+        let Ok((control, controlled)) = control::channel() else {
+            self.steno_retry = Some(now + STENO_RETRY);
+            return;
+        };
+        let ready = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(false));
+        let (thread_ready, thread_active) = (Arc::clone(&ready), Arc::clone(&active));
+        let live = Arc::clone(&self.live);
+        let spawned = thread::Builder::new()
+            .name("lykboard keys".into())
+            .spawn(move || {
+                board::mirror::run(
+                    &found.node,
+                    &keys,
+                    crate::steno::overlay::OverlayHub::global(),
+                    &controlled,
+                    &thread_ready,
+                    &thread_active,
+                    &live,
+                );
+            });
+        match spawned {
+            Ok(thread) => {
+                self.mirror = Some(BoardMirror {
+                    _control: control,
+                    ready,
+                    active,
+                    thread,
+                });
+            }
+            Err(e) => {
+                warn!("lykboard: cannot start reading its keys: {e}");
+                self.steno_retry = Some(now + STENO_RETRY);
+            }
+        }
+    }
+}
+
 impl Hooks for DaemonHooks {
+    fn mirror_ready(&mut self) -> bool {
+        if self.mirror.as_ref().is_some_and(|m| m.thread.is_finished()) {
+            // It failed (its log says why) or the node went: tried again later
+            self.mirror = None;
+            self.steno_retry = Some(Instant::now() + STENO_RETRY);
+        }
+        if !self.mirror_off && self.mirror.is_none() {
+            if wants_mirror(self.answered, &self.config) {
+                self.start_mirror();
+            } else if self.answered {
+                self.mirror_off = true;
+            }
+        }
+        self.mirror
+            .as_ref()
+            .is_some_and(|m| m.ready.load(Ordering::Acquire))
+    }
+
+    fn mirror_agreed(&mut self, on: bool) {
+        if let Some(mirror) = &self.mirror {
+            mirror.active.store(on, Ordering::Release);
+        }
+    }
+
     fn backed_off(&mut self, serial: &str) {
+        self.answered = true;
         let _ = self.events.send(BoardEvent::BackedOff {
             usb_device: self.usb_device.clone(),
             serial: serial.to_string(),
@@ -613,6 +758,15 @@ impl Hooks for DaemonHooks {
             let echo = std::mem::take(&mut self.echo);
             if let Some(typer) = self.typer() {
                 typer.machine().show_board_stroke(&echo);
+            }
+            // The tape line clears the keys shown: the next stroke's, already coming down on the
+            // board, show again
+            let mirroring = self
+                .mirror
+                .as_ref()
+                .is_some_and(|m| m.active.load(Ordering::Acquire));
+            if let Some(chord) = self.live.held().filter(|_| mirroring) {
+                crate::steno::overlay::OverlayHub::global().set_keys(chord.chord, chord.held);
             }
         }
     }
@@ -770,5 +924,25 @@ mod tests {
         // The config's owner is who files are given to
         use std::os::unix::fs::MetadataExt;
         assert_eq!(user.uid, std::fs::metadata(&config_path).unwrap().uid());
+    }
+
+    #[test]
+    fn only_a_board_that_answered_is_read_for_the_overlay_and_not_when_the_daemon_reads_it() {
+        let mut config: Config = ron::from_str("()").unwrap();
+        // No steno layer: nothing to show the keys on
+        assert!(!wants_mirror(true, &config));
+        config = ron::from_str(
+            r#"(layers: { "steno": (kind: Steno((extra_keys: ['+'], join_keys: ['+']))) })"#,
+        )
+        .unwrap();
+        assert!(wants_mirror(true, &config));
+        assert!(mirror_keys(&config).is_some());
+        assert!(!wants_mirror(false, &config), "no handshake, no mirror");
+        config.plover_hid.enabled = true;
+        config.plover_hid.lykboard = true;
+        assert!(
+            !wants_mirror(true, &config),
+            "the daemon's machines read it"
+        );
     }
 }

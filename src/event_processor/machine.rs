@@ -364,6 +364,15 @@ impl Node {
         })
     }
 
+    /// A node on `file` (opened non-blocking), for tests that feed it from a socket.
+    #[cfg(test)]
+    pub(crate) const fn from_file(file: File) -> Self {
+        Self {
+            file,
+            buffer: [0; 64],
+        }
+    }
+
     /// The next report, if one is waiting.
     pub fn read(&mut self) -> Next<'_> {
         loop {

@@ -214,6 +214,26 @@ impl KeyMap {
     }
 }
 
+/// The lykboard's keys that Plover HID has no key for.
+///
+/// As the board sends them (its `steno_common::plover::MAP`): the join keys on `X1` and `X2`, the vowel key on `X3`. Each
+/// is added to `overrides` (the config's `plover_hid.keys`, which win) where `layout` has the
+/// key it presses.
+#[must_use]
+pub fn lykboard_keys(
+    layout: &Layout,
+    overrides: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut keys = overrides.clone();
+    for (machine_key, layer_key) in [("X1", "+"), ("X2", "+"), ("X3", "ə")] {
+        if layout.slot_by_name(layer_key).is_some() {
+            keys.entry(machine_key.to_string())
+                .or_insert_with(|| layer_key.to_string());
+        }
+    }
+    keys
+}
+
 /// A Plover HID device found in sysfs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
@@ -509,5 +529,23 @@ mod tests {
             ]
         );
         assert_eq!(find_in(&dir.join("nothing"), Path::new("/dev")), vec![]);
+    }
+
+    #[test]
+    fn a_lykboards_lyk_keys_press_the_layers_join_and_vowel_keys_and_the_config_wins() {
+        let layout = Layout::plover_with_joins(&['+', 'ə'], &['+']).unwrap();
+        let keys = lykboard_keys(&layout, &BTreeMap::new());
+        assert_eq!(keys["X1"], "+");
+        assert_eq!(keys["X2"], "+");
+        assert_eq!(keys["X3"], "ə");
+        let map = KeyMap::new(&layout, &keys).unwrap();
+        let plus = 1 << layout.slot_by_name("+").unwrap();
+        assert_eq!(map.stroke_bits(1 << key_index("X1").unwrap()), plus);
+        assert_eq!(map.stroke_bits(1 << key_index("X2").unwrap()), plus);
+        // The config's own say wins, and a layer without the key gets nothing for it
+        let mine = BTreeMap::from([("X1".to_string(), String::new())]);
+        assert_eq!(lykboard_keys(&layout, &mine)["X1"], "");
+        let plover = lykboard_keys(&Layout::plover(), &BTreeMap::new());
+        assert!(plover.is_empty());
     }
 }

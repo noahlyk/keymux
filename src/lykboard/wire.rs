@@ -26,6 +26,8 @@ pub mod cmd {
     pub const ACTIVATE_PROFILE: u8 = 0x41;
     /// Board events (protocol 5), unasked: the first and the last.
     pub const EVENT_FIRST: u8 = 0x70;
+    /// Event: the board's active profile changed, `[2]` the slot (sent at once, unasked)
+    pub const EVENT_PROFILE: u8 = 0x70;
     pub const EVENT_LAST: u8 = 0x7F;
     pub const HELLO: u8 = 0x80;
     pub const UNICODE: u8 = 0x81;
@@ -92,6 +94,11 @@ pub mod caps {
     pub const SETTINGS_SYNC: u32 = 1 << 10;
     /// The board reports what each stroke typed (`0x8F`), for keymux's overlay.
     pub const STROKE_ECHO: u32 = 1 << 11;
+    /// The board mirrors its steno keys on Plover HID (its interface 7) as they change.
+    ///
+    /// Its brain types as ever; keymux reads the reports for the overlay only. Asked for only
+    /// while keymux reads that interface (the session's `Hooks::mirror_ready`).
+    pub const KEYS_MIRROR: u32 = 1 << 12;
 
     /// What keymux implements: it backs off the board's keyboard (steno on the board, the
     /// board's keymap), keeps its dictionary and settings in step, and types handed-off strokes.
@@ -99,7 +106,7 @@ pub mod caps {
         STENO_ON_BOARD | DICT_OVERLAY | BOARD_KEYMAP | STROKE_HANDOFF | SETTINGS_SYNC | STROKE_ECHO;
 
     /// The names of the bits, bit 0 first.
-    pub const NAMES: [&str; 12] = [
+    pub const NAMES: [&str; 13] = [
         "cmd-keys",
         "profile-events",
         "unicode",
@@ -112,6 +119,7 @@ pub mod caps {
         "stroke-handoff",
         "settings-sync",
         "stroke-echo",
+        "keys-mirror",
     ];
 
     /// The names of the bits set in `bits`, comma separated.
@@ -197,9 +205,15 @@ impl Hello {
     /// keymux's hello: its version and caps, its own version string.
     #[must_use]
     pub fn keymux(version: &str) -> Self {
+        Self::keymux_with(version, caps::KEYMUX)
+    }
+
+    /// keymux's hello asking for `caps`.
+    #[must_use]
+    pub fn keymux_with(version: &str, caps: u32) -> Self {
         Self {
             version: TAGTEAM_VERSION,
-            caps: caps::KEYMUX,
+            caps,
             blob_id: 0,
             dict_version: 0,
             board_fw: version.to_string(),
@@ -1180,5 +1194,6 @@ mod tests {
             "steno-on-board, dict-overlay, board-keymap, stroke-handoff, settings-sync, stroke-echo"
         );
         assert_eq!(caps::describe(0), "none");
+        assert_eq!(caps::describe(caps::KEYS_MIRROR), "keys-mirror");
     }
 }
