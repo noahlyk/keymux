@@ -20,6 +20,8 @@ pub mod control;
 mod emission_tests;
 pub mod keymap;
 pub mod layer_stack;
+#[cfg(test)]
+mod lykboard_parity_tests;
 pub mod machine;
 pub mod merge;
 #[cfg(test)]

@@ -941,6 +941,46 @@ fn the_boards_game_key_leaves_a_running_game_until_it_is_pressed_again() {
     rig.until("typing", |r| slot(r) == 1);
 }
 
+/// Fn+top-left is the board's own switch: with no game in front keymux sends nothing after it, so one press is one
+/// game mode change in all (the board's), whichever way and however often it goes.
+#[test]
+fn the_boards_game_key_without_a_game_is_the_only_switch() {
+    let mut rig = game_rig("keymux-lykboard-game-own");
+    for to in [0u8, 1, 0, 1] {
+        board_game_key(&rig, to);
+        rig.run_for(Duration::from_millis(150));
+        assert_eq!(slot(&rig), to);
+    }
+    assert!(
+        crate::lock(&rig.board).activations.is_empty(),
+        "keymux switched nothing"
+    );
+    assert!(
+        crate::lock(&rig.seen).game_left.is_empty(),
+        "nothing to leave or go back to"
+    );
+}
+
+/// With a game in front: one Fn+top-left is one change (the board's), keymux follows it and sends no switch of its
+/// own, also when the game's window takes the focus again.
+#[test]
+fn one_game_key_press_with_a_game_in_front_is_one_change() {
+    let mut rig = game_rig("keymux-lykboard-game-once");
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("gaming", |r| slot(r) == 0);
+    crate::lock(&rig.board).activations.clear();
+    board_game_key(&rig, 1);
+    rig.until("noticed", |r| crate::lock(&r.seen).game_left == [true]);
+    rig.control.send(Control::GameMode(Play::Left)).unwrap();
+    rig.run_for(Duration::from_millis(300));
+    assert_eq!(slot(&rig), 1);
+    assert!(
+        crate::lock(&rig.board).activations.is_empty(),
+        "keymux switched nothing"
+    );
+    assert_eq!(crate::lock(&rig.seen).game_left, [true]);
+}
+
 #[test]
 fn a_game_key_press_just_before_the_focus_leaves_is_still_heard() {
     let mut rig = game_rig("keymux-lykboard-game-left-late");
