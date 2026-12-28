@@ -218,6 +218,23 @@ impl Boards {
         }
     }
 
+    /// The note `keymux debug` shows for the board with `serial`: its firmware as the live
+    /// session heard it (empty before the first hello of this run).
+    #[must_use]
+    pub fn note(&self, serial: &str) -> crate::ipc::BoardNote {
+        let status = self
+            .runs
+            .values()
+            .map(|run| crate::lock(&run.status).clone())
+            .find(|status| status.serial == serial)
+            .unwrap_or_default();
+        crate::ipc::BoardNote {
+            serial: serial.to_string(),
+            board_fw: status.board_fw,
+            brain_fw: status.brain_fw,
+        }
+    }
+
     /// Game mode changed: every board goes to its gaming profile, or back.
     pub fn set_game_mode(&mut self, on: bool) {
         self.game_mode = on;

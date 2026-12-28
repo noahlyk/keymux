@@ -838,7 +838,7 @@ fn game_mode_leaves_a_board_chosen_slot_and_one_already_gaming() {
     rig.run_for(Duration::from_millis(150));
     rig.control.send(Control::GameMode(false)).unwrap();
     rig.run_for(Duration::from_millis(150));
-    assert!(crate::lock(&rig.board).activations.is_empty());
+    assert_eq!(crate::lock(&rig.board).activations.len(), 0);
 }
 
 #[test]
@@ -860,7 +860,7 @@ fn game_mode_waits_out_busy_and_gives_up_on_old_firmware_and_overrides() {
     rig.control.send(Control::GameMode(true)).unwrap();
     rig.run_for(Duration::from_millis(200));
     assert_eq!(slot(&rig), 1);
-    assert!(crate::lock(&rig.board).activations.is_empty());
+    assert_eq!(crate::lock(&rig.board).activations.len(), 0);
     // Leaving the override: the next game mode works
     crate::lock(&rig.board).overridden = false;
     rig.control.send(Control::GameMode(false)).unwrap();

@@ -368,6 +368,16 @@ impl Daemon {
             info!("Stopping processors for disconnected keyboard: {}", kbd_id);
             self.stop_processors_for_keyboard(&kbd_id);
             self.keyboard_owners.remove(&kbd_id);
+            // Unplugged (its event files are gone): forget it, so a device moved to another
+            // port is not listed twice, once at the old port. One that is only stopped (a
+            // disabled group member) still has its files and stays.
+            let unplugged = self
+                .all_keyboards
+                .get(&kbd_id)
+                .is_some_and(|meta| meta.paths.iter().all(|p| !p.exists()));
+            if unplugged {
+                self.all_keyboards.remove(&kbd_id);
+            }
         }
 
         // Collect keyboard data first to avoid borrow checker issues
@@ -547,12 +557,18 @@ impl Daemon {
     /// Whether `id` is a lykboard to leave alone: it answered a hello (now or ever), or its
     /// first hello is still out.
     fn is_backed_off_board(&self, id: &KeyboardId, meta: &KeyboardMeta) -> bool {
+        self.backed_off_board_serial(id, meta).is_some()
+    }
+
+    /// The serial of `id` when it is a lykboard left alone.
+    fn backed_off_board_serial(&self, id: &KeyboardId, meta: &KeyboardMeta) -> Option<String> {
         if !is_lykboard_id(id) || !self.boards.any() {
-            return false;
+            return None;
         }
-        meta.paths.iter().any(|path| {
+        meta.paths.iter().find_map(|path| {
             crate::lykboard::find::usb_of_event(path)
-                .is_some_and(|(usb, _, _, serial)| self.boards.leaves_alone(&usb, &serial))
+                .filter(|(usb, _, _, serial)| self.boards.leaves_alone(usb, serial))
+                .map(|(_, _, _, serial)| serial)
         })
     }
 
@@ -1949,6 +1965,9 @@ impl Daemon {
                             enabled_by_portless,
                             matched_rule,
                             group,
+                            board: self
+                                .backed_off_board_serial(id, meta)
+                                .map(|serial| self.boards.note(&serial)),
                         }
                     })
                     .collect();

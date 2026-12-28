@@ -80,6 +80,9 @@ impl DaemonDisplay {
     }
 
     fn status_str(kbd: &crate::ipc::KeyboardInfo) -> String {
+        if let Some(board) = &kbd.board {
+            return Self::board_str(board);
+        }
         match (&kbd.enabled, &kbd.matched_rule) {
             (true, None) if kbd.group.is_some() => {
                 format!(
@@ -92,6 +95,21 @@ impl DaemonDisplay {
             (false, Some(rule)) => format!("○ Disabled by \"{}\"", rule),
             (false, None) => "○ Disabled implicitly".to_string(),
         }
+    }
+
+    /// A backed-off lykboard: it runs its keymaps and steno itself, keymux keeps it in step.
+    fn board_str(board: &crate::ipc::BoardNote) -> String {
+        let firmware = if board.board_fw.is_empty() {
+            "firmware not heard yet".to_string()
+        } else if board.brain_fw.is_empty() {
+            format!("firmware {}", board.board_fw)
+        } else {
+            format!("firmware {}, brain {}", board.board_fw, board.brain_fw)
+        };
+        format!(
+            "◆ lykboard: runs on board (backed off), serial {}, {firmware}",
+            board.serial
+        )
     }
 
     fn print_keyboard_table(&self, keyboards: &[crate::ipc::KeyboardInfo]) {
@@ -119,7 +137,7 @@ impl DaemonDisplay {
 
         // Data rows
         for kbd in keyboards {
-            let status = if kbd.enabled {
+            let status = if kbd.enabled || kbd.board.is_some() {
                 Self::status_str(kbd).bright_green()
             } else {
                 Self::status_str(kbd).dimmed()
@@ -138,7 +156,7 @@ impl DaemonDisplay {
 
     fn print_keyboard_list_paragraph(&self, keyboards: &[crate::ipc::KeyboardInfo]) {
         for kbd in keyboards {
-            let status = if kbd.enabled {
+            let status = if kbd.enabled || kbd.board.is_some() {
                 Self::status_str(kbd).bright_green()
             } else {
                 Self::status_str(kbd).dimmed()
@@ -175,6 +193,7 @@ mod tests {
             enabled_by_portless: false,
             group: group.map(str::to_string),
             matched_rule: rule.map(str::to_string),
+            board: None,
         }
     }
 
@@ -196,5 +215,21 @@ mod tests {
             DaemonDisplay::status_str(&info(false, Some("16c0"), None)),
             "○ Disabled by \"16c0\""
         );
+    }
+
+    #[test]
+    fn a_backed_off_board_is_shown_as_doing_fancy_things() {
+        let mut kbd = info(false, Some("*"), None);
+        kbd.board = Some(crate::ipc::BoardNote {
+            serial: "LYK-1234".into(),
+            board_fw: "0.9.1".into(),
+            brain_fw: "b1".into(),
+        });
+        assert_eq!(
+            DaemonDisplay::status_str(&kbd),
+            "◆ lykboard: runs on board (backed off), serial LYK-1234, firmware 0.9.1, brain b1"
+        );
+        kbd.board.as_mut().unwrap().board_fw.clear();
+        assert!(DaemonDisplay::status_str(&kbd).contains("firmware not heard yet"));
     }
 }

@@ -133,6 +133,18 @@ pub struct KeyboardInfo {
     /// The config rule pattern that matched (e.g., "*", "1234", "Keychron")
     /// None if implicitly enabled/disabled (no explicit rule matched)
     pub matched_rule: Option<String>,
+    /// Set for a lykboard keymux has backed off: the board runs its own keymaps and steno
+    #[serde(default)]
+    pub board: Option<BoardNote>,
+}
+
+/// What `keymux debug` shows of a backed-off lykboard.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoardNote {
+    pub serial: String,
+    /// Empty when no hello was answered since the daemon started
+    pub board_fw: String,
+    pub brain_fw: String,
 }
 
 /// Get the IPC socket path for root daemon
