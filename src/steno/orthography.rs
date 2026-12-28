@@ -341,8 +341,7 @@ fn is_doubling_stem(word: &str) -> bool {
     }
     let last = chars[n - 1];
     let before_last = chars[n - 2];
-    let consonant_end =
-        !is_vowel(last) && !matches!(last, 'w' | 'x' | 'y') && is_vowel(before_last);
+    let consonant_end = !is_vowel(last) && !matches!(last, 'w'..='y') && is_vowel(before_last);
     consonant_end && vowel_groups(&chars) == 1
 }
 
