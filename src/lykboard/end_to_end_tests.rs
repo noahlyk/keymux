@@ -39,6 +39,15 @@ struct Board {
     batch: Vec<u8>,
     write_reports: usize,
     hellos: usize,
+    /// The active profile slot (0 gaming, 1 typing, 2 steno, 3 raw)
+    slot: u8,
+    /// No `ActivateProfile` in the firmware
+    no_profiles: bool,
+    /// An on-board profile key holds the override
+    overridden: bool,
+    /// Answers to `ActivateProfile` still Busy
+    busy: usize,
+    activations: Vec<u8>,
 }
 
 fn u32_at(r: &[u8], at: usize) -> u32 {
@@ -54,6 +63,7 @@ impl Board {
             main_version: 1,
             main_loaded: true,
             brain_version: 1,
+            slot: 1,
             ..Self::default()
         }
     }
@@ -78,7 +88,21 @@ impl Board {
                 }
                 .encode()];
             }
-            cmd::HEARTBEAT => out[2] = 1,
+            cmd::HEARTBEAT => out[2] = self.slot,
+            cmd::ACTIVATE_PROFILE => {
+                if self.no_profiles {
+                    out[1] = status::UNKNOWN_COMMAND;
+                } else if self.busy > 0 {
+                    self.busy -= 1;
+                    out[1] = status::BUSY;
+                } else if self.overridden {
+                    out[1] = status::OVERRIDDEN;
+                } else {
+                    assert_eq!(r[2], 1, "host switches say so");
+                    self.slot = r[1];
+                    self.activations.push(r[1]);
+                }
+            }
             cmd::BRAIN_STATUS => {
                 out[2] = 0b11;
                 out[19..23].copy_from_slice(&self.brain_version.to_le_bytes());
@@ -765,4 +789,99 @@ fn without_a_block_the_settings_are_left_alone_and_an_old_board_is_not_asked() {
     assert!(crate::lock(&rig.status)
         .settings
         .contains("no lykboard block"));
+}
+
+fn game_rig(name: &str) -> Rig {
+    let mut rig = rig(name, None, 0);
+    rig.until("backed off", |r| {
+        !crate::lock(&r.seen).backed_off.is_empty()
+    });
+    rig
+}
+
+fn slot(rig: &Rig) -> u8 {
+    crate::lock(&rig.board).slot
+}
+
+#[test]
+fn game_mode_switches_to_gaming_and_back_to_the_slot_it_was_in() {
+    for (before, name) in [(1u8, "typing"), (2, "steno")] {
+        let mut rig = game_rig(&format!("keymux-lykboard-game-{name}"));
+        crate::lock(&rig.board).slot = before;
+        rig.control.send(Control::GameMode(true)).unwrap();
+        rig.until("gaming", |r| slot(r) == 0);
+        rig.control.send(Control::GameMode(false)).unwrap();
+        rig.until("back", |r| slot(r) == before);
+        assert_eq!(crate::lock(&rig.board).activations, [0, before]);
+        // And no more after that
+        rig.run_for(Duration::from_millis(150));
+        assert_eq!(crate::lock(&rig.board).activations.len(), 2);
+    }
+}
+
+#[test]
+fn game_mode_leaves_a_board_chosen_slot_and_one_already_gaming() {
+    let mut rig = game_rig("keymux-lykboard-game-chosen");
+    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.until("gaming", |r| slot(r) == 0);
+    // The owner picks steno on the board while the game runs: not undone
+    crate::lock(&rig.board).slot = 2;
+    rig.control.send(Control::GameMode(false)).unwrap();
+    rig.run_for(Duration::from_millis(200));
+    assert_eq!(slot(&rig), 2);
+    assert_eq!(crate::lock(&rig.board).activations, [0]);
+
+    // Already gaming: nothing is sent, nothing restored
+    crate::lock(&rig.board).slot = 0;
+    crate::lock(&rig.board).activations.clear();
+    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.run_for(Duration::from_millis(150));
+    rig.control.send(Control::GameMode(false)).unwrap();
+    rig.run_for(Duration::from_millis(150));
+    assert!(crate::lock(&rig.board).activations.is_empty());
+}
+
+#[test]
+fn game_mode_waits_out_busy_and_gives_up_on_old_firmware_and_overrides() {
+    let mut rig = game_rig("keymux-lykboard-game-busy");
+    crate::lock(&rig.board).busy = 2;
+    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.until("gaming after busy", |r| slot(r) == 0);
+
+    let mut rig = game_rig("keymux-lykboard-game-old");
+    crate::lock(&rig.board).no_profiles = true;
+    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.run_for(Duration::from_millis(200));
+    assert_eq!(slot(&rig), 1);
+    assert!(crate::lock(&rig.status).game.contains("no profile switch"));
+
+    let mut rig = game_rig("keymux-lykboard-game-raw");
+    crate::lock(&rig.board).overridden = true;
+    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.run_for(Duration::from_millis(200));
+    assert_eq!(slot(&rig), 1);
+    assert!(crate::lock(&rig.board).activations.is_empty());
+    // Leaving the override: the next game mode works
+    crate::lock(&rig.board).overridden = false;
+    rig.control.send(Control::GameMode(false)).unwrap();
+    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.until("gaming", |r| slot(r) == 0);
+}
+
+#[test]
+fn game_mode_is_applied_again_after_a_reconnect() {
+    let mut rig = game_rig("keymux-lykboard-game-reconnect");
+    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.until("gaming", |r| slot(r) == 0);
+    // The board goes quiet, restarts into typing, answers again
+    crate::lock(&rig.board).answers = false;
+    rig.until("lapsed", |r| !crate::lock(&r.status).connected);
+    {
+        let mut board = crate::lock(&rig.board);
+        board.slot = 1;
+        board.answers = true;
+    }
+    rig.until("gaming again", |r| slot(r) == 0);
+    rig.control.send(Control::GameMode(false)).unwrap();
+    rig.until("typing again", |r| slot(r) == 1);
 }

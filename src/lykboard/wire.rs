@@ -22,6 +22,8 @@ pub const TAGTEAM_VERSION: u8 = 3;
 pub mod cmd {
     /// The host heartbeat (protocol 5): keymux is there.
     pub const HEARTBEAT: u8 = 0x62;
+    /// Activate a profile slot (RAM only), protocol 2/5.
+    pub const ACTIVATE_PROFILE: u8 = 0x41;
     /// Board events (protocol 5), unasked: the first and the last.
     pub const EVENT_FIRST: u8 = 0x70;
     pub const EVENT_LAST: u8 = 0x7F;
@@ -45,6 +47,8 @@ pub mod status {
     pub const OK: u8 = 0;
     pub const UNKNOWN_COMMAND: u8 = 1;
     pub const BAD_ARGUMENT: u8 = 5;
+    /// `ActivateProfile` while an on-board profile key holds the override.
+    pub const OVERRIDDEN: u8 = 12;
     pub const NO_BRAIN: u8 = 15;
     /// Another request is in flight: send the same report again.
     pub const BUSY: u8 = 16;
@@ -237,6 +241,23 @@ impl Hello {
             brain_fw: String::from_utf8_lossy(&r[42..42 + nr]).into_owned(),
         })
     }
+}
+
+/// The board's profile slots, by their fixed names.
+pub mod slot {
+    pub const GAMING: u8 = 0;
+    pub const TYPING: u8 = 1;
+}
+
+/// `0x41 ActivateProfile`: `[1]` slot, `[2]` 1 = caused by a window or focus change on the host
+/// (ends an on-board profile key's override). RAM only; applied at the board's next scan.
+#[must_use]
+pub const fn activate_profile(slot: u8) -> Report {
+    let mut r = [0u8; REPORT_LEN];
+    r[0] = cmd::ACTIVATE_PROFILE;
+    r[1] = slot;
+    r[2] = 1;
+    r
 }
 
 /// The heartbeat request: nothing but its command byte.

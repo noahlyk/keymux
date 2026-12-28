@@ -2089,6 +2089,7 @@ impl Daemon {
             run.control.send(Signal::GameMode(enabled));
         }
         self.machines.send_all(Signal::GameMode(enabled));
+        self.boards.set_game_mode(enabled);
     }
 
     /// Trigger adaptive stats save for all active processors

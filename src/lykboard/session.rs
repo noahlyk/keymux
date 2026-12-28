@@ -139,6 +139,8 @@ pub enum Control {
     Inputs(Box<Inputs>),
     /// `keymux board sync --now`
     SyncNow,
+    /// Game mode on or off: the board's "gaming" profile while on
+    GameMode(bool),
     Shutdown,
 }
 
@@ -159,6 +161,9 @@ pub struct Status {
     pub overlay_entries: usize,
     pub dict_synced: u64,
     pub strokes_handed_off: u64,
+    /// What the game mode did to the board's profile, for `keymux board`
+    #[serde(default)]
+    pub game: String,
 }
 
 /// Unix time as the board's 32-bit field.
@@ -174,6 +179,22 @@ pub struct Setup {
     pub keymux_version: String,
     /// Whose the state folder and every file keymux writes for the board are
     pub owner: RunAs,
+}
+
+/// What game mode has done to one board.
+#[derive(Default)]
+struct Game {
+    /// The daemon's game mode
+    want: bool,
+    /// The board is in its gaming slot because of it (or already was)
+    on: bool,
+    /// The slot to go back to; kept over a reconnect
+    before: Option<u8>,
+    /// The firmware does not know `ActivateProfile`
+    unsupported: bool,
+    /// An on-board profile key holds the board
+    refused: bool,
+    retry: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +263,7 @@ pub struct Session<P: Port> {
     pulled: BTreeMap<Vec<u32>, (Want, Instant)>,
     /// Lines of a stroke command in pieces
     command: String,
+    game: Game,
     pub timing: Timing,
 }
 
@@ -290,6 +312,7 @@ impl<P: Port> Session<P> {
             push_retry: None,
             pulled: BTreeMap::new(),
             command: String::new(),
+            game: Game::default(),
             timing: Timing::default(),
         }
     }
@@ -333,6 +356,14 @@ impl<P: Port> Session<P> {
                     self.dict_dirty = true;
                     self.settings_retry = None;
                     self.push_retry = None;
+                }
+                Ok(Control::GameMode(on)) => {
+                    if self.game.want != on {
+                        self.game.want = on;
+                        // A new decision: what was refused or unsupported is tried again
+                        self.game.refused = false;
+                        self.game.retry = None;
+                    }
                 }
                 Ok(Control::Shutdown) | Err(TryRecvError::Disconnected) => return false,
                 Err(TryRecvError::Empty) => break,
@@ -541,6 +572,11 @@ impl<P: Port> Session<P> {
             s.agreed = agreed;
         });
         self.phase = Phase::Up;
+        // The board may have restarted: its profile is looked at again, and the switch redone
+        self.game.on = false;
+        self.game.unsupported = false;
+        self.game.refused = false;
+        self.game.retry = None;
         let now = Instant::now();
         self.last_beat = now;
         self.beat_answered = now;
@@ -550,6 +586,7 @@ impl<P: Port> Session<P> {
     }
 
     fn up(&mut self) -> Result<(), LinkError> {
+        self.advance_game()?;
         self.advance_settings()?;
         self.advance_push()?;
         if self.push.is_none() && Instant::now() >= self.next_status {
@@ -577,6 +614,124 @@ impl<P: Port> Session<P> {
             let _ = std::fs::remove_file(&push.image);
             self.dict_dirty = true;
         }
+    }
+
+    // ---- game mode
+
+    /// The board's active slot, from a heartbeat asked now.
+    fn active_slot(&mut self) -> Result<Option<u8>, LinkError> {
+        match self
+            .link
+            .exchange(&wire::heartbeat(), Duration::from_millis(400))
+        {
+            Ok(answer) => Ok(wire::Heartbeat::decode(&answer).map(|h| h.active_slot)),
+            Err(LinkError::Timeout | LinkError::Status(..)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `ActivateProfile slot`: whether the board took it. A refusal is remembered.
+    fn activate(&mut self, slot: u8) -> Result<bool, LinkError> {
+        let answer = match self
+            .link
+            .exchange(&wire::activate_profile(slot), Duration::from_millis(700))
+        {
+            Ok(answer) => answer,
+            Err(LinkError::Timeout | LinkError::Status(..)) => {
+                self.game.retry = Some(Instant::now() + Duration::from_secs(1));
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        match answer[1] {
+            status::OK => Ok(true),
+            status::UNKNOWN_COMMAND => {
+                self.game.unsupported = true;
+                self.show(|s| s.game = "the board's firmware has no profile switch".into());
+                info!(
+                    "lykboard {}: no profile switch in its firmware: game mode leaves it as it is",
+                    self.setup.serial
+                );
+                Ok(false)
+            }
+            status::OVERRIDDEN => {
+                // An on-board profile key (raw mode) holds the board: that is the owner's choice
+                self.game.refused = true;
+                self.show(|s| s.game = "left alone: a profile key on the board holds it".into());
+                info!(
+                    "lykboard {}: a profile key on the board holds its profile; game mode leaves it",
+                    self.setup.serial
+                );
+                Ok(false)
+            }
+            other => {
+                warn!(
+                    "lykboard {}: ActivateProfile {slot} answered status {other}",
+                    self.setup.serial
+                );
+                self.game.retry = Some(Instant::now() + Duration::from_secs(30));
+                Ok(false)
+            }
+        }
+    }
+
+    /// Game mode on: the board's "gaming" slot; off: the slot it was in before. Only a board
+    /// still in the slot keymux put it in is switched back, so a profile the owner chose on the
+    /// board in between stays. Whatever the slot was (typing, steno, raw) is restored as it was.
+    fn advance_game(&mut self) -> Result<(), LinkError> {
+        if self.game.unsupported
+            || self.game.refused
+            || self.game.retry.is_some_and(|at| Instant::now() < at)
+        {
+            return Ok(());
+        }
+        self.game.retry = None;
+        if self.game.want && !self.game.on {
+            let Some(active) = self.active_slot()? else {
+                self.game.retry = Some(Instant::now() + Duration::from_secs(1));
+                return Ok(());
+            };
+            if active == wire::slot::GAMING {
+                self.game.on = true;
+                self.show(|s| s.game = "gaming profile".into());
+            } else if self.activate(wire::slot::GAMING)? {
+                self.game.on = true;
+                self.game.before = Some(active);
+                info!(
+                    "lykboard {}: game mode on: profile {active} -> gaming",
+                    self.setup.serial
+                );
+                self.show(|s| s.game = "gaming profile (game mode)".into());
+            }
+        } else if !self.game.want && (self.game.on || self.game.before.is_some()) {
+            let Some(active) = self.active_slot()? else {
+                self.game.retry = Some(Instant::now() + Duration::from_secs(1));
+                return Ok(());
+            };
+            let back = match self.game.before {
+                Some(before) if active == wire::slot::GAMING => Some(before),
+                _ => None,
+            };
+            let done = match back {
+                Some(before) => {
+                    let done = self.activate(before)?;
+                    if done {
+                        info!(
+                            "lykboard {}: game mode off: gaming -> profile {before}",
+                            self.setup.serial
+                        );
+                    }
+                    done
+                }
+                None => true,
+            };
+            if done {
+                self.game.on = false;
+                self.game.before = None;
+                self.show(|s| s.game.clear());
+            }
+        }
+        Ok(())
     }
 
     // ---- settings

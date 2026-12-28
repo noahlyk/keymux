@@ -67,6 +67,8 @@ pub struct Boards {
     probing: HashSet<PathBuf>,
     /// USB devices that answered this time
     answered: HashSet<PathBuf>,
+    /// Game mode, handed to every board (new sessions too)
+    game_mode: bool,
 }
 
 impl Boards {
@@ -168,6 +170,9 @@ impl Boards {
                 Arc::clone(&status),
             );
             let _ = control.send(Control::Inputs(Box::new(inputs_for(owner, &home))));
+            if self.game_mode {
+                let _ = control.send(Control::GameMode(true));
+            }
             let node = board_node.node.clone();
             let ended = events.clone();
             info!(
@@ -210,6 +215,14 @@ impl Boards {
                 &serial,
             )));
             let _ = run.control.send(Control::Inputs(Box::new(inputs)));
+        }
+    }
+
+    /// Game mode changed: every board goes to its gaming profile, or back.
+    pub fn set_game_mode(&mut self, on: bool) {
+        self.game_mode = on;
+        for run in self.runs.values() {
+            let _ = run.control.send(Control::GameMode(on));
         }
     }
 
@@ -358,6 +371,9 @@ pub fn render(status: &Status) -> String {
             &status.brain_fw
         }
     ));
+    if !status.game.is_empty() {
+        out.push_str(&format!("  game mode: {}\n", status.game));
+    }
     out.push_str(&format!(
         "  caps agreed: {}\n",
         wire::caps::describe(status.agreed)
