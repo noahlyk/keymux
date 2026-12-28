@@ -24,6 +24,8 @@ pub mod cmd {
     pub const HEARTBEAT: u8 = 0x62;
     /// Activate a profile slot (RAM only), protocol 2/5.
     pub const ACTIVATE_PROFILE: u8 = 0x41;
+    /// The game mode flag alone (the board's firmware of late 2026; older answers unknown).
+    pub const GAME_MODE: u8 = 0x6E;
     /// Board events (protocol 5), unasked: the first and the last.
     pub const EVENT_FIRST: u8 = 0x70;
     /// Event: the board's active profile changed, `[2]` the slot (sent at once, unasked)
@@ -268,6 +270,24 @@ pub mod slot {
     pub const GAMING: u8 = 0;
     pub const TYPING: u8 = 1;
     pub const STENO: u8 = 2;
+    pub const RAW: u8 = 3;
+}
+
+/// `0x6E GameMode`'s `[1]`.
+pub mod game_mode {
+    pub const OFF: u8 = 0;
+    pub const ON: u8 = 1;
+    pub const ASK: u8 = 2;
+}
+
+/// The game mode flag without naming a profile: in steno and raw the board stays there, typing
+/// and gaming are one profile with the flag off and on. The answer's `[2]` is the flag.
+#[must_use]
+pub const fn game_mode(mode: u8) -> Report {
+    let mut r = [0u8; REPORT_LEN];
+    r[0] = cmd::GAME_MODE;
+    r[1] = mode;
+    r
 }
 
 /// `0x41 ActivateProfile`: `[1]` slot, `[2]` 1 = caused by a window or focus change on the host

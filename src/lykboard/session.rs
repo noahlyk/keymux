@@ -161,7 +161,8 @@ pub enum Control {
     Inputs(Box<Inputs>),
     /// `keymux board sync --now`
     SyncNow,
-    /// Game mode: the board's "gaming" profile while [`Play::On`]
+    /// Game mode: the board's "gaming" profile while [`Play::On`], or only its game mode flag
+    /// while it is in steno or raw
     GameMode(Play),
     Shutdown,
 }
@@ -209,6 +210,14 @@ pub struct Status {
     pub game: String,
 }
 
+/// How `keymux board` starts the line of a game mode that left the profile alone.
+const BACKGROUND: &str = "on (background";
+
+/// A profile game mode does not take the board out of: only the flag changes there.
+const fn holds_profile(slot: u8) -> bool {
+    matches!(slot, wire::slot::STENO | wire::slot::RAW)
+}
+
 /// Unix time as the board's 32-bit field.
 fn now32() -> u32 {
     u32::try_from(state::now_unix()).unwrap_or(u32::MAX)
@@ -233,6 +242,11 @@ struct Game {
     on: bool,
     /// The slot to go back to; kept over a reconnect
     before: Option<u8>,
+    /// The board's game mode flag is on for this game (seen, or set by keymux): in steno or
+    /// raw, finding it off means Fn+top-left; kept over a reconnect so it is turned off
+    flagged: bool,
+    /// The firmware does not know `GameMode`: game mode switches profiles as it used to
+    no_flag: bool,
     /// The firmware does not know `ActivateProfile`
     unsupported: bool,
     /// An on-board profile key holds the board
@@ -556,7 +570,7 @@ impl<P: Port> Session<P> {
             Ok(answer) => {
                 if let Some(beat) = wire::Heartbeat::decode(&answer) {
                     self.beat_answered = Instant::now();
-                    self.observe_game_key(beat);
+                    self.observe_game_key(beat)?;
                     if self.agreed & caps::STROKE_ECHO != 0 {
                         self.show_steno(beat.active_slot == wire::slot::STENO);
                     }
@@ -774,6 +788,7 @@ impl<P: Port> Session<P> {
         // The board may have restarted: its profile is looked at again, and the switch redone
         self.game.on = false;
         self.game.unsupported = false;
+        self.game.no_flag = false;
         self.game.refused = false;
         self.game.retry = None;
         let now = Instant::now();
@@ -825,44 +840,121 @@ impl<P: Port> Session<P> {
             .link
             .exchange(&wire::heartbeat(), Duration::from_millis(400))
         {
-            Ok(answer) => Ok(wire::Heartbeat::decode(&answer).map(|beat| {
-                self.observe_game_key(beat);
-                beat.active_slot
-            })),
+            Ok(answer) => {
+                let Some(beat) = wire::Heartbeat::decode(&answer) else {
+                    return Ok(None);
+                };
+                self.observe_game_key(beat)?;
+                Ok(Some(beat.active_slot))
+            }
             Err(LinkError::Timeout | LinkError::Status(..)) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// `GameMode`: the board's flag after it, `None` when it was not answered. A firmware
+    /// without the command is remembered.
+    fn game_flag(&mut self, mode: u8) -> Result<Option<bool>, LinkError> {
+        let answer = match self
+            .link
+            .exchange(&wire::game_mode(mode), Duration::from_millis(400))
+        {
+            Ok(answer) => answer,
+            Err(LinkError::Timeout | LinkError::Status(..)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match answer[1] {
+            status::OK => Ok(Some(answer[2] != 0)),
+            status::UNKNOWN_COMMAND => {
+                self.game.no_flag = true;
+                Ok(None)
+            }
+            other => {
+                warn!(
+                    "lykboard {}: GameMode {mode} answered status {other}",
+                    self.setup.serial
+                );
+                Ok(None)
+            }
         }
     }
 
     /// Fn+top-left, read from the heartbeat: keymux's own switches end the board's override,
     /// so an override in the typing slot while keymux holds the board in gaming is the owner
     /// leaving game mode, and one in the gaming slot after that is the owner going back.
-    fn observe_game_key(&mut self, beat: wire::Heartbeat) {
-        if !beat.overridden() {
-            return;
-        }
-        if self.game.on && beat.active_slot == wire::slot::TYPING {
-            self.game.on = false;
-            if self.game.want == Play::On {
-                self.game.want = Play::Left;
+    ///
+    /// In steno and raw the key changes only the flag, so there the flag is asked for.
+    fn observe_game_key(&mut self, beat: wire::Heartbeat) -> Result<(), LinkError> {
+        let slot = beat.active_slot;
+        if holds_profile(slot) && !self.game.no_flag {
+            let watching = self.game.on && (self.game.flagged || self.game.want == Play::On);
+            let away = !self.game.on && self.game.want == Play::Left;
+            if !watching && !away {
+                return Ok(());
             }
-            info!(
-                "lykboard {}: game mode left on the board (Fn+top-left)",
-                self.setup.serial
-            );
-            self.show_left();
-            self.hooks.game_left(true);
-        } else if self.game.want == Play::Left && beat.active_slot == wire::slot::GAMING {
-            self.game.want = Play::On;
-            self.game.on = true;
-            self.game.before.get_or_insert(wire::slot::TYPING);
-            info!(
-                "lykboard {}: game mode back on from the board (Fn+top-left)",
-                self.setup.serial
-            );
-            self.show(|s| s.game = "gaming profile (game mode)".into());
-            self.hooks.game_left(false);
+            match self.game_flag(wire::game_mode::ASK)? {
+                Some(true) if away => self.game_back(),
+                Some(true) => {
+                    self.game.flagged = true;
+                    self.show_background(slot);
+                }
+                Some(false) if watching && self.game.flagged => self.game_left_on_board(),
+                _ => {}
+            }
+            return Ok(());
         }
+        // Out of steno again during the game: the flag makes that the gaming profile
+        if self.game.on
+            && slot == wire::slot::GAMING
+            && crate::lock(&self.status).game.starts_with(BACKGROUND)
+        {
+            self.show(|s| s.game = "gaming profile (game mode)".into());
+        }
+        if !beat.overridden() {
+            return Ok(());
+        }
+        if self.game.on && slot == wire::slot::TYPING {
+            self.game_left_on_board();
+        } else if self.game.want == Play::Left && slot == wire::slot::GAMING {
+            self.game.before.get_or_insert(wire::slot::TYPING);
+            self.game_back();
+        }
+        Ok(())
+    }
+
+    fn game_left_on_board(&mut self) {
+        self.game.on = false;
+        self.game.flagged = false;
+        if self.game.want == Play::On {
+            self.game.want = Play::Left;
+        }
+        info!(
+            "lykboard {}: game mode left on the board (Fn+top-left)",
+            self.setup.serial
+        );
+        self.show_left();
+        self.hooks.game_left(true);
+    }
+
+    fn game_back(&mut self) {
+        self.game.want = Play::On;
+        self.game.on = true;
+        self.game.flagged = true;
+        info!(
+            "lykboard {}: game mode back on from the board (Fn+top-left)",
+            self.setup.serial
+        );
+        self.show(|s| s.game = "gaming profile (game mode)".into());
+        self.hooks.game_left(false);
+    }
+
+    fn show_background(&self, slot: u8) {
+        let profile = if slot == wire::slot::RAW {
+            "raw"
+        } else {
+            "steno"
+        };
+        self.show(|s| s.game = format!("{BACKGROUND}, profile {profile})"));
     }
 
     fn show_left(&self) {
@@ -918,7 +1010,11 @@ impl<P: Port> Session<P> {
 
     /// Game mode on: the board's "gaming" slot; off: the slot it was in before. Only a board
     /// still in the slot keymux put it in is switched back, so a profile the owner chose on the
-    /// board in between stays. Whatever the slot was (typing, steno, raw) is restored as it was.
+    /// board in between stays.
+    ///
+    /// A board in steno or raw stays there: only its game mode flag changes (`GameMode`), and
+    /// the board's top-left key then goes to gaming instead of typing. A firmware without that
+    /// command is switched whatever it is in, and restored as it was.
     fn advance_game(&mut self) -> Result<(), LinkError> {
         if self.game.unsupported
             || self.game.refused
@@ -933,12 +1029,29 @@ impl<P: Port> Session<P> {
                 self.game.retry = Some(Instant::now() + Duration::from_secs(1));
                 return Ok(());
             };
+            if holds_profile(active) && !self.game.no_flag {
+                if self.game_flag(wire::game_mode::ON)? == Some(true) {
+                    self.game.on = true;
+                    self.game.flagged = true;
+                    info!(
+                        "lykboard {}: game mode on in the background (profile {active} stays)",
+                        self.setup.serial
+                    );
+                    self.show_background(active);
+                    return Ok(());
+                }
+                if !self.game.no_flag {
+                    self.game.retry = Some(Instant::now() + Duration::from_secs(1));
+                    return Ok(());
+                }
+            }
             if active == wire::slot::GAMING {
                 self.game.on = true;
                 self.show(|s| s.game = "gaming profile".into());
             } else if self.activate(wire::slot::GAMING)? {
                 self.game.on = true;
                 self.game.before = Some(active);
+                self.game.flagged = true;
                 info!(
                     "lykboard {}: game mode on: profile {active} -> gaming",
                     self.setup.serial
@@ -946,7 +1059,7 @@ impl<P: Port> Session<P> {
                 self.show(|s| s.game = "gaming profile (game mode)".into());
             }
         } else if (want != Play::On && self.game.on)
-            || (want == Play::Off && self.game.before.is_some())
+            || (want == Play::Off && (self.game.before.is_some() || self.game.flagged))
         {
             let Some(active) = self.active_slot()? else {
                 self.game.retry = Some(Instant::now() + Duration::from_secs(1));
@@ -956,21 +1069,32 @@ impl<P: Port> Session<P> {
                 Some(before) if active == wire::slot::GAMING => Some(before),
                 _ => None,
             };
-            let done = match back {
-                Some(before) => {
-                    let done = self.activate(before)?;
-                    if done {
-                        info!(
-                            "lykboard {}: game mode off: gaming -> profile {before}",
-                            self.setup.serial
-                        );
-                    }
-                    done
+            // The flag alone: the board is in steno or raw (the owner's choice, or from the
+            // start), or went to gaming from there by itself
+            let flag_only = self.game.flagged
+                && !self.game.no_flag
+                && (holds_profile(active) || (back.is_none() && active == wire::slot::GAMING));
+            let done = if flag_only {
+                let off = self.game_flag(wire::game_mode::OFF)?.is_some();
+                if !off && !self.game.no_flag {
+                    self.game.retry = Some(Instant::now() + Duration::from_secs(1));
                 }
-                None => true,
+                off || self.game.no_flag
+            } else if let Some(before) = back {
+                let done = self.activate(before)?;
+                if done {
+                    info!(
+                        "lykboard {}: game mode off: gaming -> profile {before}",
+                        self.setup.serial
+                    );
+                }
+                done
+            } else {
+                true
             };
             if done {
                 self.game.on = false;
+                self.game.flagged = false;
                 self.game.before = None;
                 if want == Play::Left {
                     self.show_left();

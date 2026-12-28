@@ -47,6 +47,12 @@ struct Board {
     overridden: bool,
     /// The override an on-board key took, which a focus switch ends
     key_held: bool,
+    /// The game mode flag
+    game: bool,
+    /// No `GameMode` command in the firmware
+    no_game_flag: bool,
+    /// The flags asked for with `GameMode` (not the queries)
+    flags: Vec<bool>,
     /// Answers to `ActivateProfile` still Busy
     busy: usize,
     activations: Vec<u8>,
@@ -115,6 +121,23 @@ impl Board {
                     self.slot = r[1];
                     self.key_held = false;
                     self.activations.push(r[1]);
+                    if r[1] <= 1 {
+                        self.game = r[1] == 0;
+                    }
+                }
+            }
+            cmd::GAME_MODE => {
+                if self.no_game_flag {
+                    out[1] = status::UNKNOWN_COMMAND;
+                } else {
+                    if r[1] < 2 {
+                        self.game = r[1] == 1;
+                        self.flags.push(self.game);
+                        if self.slot <= 1 {
+                            self.slot = u8::from(!self.game);
+                        }
+                    }
+                    out[2] = u8::from(self.game);
                 }
             }
             cmd::BRAIN_STATUS => {
@@ -846,9 +869,11 @@ fn slot(rig: &Rig) -> u8 {
 
 #[test]
 fn game_mode_switches_to_gaming_and_back_to_the_slot_it_was_in() {
+    // Steno only with a firmware that cannot set the flag alone
     for (before, name) in [(1u8, "typing"), (2, "steno")] {
         let mut rig = game_rig(&format!("keymux-lykboard-game-{name}"));
         crate::lock(&rig.board).slot = before;
+        crate::lock(&rig.board).no_game_flag = true;
         rig.control.send(Control::GameMode(Play::On)).unwrap();
         rig.until("gaming", |r| slot(r) == 0);
         rig.control.send(Control::GameMode(Play::Off)).unwrap();
@@ -1021,6 +1046,121 @@ fn game_mode_is_applied_again_after_a_reconnect() {
     rig.until("gaming again", |r| slot(r) == 0);
     rig.control.send(Control::GameMode(Play::Off)).unwrap();
     rig.until("typing again", |r| slot(r) == 1);
+}
+
+/// Fn+top-left in steno: the flag changes, the profile stays.
+fn board_flag_key(rig: &Rig) {
+    let mut board = crate::lock(&rig.board);
+    board.game = !board.game;
+}
+
+fn flag(rig: &Rig) -> bool {
+    crate::lock(&rig.board).game
+}
+
+/// A game in front of a board in steno (or raw): the flag follows the game, the profile never moves.
+#[test]
+fn game_mode_in_steno_and_raw_only_sets_the_flag() {
+    for (profile, name, held) in [(2u8, "steno", false), (2, "steno", true), (3, "raw", true)] {
+        let mut rig = game_rig(&format!("keymux-lykboard-flag-{name}-{held}"));
+        {
+            let mut board = crate::lock(&rig.board);
+            board.slot = profile;
+            board.overridden = held;
+            board.key_held = held;
+        }
+        for _ in 0..3 {
+            rig.control.send(Control::GameMode(Play::On)).unwrap();
+            rig.until("flag on", flag);
+            rig.run_for(Duration::from_millis(100));
+            assert_eq!(
+                crate::lock(&rig.status).game,
+                format!("on (background, profile {name})")
+            );
+            rig.control.send(Control::GameMode(Play::Off)).unwrap();
+            rig.until("flag off", |r| !flag(r));
+            rig.run_for(Duration::from_millis(100));
+            assert_eq!(crate::lock(&rig.status).game, "");
+        }
+        assert_eq!(slot(&rig), profile);
+        let board = crate::lock(&rig.board);
+        assert_eq!(board.activations, [] as [u8; 0], "no profile switch at all");
+        assert_eq!(board.flags, [true, false, true, false, true, false]);
+        assert_eq!(crate::lock(&rig.seen).game_left, [] as [bool; 0]);
+    }
+}
+
+#[test]
+fn switching_to_steno_during_a_game_stays_in_steno_after_it() {
+    let mut rig = game_rig("keymux-lykboard-flag-mid-game");
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("gaming", |r| slot(r) == 0);
+    board_game_key(&rig, 2);
+    rig.run_for(Duration::from_millis(150));
+    assert_eq!(
+        crate::lock(&rig.status).game,
+        "on (background, profile steno)"
+    );
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
+    rig.until("flag off", |r| !flag(r));
+    rig.run_for(Duration::from_millis(150));
+    assert_eq!(slot(&rig), 2);
+    assert_eq!(crate::lock(&rig.board).activations, [0]);
+    assert_eq!(crate::lock(&rig.seen).game_left, [] as [bool; 0]);
+}
+
+/// Steno when the game starts, the top-left key during it (gaming, the flag being on): the end of the game
+/// leaves the base profile as typing.
+#[test]
+fn going_to_base_from_steno_during_a_game_ends_in_typing() {
+    let mut rig = game_rig("keymux-lykboard-flag-to-base");
+    crate::lock(&rig.board).slot = 2;
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("flag on", flag);
+    board_game_key(&rig, 0);
+    rig.run_for(Duration::from_millis(150));
+    assert_eq!(crate::lock(&rig.status).game, "gaming profile (game mode)");
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
+    rig.until("typing", |r| slot(r) == 1);
+    assert!(!flag(&rig));
+    assert_eq!(crate::lock(&rig.board).activations, [] as [u8; 0]);
+}
+
+#[test]
+fn the_boards_game_key_in_steno_leaves_the_game_until_it_is_pressed_again() {
+    let mut rig = game_rig("keymux-lykboard-flag-left");
+    crate::lock(&rig.board).slot = 2;
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("flag on", flag);
+    board_flag_key(&rig);
+    rig.until("noticed", |r| crate::lock(&r.seen).game_left == [true]);
+    assert!(crate::lock(&rig.status).game.contains("left on the board"));
+    for play in [Play::Left, Play::Off, Play::Left] {
+        rig.control.send(Control::GameMode(play)).unwrap();
+        rig.run_for(Duration::from_millis(100));
+        assert!(!flag(&rig), "{play:?}");
+    }
+    assert_eq!(crate::lock(&rig.board).flags, [true]);
+    board_flag_key(&rig);
+    rig.until("back in", |r| {
+        crate::lock(&r.seen).game_left == [true, false]
+    });
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
+    rig.until("flag off", |r| !flag(r));
+    assert_eq!(slot(&rig), 2);
+    assert_eq!(crate::lock(&rig.board).activations, [] as [u8; 0]);
+}
+
+#[test]
+fn a_game_key_press_in_steno_just_before_the_focus_leaves_is_still_heard() {
+    let mut rig = game_rig("keymux-lykboard-flag-left-late");
+    crate::lock(&rig.board).slot = 2;
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("flag on", flag);
+    board_flag_key(&rig);
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
+    rig.until("noticed", |r| crate::lock(&r.seen).game_left == [true]);
+    assert_eq!(slot(&rig), 2);
 }
 
 /// The brain is up seconds after the board: keymux's first hello finds no steno on the board,
