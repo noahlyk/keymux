@@ -503,6 +503,28 @@
     //     enabled: true,
     //     layer: Some("steno"),
     //     keys: { "X1": "+", "X2": "+" },  // needs extra_keys: ['+'] on that layer
+    //     lykboard: false,                 // a lykboard's own Plover HID interface too
+    // ),
+
+    // The lykboard (keymux backs off it by itself and keeps it in step; README "lykboard: board
+    // sync"): the board's own settings file, as `lykboard-calib config dump` writes it
+    // (`keymux board block DUMP` makes this block from a dump). Keys are board positions. In
+    // each slot, the timings and mt_config fields it leaves out come from the settings above;
+    // what it writes wins. Without the block the board's settings are left alone.
+    // lykboard: (
+    //     format_version: 1,
+    //     keymux: (                        // keymux's own options, never sent to the board
+    //         settings: true,
+    //         dictionary: true,            // the steno folder onto the board's brain
+    //         fill_from_keymux: true,
+    //         tools: Some("~/code/noahlyk/lykboard/firmware/target/release"),
+    //     ),
+    //     slots: {
+    //         "typing": (
+    //             remaps: { R3C2: MT(KC_A, KC_LGUI), R3C3: MT(KC_S, KC_LALT) },
+    //         ),
+    //     },
+    //     leds: ( brightness: 160 ),
     // ),
 
     // Hot config reload: automatically reload config when file changes (default: false)

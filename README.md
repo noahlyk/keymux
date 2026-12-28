@@ -1081,7 +1081,7 @@ plover_hid: (
 - Keys by default: both `S` keys are `S-`, every `*` is `*`, every `#` is `#`, the other steno keys are themselves, and `X1` .. `X26` are nothing. `keys` changes one: a machine key name to the layer's key names it presses, separated by spaces (`"#1": "# S-"`), or `""` for none. A key named there must be one of the layer's keys (Plover's 23 or its `extra_keys`); `keymux validate` checks it.
 - The daemon runs as root, so it reads `/dev/hidrawN` with no udev rule. Plover on the same machine needs its own rule, and both reading it types every stroke twice: use one or the other.
 - One user at a time: the first logged-in user (lowest uid) whose config enables it.
-- A board that types as well as reporting (a "mirror" mode) types twice too: set it to report only.
+- A board that types as well as reporting (a "mirror" mode) types twice too: set it to report only. A lykboard's own Plover HID interface is left out unless `lykboard: true` (see "lykboard: board sync").
 - The live lookup and the add window take their text from a keyboard, so open them from a keyboard's steno layer.
 - No machine at hand: `tools/fake-plover-hid.py KAT TKOG` makes a fake one through `/dev/uhid` and strikes the strokes given.
 
@@ -1738,6 +1738,46 @@ keymux keeps its share of the delay between a key and the text small, and under 
 - **What it starts is ordinary.** A command run from a key, or the compiler building a plugin, gets normal niceness and normal standing with the out-of-memory killer, not the daemon's.
 - **The diagram keeps up.** The overlay keeps what rarely changes as pictures: the panel and the finished tape lines are one picture redrawn only when the tape changes, and each resting key and each lit key's rim is a small picture laid on. A frame is a copy plus the few keys that changed: about 0.3 ms at 1x and 1.2 ms at 2x (it was 3.4 ms and 5.2 ms with a full tape, and redrew everything for every key), and a change is drawn at once instead of waiting for the compositor's next frame callback, which at 320 Hz was up to 3 ms. The overlay process runs at niceness -10 like the daemon, and the daemon tells it of a key in one socket write.
 - **See it.** `keymux latency` prints how long the daemon took for each key since it started, from the kernel's own stamp on the key to the moment what it became was sent: count, average, worst, the 50th, 99th and 99.9th percentile and a histogram of keymux's own time (wake-up, keymap, steno translation), and apart from it the waits made on purpose, by kind: output pacing, a plugin's reading (up to `plugin_deadline_ms`), the unicode helper.
+
+## ⌨️ lykboard: board sync
+
+The lykboard (the owner's own keyboard, its firmware in the `lykboard` repo) runs the owner's keymaps, layers, home-row mods and steno on the board itself. keymux finds it, says hello on its vendor HID interface (tag-team version 3, the board's `docs/board-sync.md`), and from then on **never grabs or remaps it**: it keeps the board in step with this config instead. No config entry is needed for any of it.
+
+On every connect, in this order:
+
+1. **Hello.** A `1209:0001` device whose vendor interface answers is a lykboard. While the first hello is out (1.5 s), its keyboard is left alone; a device that does not answer is grabbed as any keyboard.
+2. **Back-off.** A board that answered is remembered by its USB serial in `~/.local/state/keymux/lykboard/boards.json` and stays backed off, also when it stops answering later. `keymux board forget SERIAL` undoes it. The heartbeat goes out every 0.5 s; 3 s without an answer is a lapse: the sync stops, a hello goes out every 2 s, and the sync runs again when the board answers.
+3. **Settings.** The `lykboard:` block below goes onto the board, only what differs: keymux compares the board's settings fingerprint (`0x8D`) and the hash of the block with the pair it kept from its last apply, and runs `lykboard-calib config apply --save` only when one changed. A save of `config.ron` that changes the block is applied within about a second, without restarting any keyboard. A change made on the board itself (the fingerprint moved, the block did not) is dumped to `board-settings-SERIAL-DATE.ron` in the state folder before keymux's block wins. No block: the board's settings are left as they are.
+4. **Dictionary.** keymux is the master of the steno folder (the steno layer's dictionaries, the one Plover HID strokes go to, in the priority keymux loads them). The board's brain holds a main dictionary keymux packed (the base) and an overlay of changes in front of it. An edit saved in a dictionary file reaches the board as one overlay write a few milliseconds after keymux reads the file again (well under a second); more than 300 changes since the base, or more than 14 KB of them, or a base keymux does not know, make a full push instead, in the background (`steno-dict-pack`, then `lykboard-calib dict push`), during which the board hands each stroke to keymux to translate and type. Entries made on the board are pulled into `00-user.json` (backed up first to `00-user.json.bak-DATE` next to it); an outline changed on both sides goes to the later change, and each pull and conflict is logged in `board-sync.log` in the state folder.
+
+```ron
+lykboard: (
+    format_version: 1,
+    // keymux's own options for the sync, never sent to the board (all optional)
+    keymux: (
+        settings: true,            // keep the board's settings in step with this block
+        dictionary: true,          // keep its dictionary in step with the steno folder
+        fill_from_keymux: true,    // shared fields a slot leaves out come from keymux's settings
+        tools: Some("~/code/noahlyk/lykboard/firmware/target/release"),  // where lykboard-calib and steno-dict-pack are, if not installed
+    ),
+    slots: {
+        "typing": (
+            remaps: { R3C2: MT(KC_A, KC_LGUI), R3C3: MT(KC_S, KC_LALT) /* ... every key */ },
+            layers: { "nav": ( priority: 3, remaps: { R3C7: KC_LEFT } ) },
+        ),
+        "steno": ( stroke: ( enabled: false, plover: Off ) ),
+    },
+    leds: ( enabled: true, brightness: 160, mode: Reactive ),
+),
+```
+
+- **The block is the board's own settings file** (`lykboard-calib config dump`, `firmware/calib/CONFIG-FORMAT.md` in the lykboard repo): keys are board positions (`R3C2`), actions are keymux's notation. keymux checks its outline (`keymux validate`) and hands it to the board's tool, which checks the rest. `calibration` is never applied.
+- **Shared fields, written once.** In every slot the block lists, `tapping_term_ms`, `double_tap_window_ms`, `oneshot_timeout_ms` and the `mt_config` fields the board has (`permissive_hold`, roll and chord detection and windows, multi-mod, cross-hand unwrap, double-tap-hold, adaptive timing, predictive scoring, `target_margin_ms`, `hold_do_nothing_emits_tap`) come from keymux's own settings unless the slot writes them: **what the block writes wins**, what it leaves out follows keymux. Remaps are not filled in (the board's keys are positions); `keymux validate` warns where the typing slot types a plain key keymux has a home-row mod on.
+- **Making the block:** `lykboard-calib config dump board.ron`, then `keymux board block board.ron` prints a `lykboard:` block to paste into `config.ron`: the dump without its calibration, and without the shared fields whose value is keymux's own (so they follow keymux from then on).
+- **The tools** run as you, not as root (the board's udev rule lets you open its node), found in the block's `keymux.tools`, then `PATH`, `/usr/local/bin`, `/usr/bin`, `~/.cargo/bin`, `~/.local/bin`. Without `lykboard-calib` the settings are not applied; without `steno-dict-pack` a full push (and taking an unknown board's dictionary as the base) cannot happen, and the overlay waits for one.
+- **First connect:** keymux packs the dictionary and compares it with the board's (its CRC): the same is taken as the base with nothing pushed, a different one is pushed.
+- **Plover HID** from the board stays off: keymux does not read a backed-off board's Plover HID interface unless `plover_hid.lykboard: true`.
+- **`keymux board`** shows each board: connected, the caps agreed, settings and dictionary in sync or what they wait for, the dictionary base and overlay seq, the last sync. `keymux board sync --now` looks again now. The log says each sync with counts, never typed text or dictionary contents.
 
 ## 🚪 Releasing a keyboard from keymux
 
