@@ -78,6 +78,12 @@ pub struct StenoEngine {
     keys: HashMap<KeyCode, u32>,
     /// Stroke keys physically down, so a release can tell which of their bits are still pressed
     held_keys: HashSet<KeyCode>,
+    /// Stroke bits a steno machine (Plover HID) holds down right now, from its last report (see
+    /// [`Self::machine_keys`])
+    machine_held: u32,
+    /// Stroke bits the machine still holds from a chord that was let go (`discard_chord`): left
+    /// out of its reports until it lets go of them, as a keyboard's swallowed keys are
+    machine_ignored: u32,
     chord: ChordState,
     timing: Timing,
     /// The last stroke sent and when, to tell a double tap
@@ -295,6 +301,8 @@ impl StenoEngine {
         Ok(Self {
             keys,
             held_keys: HashSet::new(),
+            machine_held: 0,
+            machine_ignored: 0,
             chord: ChordState::new(),
             timing: Timing {
                 double_tap_window: Duration::from_millis(u64::from(config.double_tap_window_ms)),
@@ -651,13 +659,15 @@ impl StenoEngine {
     /// Whether a chord is in progress: a key is down. A stroke already sent early leaves its still-held keys counted here.
     #[must_use]
     pub fn chord_in_progress(&self) -> bool {
-        self.chord.held() != 0 || !self.held_keys.is_empty()
+        self.chord.held() != 0 || !self.held_keys.is_empty() || self.machine_held != 0
     }
 
     /// The layer was left mid-stroke and the stroke is abandoned: the chord is cleared, and a repeat in progress or about to start is cancelled.
     /// Strokes already sent, the history and the last stroke (for a double tap) are untouched.
     pub fn discard_chord(&mut self) {
         self.held_keys.clear();
+        self.machine_ignored |= self.machine_held;
+        self.machine_held = 0;
         self.chord.clear();
         self.arming = None;
         self.repeating = None;
@@ -692,21 +702,60 @@ impl StenoEngine {
             // Loading starts with the first key down, so it overlaps the time the chord takes
             self.wake();
             self.held_keys.insert(key);
-            let before = self.chord.held();
-            let pending = self.chord.pending();
-            self.chord.press(bit);
-            if self.chord.held() != before {
-                // Another key ends a repeat. It starts a new one only if this is the last
-                // stroke again, pressed soon after it.
-                self.repeating = None;
-                self.arming = self.double_tap(now);
-            }
-            self.publish_keys();
-            if self.chord.pending() != pending {
-                self.start_peek();
-                self.request_preview();
-            }
+            self.press_bits(bit, now);
         }
+    }
+
+    /// Stroke bits went down, from a key or a steno machine.
+    fn press_bits(&mut self, bit: u32, now: Instant) {
+        let before = self.chord.held();
+        let pending = self.chord.pending();
+        self.chord.press(bit);
+        if self.chord.held() != before {
+            // Another key ends a repeat. It starts a new one only if this is the last
+            // stroke again, pressed soon after it.
+            self.repeating = None;
+            self.arming = self.double_tap(now);
+        }
+        self.publish_keys();
+        if self.chord.pending() != pending {
+            self.start_peek();
+            self.request_preview();
+        }
+    }
+
+    /// A steno machine (Plover HID) reported the stroke keys it holds down now, as stroke bits of
+    /// this layer's layout: whatever went down since its last report is pressed and whatever came
+    /// up is released, exactly as keys of a keyboard would be, so a stroke is built, sent on the
+    /// last key up (or first-up, a repeat, a plugin's `send_early`) and translated the same way.
+    /// Keys that went down in the same report as others came up are pressed first, as Plover
+    /// does: one report never splits a stroke in two. Returns output if this completed a stroke.
+    pub fn machine_keys(&mut self, down: u32, now: Instant) -> Option<StenoOutput> {
+        // Keys held through a discarded chord stay out until they have come up
+        self.machine_ignored &= down;
+        let down = down & !self.machine_ignored;
+        let pressed = down & !self.machine_held;
+        let lifted = self.machine_held & !down;
+        if pressed != 0 {
+            self.wake();
+            self.machine_held |= pressed;
+            self.press_bits(pressed, now);
+        }
+        if lifted == 0 {
+            return None;
+        }
+        self.sync_unload();
+        self.machine_held &= !lifted;
+        let released = lifted & !self.still_held();
+        self.release_bits(released, now)
+    }
+
+    /// The stroke bits some key, or the machine, still presses.
+    fn still_held(&self) -> u32 {
+        self.held_keys
+            .iter()
+            .filter_map(|other| self.keys.get(other))
+            .fold(self.machine_held, |bits, &other| bits | other)
     }
 
     /// Preview what the chord held would type if let go now (see [`super::preview`]): only
@@ -842,15 +891,15 @@ impl StenoEngine {
         self.held_keys.remove(&key);
         // A combined key (an override binding one physical key to several stroke keys at
         // once) shares bits with the keys still down, so keep those
-        let still_held: u32 = self
-            .held_keys
-            .iter()
-            .filter_map(|other| self.keys.get(other))
-            .fold(0, |bits, &other| bits | other);
+        let released = bit & !self.still_held();
+        self.release_bits(released, now)
+    }
+
+    /// Stroke bits came up that no key, nor the machine, still presses.
+    fn release_bits(&mut self, released: u32, now: Instant) -> Option<StenoOutput> {
         // Letting go of a key ends a repeat in progress and cancels one about to start
         self.arming = None;
         self.repeating = None;
-        let released = bit & !still_held;
         // A peek holds the stroke whole until its last key is up: nothing is sent early
         let finished = self
             .chord
@@ -1785,6 +1834,8 @@ impl StenoEngine {
         Self {
             keys: build_key_map(&preset("qwerty").unwrap(), overrides).unwrap(),
             held_keys: HashSet::new(),
+            machine_held: 0,
+            machine_ignored: 0,
             chord: ChordState::new(),
             timing: Timing::default(),
             last: None,

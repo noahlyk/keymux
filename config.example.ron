@@ -494,6 +494,17 @@
     // GTK/IBus Unicode entry (Ctrl+Shift+U, hex, Space); Off types each as '?'.
     // unicode_output: Auto,
 
+    // Steno machines that speak Plover HID (QMK, ZMK, RMK and other boards with a Plover HID
+    // interface): every one connected strokes into a steno layer's engine, with its
+    // dictionaries, history and undo. Off by default (Plover reading the same machine would
+    // type everything twice). `layer` defaults to the steno layer there is; `keys` maps
+    // machine keys the default leaves out (X1 .. X26) or changes one ("" for none).
+    // plover_hid: (
+    //     enabled: true,
+    //     layer: Some("steno"),
+    //     keys: { "X1": "+", "X2": "+" },  // needs extra_keys: ['+'] on that layer
+    // ),
+
     // Hot config reload: automatically reload config when file changes (default: false)
     // When enabled, changes to config.ron are immediately applied without restarting daemon
     // Useful for: Testing configs, live tuning, rapid iteration

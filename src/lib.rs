@@ -40,6 +40,7 @@ pub mod latency;
 pub mod niri;
 #[cfg(feature = "overlay")]
 pub mod overlay;
+pub mod plover_hid;
 pub mod realtime;
 pub mod running;
 pub mod session_manager;

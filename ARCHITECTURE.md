@@ -582,6 +582,10 @@ group "desk"  ── ONE thread ── Pump ── KeymapProcessor ── virtua
 
 `Merge` is a `Source` for the same `Pump` a single keyboard uses: it reads every ready device, sorts the batch by the kernel's timestamps, then applies the key state rule (a code is held while ANY member holds it: press on 0 to 1, release on 1 to 0) and hands the pump one ordered stream. Members join and leave through an `Arrival` channel plus the doorbell; a leaving member releases its keys by the same rule. A keyboard in no group still gets one thread per event file, unchanged. In the daemon, `sync_groups` (daemon.rs) reconciles each group's devices with what is connected on every resync; a group's thread ends when its last device is gone.
 
+#### Plover HID Machines: One Thread Per Machine
+
+A steno machine on Plover HID (`plover_hid` in the config) is a hidraw node, not an input device, so it has no keymap and no layers: its thread (`src/event_processor/machine.rs`) owns the `StenoEngine` of one steno layer, built as a keyboard's is (same shared history, same shared dictionaries), and a virtual keyboard of its own. Each report is the whole set of keys down; `StenoEngine::machine_keys` presses what went down and releases what came up, so chords, first-up, repeat and translation are the keyboard's code. `src/plover_hid.rs` is the protocol (descriptor match, the big-endian bitmap, the machine keys onto the layer's keys, sysfs discovery); `src/daemon/plover_hid.rs` starts and stops the threads on the same resyncs as keyboards (udev's `hidraw` subsystem included).
+
 #### Thread Lifecycle
 
 1. **Spawn**: Daemon creates thread when keyboard assigned to user

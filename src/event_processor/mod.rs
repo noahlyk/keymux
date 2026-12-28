@@ -20,6 +20,7 @@ pub mod control;
 mod emission_tests;
 pub mod keymap;
 pub mod layer_stack;
+pub mod machine;
 pub mod merge;
 #[cfg(test)]
 mod merge_tests;

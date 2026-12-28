@@ -1,6 +1,7 @@
 /// The daemon: one loop that reacts to hotplug, IPC, window focus, config changes and
 /// session changes, each arriving from a thread of its own, while every keyboard's event
 /// processor runs on its own thread and never waits on any of it.
+use super::plover_hid::{Machines, Wanting};
 use crate::config::ConfigManager;
 use crate::event_processor::merge::Arrival;
 use crate::event_processor::{self, control};
@@ -66,6 +67,8 @@ enum Dead {
     Processor(PathBuf, u64),
     /// The thread of a keyboard group, by name
     Group(String, u64),
+    /// The thread of a Plover HID machine, by hidraw node
+    Machine(PathBuf, u64),
 }
 
 /// A thread feeding the daemon's loop, named so a dead one can be taken out of the select
@@ -121,6 +124,8 @@ pub struct Daemon {
     /// warning is logged once per session rather than every 5-second
     /// session-refresh tick.
     warned_missing_config: HashSet<u32>,
+    /// The Plover HID steno machines being read, one thread each
+    machines: Machines,
 }
 
 impl Daemon {
@@ -163,6 +168,7 @@ impl Daemon {
             window_overrides: HashMap::new(),
             last_focused_window: None,
             warned_missing_config: HashSet::new(),
+            machines: Machines::default(),
         })
     }
 
@@ -249,6 +255,7 @@ impl Daemon {
                     match dead {
                         Ok(Dead::Processor(path, run)) => self.processor_died(&path, run),
                         Ok(Dead::Group(name, run)) => self.group_died(&name, run),
+                        Ok(Dead::Machine(node, run)) => self.machines.ended(&node, run),
                         Err(_) => {}
                     }
                 }
@@ -451,6 +458,45 @@ impl Daemon {
                 }
             }
         }
+
+        self.sync_plover_hid();
+    }
+
+    /// Read the Plover HID machines connected, for the active users whose config enables them
+    /// (lowest uid first); stop the ones gone or no longer wanted. sysfs is only looked at while
+    /// someone wants them.
+    fn sync_plover_hid(&mut self) {
+        let mut users: Vec<Wanting> = self
+            .user_configs
+            .iter()
+            .filter(|(uid, mgr)| {
+                mgr.config().plover_hid.enabled && self.session_manager.is_user_active(**uid)
+            })
+            .map(|(uid, mgr)| Wanting {
+                uid: *uid,
+                config: mgr.get_config(),
+                config_path: mgr.get_config_path(),
+            })
+            .collect();
+        users.sort_by_key(|user| user.uid);
+        if users.is_empty() && self.machines.is_empty() {
+            return;
+        }
+        let found = if users.is_empty() {
+            Vec::new()
+        } else {
+            crate::plover_hid::find()
+        };
+        let dead_tx = self.processor_dead_tx.clone();
+        self.machines.sync(
+            &found,
+            &users,
+            self.game_mode_active,
+            next_run_id,
+            move |node, run| {
+                let _ = dead_tx.send(Dead::Machine(node, run));
+            },
+        );
     }
 
     /// Load configs for all active users
@@ -984,9 +1030,10 @@ impl Daemon {
         }
     }
 
-    /// How many processor threads run: one per event file of a keyboard, one per group.
+    /// How many processor threads run: one per event file of a keyboard, one per group, one
+    /// per Plover HID machine.
     fn thread_count(&self) -> usize {
-        self.active_processors.len() + self.groups.len()
+        self.active_processors.len() + self.groups.len() + self.machines.len()
     }
 
     /// Start hotplug monitor (udev)
@@ -1000,6 +1047,8 @@ impl Daemon {
                     .arg("monitor")
                     .arg("--udev")
                     .arg("--subsystem-match=input")
+                    // Plover HID machines are hidraw nodes, with no input device of their own
+                    .arg("--subsystem-match=hidraw")
                     .stdout(Stdio::piped())
                     .spawn()
                     .expect("Failed to start udevadm monitor");
@@ -1009,7 +1058,7 @@ impl Daemon {
                     let reader = std::io::BufReader::new(stdout);
 
                     for line in reader.lines().map_while(Result::ok) {
-                        if line.contains("event") {
+                        if line.contains("event") || line.contains("hidraw") {
                             let _ = tx.send(line);
                         }
                     }
@@ -1439,6 +1488,7 @@ impl Daemon {
         for name in group_names {
             self.stop_group(&name);
         }
+        self.machines.stop_all();
         self.keyboard_owners.clear();
 
         // Step 3: Clear and reload configs
@@ -1532,6 +1582,7 @@ impl Daemon {
         for name in group_names {
             self.stop_group(&name);
         }
+        self.machines.stop_all();
 
         let mut join_tasks = Vec::new();
         for path in paths {
@@ -1862,6 +1913,7 @@ impl Daemon {
         for run in self.groups.values() {
             run.control.send(Signal::GameMode(enabled));
         }
+        self.machines.send_all(Signal::GameMode(enabled));
     }
 
     /// Trigger adaptive stats save for all active processors

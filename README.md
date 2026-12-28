@@ -1063,6 +1063,28 @@ Add a steno layer. Its name doesn't matter; `kind` is what makes it a steno laye
 - On a steno layer, keys that are neither stroke keys nor remapped are swallowed, so an accidental press types nothing, except Escape, which takes the layer back to normal (see `{:normal}`). Delete always passes through.
 - Turn the layer on with `TO("steno")` (stays on, exclusive) or `TG("steno")` (toggle), and leave with `TO("base")`. A keyboard can also start in steno with `default_layer`.
 
+### Plover HID machines
+
+A steno machine (or keyboard) with a Plover HID interface sends which steno keys are down on a USB HID interface of its own (usage page `0xFF50`, usage `0x4C56`, report `0x50`: a 64-key bitmap on every key change), the protocol Plover reads as its "Plover HID" machine, and QMK, ZMK and RMK can send. keymux can read it instead of Plover: its strokes go to a steno layer's engine, with that layer's dictionaries, the shared history (undo and spacing carry on from strokes struck on a keyboard, and back), the tape, the overlay, repeat and first-up.
+
+```ron
+plover_hid: (
+    enabled: true,                        // off by default
+    layer: Some("steno"),                 // default: the steno layer there is (the first by name)
+    keys: { "X1": "+", "X2": "+" },       // optional: machine keys onto the layer's keys
+),
+```
+
+- Every Plover HID device connected is read, found by its report descriptor: plugged in before or after the daemon starts, and dropped when unplugged, with nothing to restart. The daemon log says `Plover HID machine NAME (/dev/hidrawN): reading it for user UID`.
+- The machine is always in steno: no layer needs to be on for it, and keyboards keep their own layers. `{:engine:toggle}` from the machine has no layer to leave and does nothing. Game mode stops it when the layer is `disabled_in_game_mode`.
+- A stroke is every key that went down until all are up, as on a keyboard. Keys that come up and go down in one report stay in one stroke, as Plover does.
+- Keys by default: both `S` keys are `S-`, every `*` is `*`, every `#` is `#`, the other steno keys are themselves, and `X1` .. `X26` are nothing. `keys` changes one: a machine key name to the layer's key names it presses, separated by spaces (`"#1": "# S-"`), or `""` for none. A key named there must be one of the layer's keys (Plover's 23 or its `extra_keys`); `keymux validate` checks it.
+- The daemon runs as root, so it reads `/dev/hidrawN` with no udev rule. Plover on the same machine needs its own rule, and both reading it types every stroke twice: use one or the other.
+- One user at a time: the first logged-in user (lowest uid) whose config enables it.
+- A board that types as well as reporting (a "mirror" mode) types twice too: set it to report only.
+- The live lookup and the add window take their text from a keyboard, so open them from a keyboard's steno layer.
+- No machine at hand: `tools/fake-plover-hid.py KAT TKOG` makes a fake one through `/dev/uhid` and strikes the strokes given.
+
 ### Typing
 
 - Press a stroke's keys together. The stroke is translated when they come up.

@@ -13,7 +13,8 @@ use std::time::Instant;
 /// Keys that always reach the screen on a steno layer, without a remap.
 const STENO_PASSTHROUGH: [KeyCode; 1] = [KeyCode::KC_DEL];
 
-fn steno_result(output: Option<StenoOutput>) -> ProcessResult {
+/// What a steno engine's output types, as a keymap result.
+pub fn steno_result(output: Option<StenoOutput>) -> ProcessResult {
     match output {
         None => ProcessResult::None,
         Some(StenoOutput::Type(text)) => ProcessResult::TypeString(text),

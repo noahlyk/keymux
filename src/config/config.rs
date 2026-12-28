@@ -1140,6 +1140,57 @@ pub struct Config {
     /// says. See [`UnicodeOutput`].
     #[serde(default)]
     pub unicode_output: UnicodeOutput,
+
+    /// Steno machines that speak Plover HID (a keyboard's own USB interface with usage page
+    /// `0xFF50`, as Plover reads them): their strokes go to a steno layer's engine. Off unless
+    /// `enabled`. See [`PloverHidConfig`].
+    #[serde(default)]
+    pub plover_hid: PloverHidConfig,
+}
+
+/// Strokes from a Plover HID steno machine.
+///
+/// With `enabled`, every Plover HID device connected (found by its report descriptor, plugged in
+/// before or after the daemon starts) is read, and its strokes go to the engine of one steno
+/// layer: that layer's dictionaries, history, undo, spacing and every other steno behaviour, as
+/// if its keys had been struck on a keyboard on that layer. The machine needs no layer to be on
+/// (it only sends steno keys); the layer's `disabled_in_game_mode` holds for it too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PloverHidConfig {
+    /// Read Plover HID machines. Off by default: a machine Plover itself reads would type twice.
+    pub enabled: bool,
+    /// The steno layer whose engine and settings the strokes use. `None` takes the steno layer
+    /// there is (the first by name when there are several).
+    pub layer: Option<Layer>,
+    /// Machine keys onto the layer's keys, beyond the default: a Plover HID key name (`"X1"`,
+    /// `"#1"`, `"S2-"`) to the layer key names it presses, separated by spaces (`"+"`, `"# S-"`),
+    /// or `""` for none. By default both `S` keys are `S-`, every `*` is `*`, every `#` is `#`,
+    /// the other steno keys are themselves, and `X1` .. `X26` are nothing.
+    pub keys: BTreeMap<String, String>,
+}
+
+impl Config {
+    /// The steno layer Plover HID strokes go to, by `plover_hid.layer` or the first steno layer
+    /// by name, with its settings. `None` when there is no such steno layer.
+    #[must_use]
+    pub fn plover_hid_layer(&self) -> Option<(&Layer, &LayerConfig, &StenoConfig)> {
+        const fn steno<'a>(
+            (layer, config): (&'a Layer, &'a LayerConfig),
+        ) -> Option<(&'a Layer, &'a LayerConfig, &'a StenoConfig)> {
+            if let LayerKind::Steno(steno) = &config.kind {
+                Some((layer, config, steno))
+            } else {
+                None
+            }
+        }
+        if let Some(name) = &self.plover_hid.layer {
+            return self.layers.get_key_value(name).and_then(steno);
+        }
+        let mut layers: Vec<_> = self.layers.iter().filter_map(steno).collect();
+        layers.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+        layers.into_iter().next()
+    }
 }
 
 /// How keymux types a character the virtual keyboard has no key for.
@@ -1851,6 +1902,7 @@ impl Config {
                     commands: self.commands.clone(), // Named commands and trust are global
                     trusted_dictionaries: self.trusted_dictionaries.clone(),
                     unicode_output: self.unicode_output, // One per user, like the overlay
+                    plover_hid: self.plover_hid.clone(), // Machines are not keyboards
                 }
             }
         } else {
@@ -2006,6 +2058,7 @@ impl Config {
                 self.check_keyboard_groups(),
                 self.check_steno_layers(dictionaries),
                 self.check_overlay(),
+                self.check_plover_hid(),
             ],
         }
     }
@@ -2303,6 +2356,54 @@ impl Config {
 
     /// The overlay's own copy of the extra keys is itself a valid layout, and each placement
     /// in `overlay_overrides` names an extra key and a standard key to draw it over.
+    /// `plover_hid`: its layer is a steno layer, and its keys are machine keys onto keys that
+    /// layer has. Checked when it is enabled or says anything at all.
+    fn check_plover_hid(&self) -> Check {
+        let mut check = Check::new("Plover HID");
+        let plover_hid = &self.plover_hid;
+        if *plover_hid == PloverHidConfig::default() {
+            check.summary = "off".to_string();
+            return check;
+        }
+        let Some((layer, _, steno)) = self.plover_hid_layer() else {
+            check.errors.push(plover_hid.layer.as_ref().map_or_else(
+                || "plover_hid: there is no steno layer for its strokes to go to".to_string(),
+                |layer| {
+                    format!(
+                        "plover_hid.layer: \"{}\" is not a steno layer of the global config",
+                        layer.0
+                    )
+                },
+            ));
+            return check;
+        };
+        let steno_layers = self
+            .layers
+            .values()
+            .filter(|config| matches!(config.kind, LayerKind::Steno(_)))
+            .count();
+        if plover_hid.enabled && plover_hid.layer.is_none() && steno_layers > 1 {
+            check.warnings.push(format!(
+                "plover_hid: no layer is named, so \"{}\" (the first steno layer by name) is used",
+                layer.0
+            ));
+        }
+        // A layer whose own layout is wrong is the steno layers check's error, not this one's
+        if let Ok(layout) =
+            crate::steno::layout::Layout::plover_with_joins(&steno.extra_keys, &steno.join_keys)
+        {
+            if let Err(problems) = crate::plover_hid::KeyMap::new(&layout, &plover_hid.keys) {
+                check.errors.extend(problems);
+            }
+        }
+        check.summary = format!(
+            "{}, strokes to layer \"{}\"",
+            if plover_hid.enabled { "on" } else { "off" },
+            layer.0
+        );
+        check
+    }
+
     fn check_overlay(&self) -> Check {
         let mut check = Check::new("overlay");
         let overlay = &self.overlay;
@@ -2573,6 +2674,89 @@ mod tests {
         // The daemon's reload sees the same thing the CLI shows
         let silent = config.validate_silent().unwrap_err().to_string();
         assert!(silent.contains(error.as_str()), "{silent}");
+    }
+
+    fn plover_hid_check(config: &Config) -> Check {
+        config
+            .validate(None)
+            .checks
+            .into_iter()
+            .find(|check| check.name == "Plover HID")
+            .unwrap()
+    }
+
+    #[test]
+    fn plover_hid_is_off_unless_enabled() {
+        let config = parse("()");
+        assert_eq!(config.plover_hid, PloverHidConfig::default());
+        assert!(!config.plover_hid.enabled);
+        assert_eq!(plover_hid_check(&config).summary, "off");
+        assert!(config.validate(None).is_ok());
+    }
+
+    #[test]
+    fn plover_hid_reads_its_layer_and_keys() {
+        let config = parse(
+            r#"(
+            layers: {
+                "steno": (kind: Steno((extra_keys: ['+'], join_keys: ['+']))),
+                "nav": (),
+            },
+            plover_hid: (enabled: true, layer: Some("steno"), keys: { "X1": "+", "X2": "+" }),
+        )"#,
+        );
+        assert!(config.plover_hid.enabled);
+        assert_eq!(config.plover_hid.keys["X1"], "+");
+        let (layer, _, steno) = config.plover_hid_layer().unwrap();
+        assert_eq!(layer.0, "steno");
+        assert_eq!(steno.extra_keys, vec!['+']);
+        let check = plover_hid_check(&config);
+        assert!(check.errors.is_empty(), "{:?}", check.errors);
+        assert_eq!(check.summary, "on, strokes to layer \"steno\"");
+        // A keyboard's own config, inheriting or not, keeps it: it is not the keyboard's
+        let alone = parse(
+            r#"(plover_hid: (enabled: true), per_keyboard_inherits_global_layout: false,
+                per_keyboard_overrides: {"kb": ()})"#,
+        );
+        assert!(alone.for_keyboard("kb").plover_hid.enabled);
+    }
+
+    #[test]
+    fn plover_hid_takes_the_first_steno_layer_by_name_when_none_is_named() {
+        let config = parse(
+            r#"(
+            layers: { "zeta": (kind: Steno(())), "alpha": (kind: Steno(())), "nav": () },
+            plover_hid: (enabled: true),
+        )"#,
+        );
+        assert_eq!(config.plover_hid_layer().unwrap().0 .0, "alpha");
+        let check = plover_hid_check(&config);
+        assert!(check.errors.is_empty(), "{:?}", check.errors);
+        assert_eq!(check.warnings.len(), 1, "{:?}", check.warnings);
+    }
+
+    #[test]
+    fn plover_hid_with_no_steno_layer_or_a_wrong_key_is_an_error() {
+        let none = parse(r#"(layers: { "nav": () }, plover_hid: (enabled: true))"#);
+        assert!(none.plover_hid_layer().is_none());
+        assert_eq!(plover_hid_check(&none).errors.len(), 1);
+        let remap = parse(
+            r#"(layers: { "nav": (), "steno": (kind: Steno(())) },
+                plover_hid: (enabled: true, layer: Some("nav")))"#,
+        );
+        let errors = plover_hid_check(&remap).errors;
+        assert!(
+            errors[0].contains("\"nav\" is not a steno layer"),
+            "{errors:?}"
+        );
+        // "+" is no key of a layer without extra keys, and Y1 no machine key
+        let keys = parse(
+            r#"(layers: { "steno": (kind: Steno(())) },
+                plover_hid: (enabled: true, keys: { "X1": "+", "Y1": "S-" }))"#,
+        );
+        let errors = plover_hid_check(&keys).errors;
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(keys.validate_silent().is_err());
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod typing;
 
 use self::lookup::LookupCapture;
 use self::remap::Remap;
+pub use self::steno::steno_result;
 use self::typing::TypingWatch;
 use crate::config::{Config, Layer, LayerKind, UnicodeOutput};
 use crate::event_processor::actions::{HeldAction, ProcessResult, RollingStats};
