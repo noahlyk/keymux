@@ -283,4 +283,88 @@ mod tests {
             lags.len()
         );
     }
+
+    /// The protocol keys the board sends for its physical keys (its `steno_common::plover::MAP`,
+    /// by key id), for the keys the tests stroke.
+    const BOARD_PLOVER: &[(&str, &str)] = &[
+        ("R4C2", "S1-"),
+        ("R3C3", "T-"),
+        ("R4C3", "K-"),
+        ("R3C4", "P-"),
+        ("R4C4", "W-"),
+        ("R3C5", "H-"),
+        ("R4C5", "R-"),
+        ("T1", "A-"),
+        ("T2", "O-"),
+        ("T3", "-E"),
+        ("T4", "-U"),
+        ("R3C7", "*1"),
+        ("R4C7", "*2"),
+        ("R3C8", "-F"),
+        ("R4C8", "-R"),
+        ("R3C9", "-P"),
+        ("R4C9", "-B"),
+        ("R3C10", "-L"),
+        ("R4C10", "-G"),
+        ("R3C11", "-T"),
+        ("R4C11", "-S"),
+        ("R3C12", "-D"),
+        ("R4C12", "-Z"),
+        ("R2C2", "#1"),
+        ("R5C2", "#B"),
+        ("R3C6", "X1"),
+        ("R4C6", "X2"),
+        ("R3C2", "X3"),
+    ];
+
+    /// The mirror report of the board's physical keys `ids`.
+    fn board_keys(ids: &[&str]) -> [u8; 9] {
+        let names: Vec<&str> = ids
+            .iter()
+            .map(|id| BOARD_PLOVER.iter().find(|(k, _)| k == id).unwrap().1)
+            .collect();
+        down(&names)
+    }
+
+    #[test]
+    fn the_board_path_draws_the_lyk_outline_keymux_draws_for_the_same_keys() {
+        let (layout, keys) = lyk();
+        let dir = crate::test_dir::TestDir::new("keymux-lykboard-mirror-notation");
+        let file = dir.join(".keymux-notation.json");
+        std::fs::write(&file, r#"{"left": {"TPHR": "FL", "TPH": "N"}}"#).unwrap();
+        let notation = crate::steno::notation::Notation::load_file(layout.clone(), &file);
+        let hub: &'static OverlayHub = Box::leak(Box::default());
+        let live = Live::default();
+        let mut chord = Chord::default();
+        // "flower" on the board: W E R F, the inner left thumb, the outer right thumb, J
+        let flower = ["R3C3", "R3C4", "R3C5", "R4C5", "T2", "T4", "R4C8"];
+        for n in 1..=flower.len() {
+            show(
+                &keys,
+                &mut chord,
+                &board_keys(&flower[..n]),
+                true,
+                hub,
+                &live,
+            );
+        }
+        let shown = hub.snapshot().chord;
+        // keymux's own steno of the same keys: the lyk layer's stroke
+        let own = layout.parse_stroke("TPHROUR").unwrap();
+        assert_eq!(shown, own);
+        assert_eq!(notation.render_stroke(shown), notation.render_stroke(own));
+        assert_eq!(notation.render_stroke(shown), "FLOUR");
+        // The lyk keys Plover HID has no key for: the join key (T or G) and the vowel key (Q)
+        show(&keys, &mut chord, &board_keys(&[]), true, hub, &live);
+        show(
+            &keys,
+            &mut chord,
+            &board_keys(&["R3C6", "R3C2", "R4C7"]),
+            true,
+            hub,
+            &live,
+        );
+        let bit = |name: &str| 1u32 << layout.slot_by_name(name).unwrap();
+        assert_eq!(hub.snapshot().chord, bit("+") | bit("ə") | bit("*"));
+    }
 }
