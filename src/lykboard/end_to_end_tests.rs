@@ -391,7 +391,9 @@ fn rig(name: &str, state: Option<&State>, push_polls: usize) -> Rig {
     let dir = TestDir::new(name);
     let state_dir = dir.join("state");
     if let Some(state) = state {
-        state.save(&state_dir).unwrap();
+        state
+            .save(&state_dir, &super::tools::RunAs::owner_of(&dir))
+            .unwrap();
     }
     write_dicts(&dir, "{\n  \"KAT\": \"cat\"\n}\n", MAIN);
     let board = Arc::new(Mutex::new(Board::new()));
@@ -417,6 +419,7 @@ fn rig(name: &str, state: Option<&State>, push_polls: usize) -> Rig {
             node: PathBuf::from("/dev/hidraw4"),
             state_dir,
             keymux_version: "1.27.0+test".into(),
+            owner: super::tools::RunAs::owner_of(&dir),
         },
         Box::new(FakeHooks(Arc::clone(&seen))),
         Box::new(jobs),

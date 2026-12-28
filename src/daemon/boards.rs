@@ -38,6 +38,16 @@ pub struct Owner {
     pub config_path: PathBuf,
 }
 
+impl Owner {
+    /// The user the tools run as and files are given to: the owner of `config.ron`, at home
+    /// in their own home (never the daemon's `$HOME`, which is root's).
+    #[must_use]
+    pub fn run_as(&self) -> RunAs {
+        let home = crate::lykboard::owner::home_of(self.uid, &self.config_path);
+        RunAs::of_config(&self.config_path, &home)
+    }
+}
+
 struct Run {
     id: u64,
     uid: u32,
@@ -126,8 +136,8 @@ impl Boards {
             if !self.backed_off.contains(&board_node.serial) {
                 self.probing.insert(board_node.usb_device.clone());
             }
-            let home = crate::get_user_home_dir(owner.uid).unwrap_or_else(|_| PathBuf::from("/"));
-            let user = RunAs::owner_of(&home);
+            let user = owner.run_as();
+            let home = user.home.clone();
             let (control, controlled) = mpsc::channel();
             let status = Arc::new(Mutex::new(Status::default()));
             let id = run_id();
@@ -136,6 +146,7 @@ impl Boards {
                 node: board_node.node.clone(),
                 state_dir: state::dir_for(&home),
                 keymux_version: crate::running::VERSION.to_string(),
+                owner: user.clone(),
             };
             let tools_dir = tools_dir(&owner.config, &home);
             let jobs = ToolJobs::find(user, tools_dir.as_deref(), &board_node.serial);
@@ -188,8 +199,8 @@ impl Boards {
 
     /// The config of `owner` changed: what its boards sync now.
     pub fn config_changed(&mut self, owner: &Owner) {
-        let home = crate::get_user_home_dir(owner.uid).unwrap_or_else(|_| PathBuf::from("/"));
-        let user = RunAs::owner_of(&home);
+        let user = owner.run_as();
+        let home = user.home.clone();
         for run in self.runs.values().filter(|run| run.uid == owner.uid) {
             let mut inputs = inputs_for(owner, &home);
             let serial = crate::lock(&run.status).serial.clone();
@@ -264,7 +275,7 @@ impl Boards {
             if let Some(board) = state.boards.get_mut(serial) {
                 board.backed_off = false;
                 known = true;
-                let _ = state.save(&dir);
+                let _ = state.save(&dir, &RunAs::owner_of(home));
             }
         }
         known
@@ -544,7 +555,7 @@ mod tests {
                 ..state::BoardState::default()
             },
         );
-        known.save(&state_dir).unwrap();
+        known.save(&state_dir, &RunAs::owner_of(&home)).unwrap();
         let mut boards = Boards::default();
         boards.load_backed_off(std::slice::from_ref(&home));
         assert!(boards.leaves_alone(Path::new("/x"), "0.9.1"));
@@ -578,5 +589,37 @@ mod tests {
         assert!(text.contains("settings: in sync"));
         assert!(text.contains("overlay seq 12"));
         assert!(text.contains("caps agreed: steno-on-board"));
+    }
+
+    #[test]
+    fn the_tools_and_files_follow_the_config_owners_home_not_the_daemons() {
+        // The daemon's $HOME is root's; the owner's home is where their config is
+        let dir = crate::test_dir::TestDir::new("keymux-boards-owner");
+        let home = dir.join("home/someone");
+        let config_dir = home.join(".config/keymux");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let bin = home.join("lykboard/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(tools::PACK), "").unwrap();
+        std::fs::write(bin.join(tools::CALIB), "").unwrap();
+        let config_path = config_dir.join("config.ron");
+        let text = "(lykboard: (format_version: 1, keymux: (tools: Some(\"~/lykboard/bin\"))))";
+        std::fs::write(&config_path, text).unwrap();
+        let owner = Owner {
+            uid: 4_000_000_000,
+            config: Config::from_text(text).unwrap(),
+            config_path: config_path.clone(),
+        };
+        let user = owner.run_as();
+        assert_eq!(user.home, home);
+        let dir_found = tools_dir(&owner.config, &user.home);
+        assert_eq!(dir_found.as_deref(), Some(bin.as_path()));
+        let jobs = ToolJobs::find(user.clone(), dir_found.as_deref(), "0.9.1");
+        assert_eq!(jobs.pack, Some(bin.join(tools::PACK)));
+        assert_eq!(jobs.calib, Some(bin.join(tools::CALIB)));
+        assert!(jobs.scratch.starts_with(&home));
+        // The config's owner is who files are given to
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(user.uid, std::fs::metadata(&config_path).unwrap().uid());
     }
 }

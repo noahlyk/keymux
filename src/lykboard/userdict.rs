@@ -4,6 +4,7 @@
 //! gets its new text in place, a new one goes after the last entry in the file's own style, and
 //! every other byte stays as it was.
 
+use super::owner::{write_file_as, RunAs};
 use super::ronscan;
 use std::path::{Path, PathBuf};
 
@@ -92,6 +93,7 @@ pub fn write(
     path: &Path,
     entries: &[(String, String)],
     stamp: &str,
+    owner: &RunAs,
 ) -> Result<Option<PathBuf>, String> {
     let old = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
@@ -106,6 +108,11 @@ pub fn write(
             path.display()
         )
     })?;
+    // The file keeps its owner and mode; a new one is the user's
+    let (uid, gid, mode) = std::fs::metadata(path).map_or((owner.uid, owner.gid, 0o644), |m| {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        (m.uid(), m.gid(), m.permissions().mode() & 0o7777)
+    });
     let backup = match &old {
         Some(text) => {
             let name = path.file_name().map_or_else(
@@ -113,16 +120,14 @@ pub fn write(
                 |n| n.to_string_lossy().into_owned(),
             );
             let backup = path.with_file_name(format!("{name}.bak-{stamp}"));
-            std::fs::write(&backup, text).map_err(|e| format!("{}: {e}", backup.display()))?;
-            crate::steno::setup::hand_to_owner_of_parent(&backup);
+            write_file_as(&backup, text.as_bytes(), mode, uid, gid)
+                .map_err(|e| format!("{}: {e}", backup.display()))?;
             Some(backup)
         }
         None => None,
     };
-    let tmp = path.with_extension("json.keymux-tmp");
-    std::fs::write(&tmp, &new).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
-    crate::steno::setup::hand_to_owner_of_parent(path);
+    write_file_as(path, new.as_bytes(), mode, uid, gid)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(backup)
 }
 
@@ -174,6 +179,7 @@ mod tests {
             &path,
             &[("TEFT".into(), "testing".into())],
             "20261227-120000",
+            &RunAs::owner_of(&dir),
         )
         .unwrap()
         .unwrap();
@@ -186,7 +192,46 @@ mod tests {
         assert_eq!(path_for(&[dir.to_path_buf()]), Some(path.clone()));
         // A file that does not parse is left alone
         std::fs::write(&path, "{ \"A\": ").unwrap();
-        assert!(write(&path, &[("B".into(), "b".into())], "x").is_err());
+        assert!(write(
+            &path,
+            &[("B".into(), "b".into())],
+            "x",
+            &RunAs::owner_of(&dir)
+        )
+        .is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ \"A\": ");
+    }
+
+    #[test]
+    fn the_rewrite_and_its_backup_keep_the_files_owner_and_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = TestDir::new("keymux-lykboard-userdict-owner");
+        let path = dir.join("00-user.json");
+        std::fs::write(&path, "{\n  \"KAT\": \"cat\"\n}\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mine = std::fs::metadata(&path).unwrap();
+        // The root daemon acting for someone else: the file's own owner still wins
+        let other = RunAs {
+            uid: 4242,
+            gid: 4343,
+            home: dir.to_path_buf(),
+        };
+        let (backup, done) = crate::lykboard::owner::testing::done(|| {
+            write(&path, &[("TKOG".into(), "dog".into())], "s", &other).unwrap()
+        });
+        let id = format!("as {}:{}", mine.uid(), mine.gid());
+        assert_eq!(done.iter().filter(|d| **d == id).count(), 2, "{done:?}");
+        assert!(done.iter().all(|d| !d.contains("4242")), "{done:?}");
+        for file in [&path, &backup.unwrap()] {
+            let meta = std::fs::metadata(file).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+            assert_eq!((meta.uid(), meta.gid()), (mine.uid(), mine.gid()));
+        }
+        // A new file is the user's
+        let fresh = dir.join("new.json");
+        let ((), done) = crate::lykboard::owner::testing::done(|| {
+            write(&fresh, &[("KAT".into(), "cat".into())], "s", &other).unwrap();
+        });
+        assert_eq!(done[0], "as 4242:4343");
     }
 }

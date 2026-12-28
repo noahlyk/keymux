@@ -40,27 +40,7 @@ pub fn find(name: &str, tools_dir: Option<&Path>, home: &Path) -> Option<PathBuf
         .find(|path| path.is_file())
 }
 
-/// Who a tool runs as.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunAs {
-    pub uid: u32,
-    pub gid: u32,
-    pub home: PathBuf,
-}
-
-impl RunAs {
-    /// The owner of `home`.
-    #[must_use]
-    pub fn owner_of(home: &Path) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        let (uid, gid) = std::fs::metadata(home).map_or((0, 0), |m| (m.uid(), m.gid()));
-        Self {
-            uid,
-            gid,
-            home: home.to_path_buf(),
-        }
-    }
-}
+pub use super::owner::RunAs;
 
 /// Start `tool` with `args` as `user`, its output captured.
 pub fn start(tool: &Path, args: &[OsString], user: &RunAs) -> std::io::Result<Child> {
@@ -71,6 +51,7 @@ pub fn start(tool: &Path, args: &[OsString], user: &RunAs) -> std::io::Result<Ch
         .env_clear()
         .env("HOME", &user.home)
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("XDG_RUNTIME_DIR", format!("/run/user/{}", user.uid))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -120,28 +101,17 @@ pub fn scratch_dir(home: &Path) -> PathBuf {
     home.join(".cache/keymux/lykboard")
 }
 
-/// Write `text` to a private file (mode 0600) in `dir`, owned by `user`.
+/// Write `bytes` to a private file (mode 0600) in `dir`, made as `user`, so the tools (which
+/// run as them) can read it.
 pub fn write_private(
     dir: &Path,
     name: &str,
     bytes: &[u8],
     user: &RunAs,
 ) -> std::io::Result<PathBuf> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    crate::steno::setup::create_dir_owned(dir)?;
+    super::owner::make_dir(dir, user)?;
     let path = dir.join(name);
-    let _ = std::fs::remove_file(&path);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    file.write_all(bytes)?;
-    // SAFETY: plain system call with no arguments
-    if unsafe { libc::geteuid() } == 0 {
-        let _ = std::os::unix::fs::chown(&path, Some(user.uid), Some(user.gid));
-    }
+    super::owner::write_file(&path, bytes, 0o600, user)?;
     Ok(path)
 }
 

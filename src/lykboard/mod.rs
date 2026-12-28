@@ -18,6 +18,7 @@ pub mod block;
 pub mod dictsync;
 pub mod find;
 pub mod link;
+pub mod owner;
 pub mod ronscan;
 pub mod session;
 pub mod state;
@@ -121,7 +122,7 @@ impl Jobs for ToolJobs {
             .pack
             .as_ref()
             .ok_or_else(|| std::io::Error::other("steno-dict-pack is not found"))?;
-        crate::steno::setup::create_dir_owned(&self.scratch)?;
+        owner::make_dir(&self.scratch, &self.user)?;
         let out = self.scratch.join(format!("dict-{}.bin", self.tag));
         let _ = std::fs::remove_file(&out);
         let mut args: Vec<OsString> = vec![

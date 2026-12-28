@@ -11,13 +11,14 @@
 //! - `board-settings-<date>.ron`: the board's settings as they were before keymux overwrote a
 //!   change made on the board.
 //!
-//! The daemon runs as root: everything it writes here is handed to the folder's owner.
+//! The daemon runs as root: everything here is made as the owner of `config.ron` (see
+//! [`super::owner`]).
 
+use super::owner::RunAs;
 use super::wire::{Op, Origin};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The state folder of the user whose home is `home`.
@@ -94,19 +95,11 @@ pub struct State {
     pub boards: BTreeMap<String, BoardState>,
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_atomically(path: &Path, bytes: &[u8], owner: &RunAs) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        crate::steno::setup::create_dir_owned(parent)?;
+        super::owner::make_dir(parent, owner)?;
     }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    crate::steno::setup::hand_to_owner_of_parent(path);
-    Ok(())
+    super::owner::write_file(path, bytes, 0o644, owner)
 }
 
 impl State {
@@ -119,9 +112,10 @@ impl State {
             .unwrap_or_default()
     }
 
-    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+    /// Save to `dir`, as `owner`'s.
+    pub fn save(&self, dir: &Path, owner: &RunAs) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        write_atomically(&dir.join("boards.json"), text.as_bytes())
+        write_atomically(&dir.join("boards.json"), text.as_bytes(), owner)
     }
 
     /// The serials of the boards that are backed off.
@@ -162,11 +156,16 @@ pub fn snapshot_path(dir: &Path, serial: &str) -> PathBuf {
     dir.join(format!("dict-{}.snapshot", file_part(serial)))
 }
 
-pub fn save_snapshot(dir: &Path, serial: &str, snapshot: &Snapshot) -> std::io::Result<()> {
+pub fn save_snapshot(
+    dir: &Path,
+    serial: &str,
+    snapshot: &Snapshot,
+    owner: &RunAs,
+) -> std::io::Result<()> {
     let mut entries: Vec<(&Vec<u32>, &u64)> = snapshot.iter().collect();
     entries.sort();
     let bytes = bincode::serialize(&entries).map_err(std::io::Error::other)?;
-    write_atomically(&snapshot_path(dir, serial), &bytes)
+    write_atomically(&snapshot_path(dir, serial), &bytes, owner)
 }
 
 #[must_use]
@@ -176,25 +175,17 @@ pub fn load_snapshot(dir: &Path, serial: &str) -> Option<Snapshot> {
     Some(entries.into_iter().collect())
 }
 
-/// Add lines to `board-sync.log`.
-pub fn log(dir: &Path, lines: &[String]) {
+/// Add lines to `board-sync.log`, `owner`'s.
+pub fn log(dir: &Path, lines: &[String], owner: &RunAs) {
     if lines.is_empty() {
         return;
     }
-    let path = dir.join("board-sync.log");
-    let _ = crate::steno::setup::create_dir_owned(dir);
-    let fresh = !path.exists();
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        for line in lines {
-            let _ = writeln!(file, "{line}");
-        }
-    }
-    if fresh {
-        crate::steno::setup::hand_to_owner_of_parent(&path);
+    let mut text = lines.join("\n");
+    text.push('\n');
+    let result = super::owner::make_dir(dir, owner)
+        .and_then(|()| super::owner::append(&dir.join("board-sync.log"), &text, owner));
+    if let Err(e) = result {
+        tracing::warn!("lykboard: cannot write board-sync.log: {e}");
     }
 }
 
@@ -269,14 +260,15 @@ mod tests {
             },
         );
         state.boards.insert("other".into(), BoardState::default());
-        state.save(&dir).unwrap();
+        let me = RunAs::owner_of(&dir);
+        state.save(&dir, &me).unwrap();
         let back = State::load(&dir);
         assert_eq!(back, state);
         assert_eq!(back.backed_off(), ["0.9.1"]);
         assert_eq!(State::load(&dir.join("nothing")), State::default());
 
         let snapshot: Snapshot = [(vec![1, 2], 5u64), (vec![3], 6)].into_iter().collect();
-        save_snapshot(&dir, "0.9.1", &snapshot).unwrap();
+        save_snapshot(&dir, "0.9.1", &snapshot, &me).unwrap();
         assert_eq!(load_snapshot(&dir, "0.9.1"), Some(snapshot));
         assert_eq!(load_snapshot(&dir, "x"), None);
         assert!(snapshot_path(&dir, "a/b c").ends_with("dict-a_b_c.snapshot"));
@@ -291,8 +283,9 @@ mod tests {
     #[test]
     fn the_log_appends() {
         let dir = TestDir::new("keymux-lykboard-log");
-        log(&dir, &["one".into()]);
-        log(&dir, &["two".into()]);
+        let me = RunAs::owner_of(&dir);
+        log(&dir, &["one".into()], &me);
+        log(&dir, &["two".into()], &me);
         assert_eq!(
             std::fs::read_to_string(dir.join("board-sync.log")).unwrap(),
             "one\ntwo\n"

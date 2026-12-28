@@ -23,7 +23,7 @@ use super::link::{Link, LinkError, Port};
 use super::state::{
     self, Base, BoardState, DictState, OverlayEntry, SettingsPair, Snapshot, State,
 };
-use super::tools::Outcome;
+use super::tools::{Outcome, RunAs};
 use super::userdict;
 use super::wire::{self, caps, status, Hello, Item, Op, Origin, Report};
 use crate::steno::dict::Dictionary;
@@ -172,6 +172,8 @@ pub struct Setup {
     pub node: PathBuf,
     pub state_dir: PathBuf,
     pub keymux_version: String,
+    /// Whose the state folder and every file keymux writes for the board are
+    pub owner: RunAs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,7 +302,7 @@ impl<P: Port> Session<P> {
     }
 
     fn save(&self) {
-        if let Err(e) = self.state.save(&self.setup.state_dir) {
+        if let Err(e) = self.state.save(&self.setup.state_dir, &self.setup.owner) {
             warn!("lykboard {}: cannot save its state: {e}", self.setup.serial);
         }
     }
@@ -372,7 +374,11 @@ impl<P: Port> Session<P> {
 
     fn take_inputs(&mut self, inputs: Inputs) {
         if let Some(jobs) = inputs.jobs {
+            // Where the tools are may have changed: what waited for them goes again now
             self.jobs = jobs;
+            self.settings_retry = None;
+            self.push_retry = None;
+            self.settings_dirty = true;
         }
         let changed = self.settings_text != inputs.settings;
         self.settings_text = inputs.settings;
@@ -649,7 +655,10 @@ impl<P: Port> Session<P> {
                 self.setup.serial,
                 to.display()
             );
-            let _ = crate::steno::setup::create_dir_owned(&self.setup.state_dir);
+            // The tool writes the dump as the user: the folder must be theirs
+            if let Err(e) = super::owner::make_dir(&self.setup.state_dir, &self.setup.owner) {
+                warn!("lykboard {}: {e}", self.setup.serial);
+            }
             match self.jobs.dump_settings(&to) {
                 Ok(job) => {
                     self.settings_run = Some(SettingsRun::Dumping(job, hash));
@@ -1014,14 +1023,14 @@ impl<P: Port> Session<P> {
                     .insert(entry.strokes.clone(), (want, Instant::now()));
             }
         }
-        state::log(&self.setup.state_dir, &log);
+        state::log(&self.setup.state_dir, &log, &self.setup.owner);
         if writes.is_empty() {
             return 0;
         }
         let Some(path) = userdict::path_for(&source.roots) else {
             return 0;
         };
-        match userdict::write(&path, &writes, &stamp) {
+        match userdict::write(&path, &writes, &stamp, &self.setup.owner) {
             Ok(backup) => {
                 if let Some(backup) = backup {
                     info!(
@@ -1239,7 +1248,12 @@ impl<P: Port> Session<P> {
     }
 
     fn set_base(&mut self, base: Base, snapshot: &Snapshot, mut dict: DictState) {
-        if let Err(e) = state::save_snapshot(&self.setup.state_dir, &self.setup.serial, snapshot) {
+        if let Err(e) = state::save_snapshot(
+            &self.setup.state_dir,
+            &self.setup.serial,
+            snapshot,
+            &self.setup.owner,
+        ) {
             warn!(
                 "lykboard {}: cannot save the dictionary snapshot: {e}",
                 self.setup.serial
