@@ -467,7 +467,7 @@ pub fn render(status: &Status) -> String {
     }
     if status.strokes_handed_off > 0 {
         out.push_str(&format!(
-            "  strokes typed by keymux during full pushes: {}\n",
+            "  strokes typed by keymux while the board could not: {}\n",
             status.strokes_handed_off
         ));
     }
