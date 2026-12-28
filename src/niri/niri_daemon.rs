@@ -26,6 +26,11 @@ pub fn run_niri_daemon() -> Result<()> {
 
     let (niri_tx, niri_rx) = mpsc::channel();
     niri::start_niri_monitor_sync(niri_tx);
+    niri::start_close_monitor(|app_ids| {
+        if let Err(e) = send_request(&IpcRequest::OpenWindows { app_ids }) {
+            error!("Failed to send the open windows to daemon: {}", e);
+        }
+    });
 
     let mut daemon_watch = DaemonWatch::new();
 

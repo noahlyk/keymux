@@ -5,7 +5,7 @@
 
 use super::link::fake::FakePort;
 use super::session::{
-    Control, DictSource, Hooks, Inputs, Job, Jobs, Session, Setup, Status, Timing,
+    Control, DictSource, Hooks, Inputs, Job, Jobs, Play, Session, Setup, Status, Timing,
 };
 use super::state::{self, State};
 use super::tools::Outcome;
@@ -45,6 +45,8 @@ struct Board {
     no_profiles: bool,
     /// An on-board profile key holds the override
     overridden: bool,
+    /// The override an on-board key took, which a focus switch ends
+    key_held: bool,
     /// Answers to `ActivateProfile` still Busy
     busy: usize,
     activations: Vec<u8>,
@@ -88,7 +90,10 @@ impl Board {
                 }
                 .encode()];
             }
-            cmd::HEARTBEAT => out[2] = self.slot,
+            cmd::HEARTBEAT => {
+                out[2] = self.slot;
+                out[3] = u8::from(self.key_held);
+            }
             cmd::ACTIVATE_PROFILE => {
                 if self.no_profiles {
                     out[1] = status::UNKNOWN_COMMAND;
@@ -100,6 +105,7 @@ impl Board {
                 } else {
                     assert_eq!(r[2], 1, "host switches say so");
                     self.slot = r[1];
+                    self.key_held = false;
                     self.activations.push(r[1]);
                 }
             }
@@ -343,6 +349,7 @@ struct Seen {
     backed_off: Vec<String>,
     not_a_board: usize,
     strokes: Vec<u32>,
+    game_left: Vec<bool>,
 }
 
 struct FakeHooks(Arc<Mutex<Seen>>);
@@ -350,6 +357,9 @@ struct FakeHooks(Arc<Mutex<Seen>>);
 impl Hooks for FakeHooks {
     fn backed_off(&mut self, serial: &str) {
         crate::lock(&self.0).backed_off.push(serial.into());
+    }
+    fn game_left(&mut self, left: bool) {
+        crate::lock(&self.0).game_left.push(left);
     }
     fn not_a_board(&mut self) {
         crate::lock(&self.0).not_a_board += 1;
@@ -808,9 +818,9 @@ fn game_mode_switches_to_gaming_and_back_to_the_slot_it_was_in() {
     for (before, name) in [(1u8, "typing"), (2, "steno")] {
         let mut rig = game_rig(&format!("keymux-lykboard-game-{name}"));
         crate::lock(&rig.board).slot = before;
-        rig.control.send(Control::GameMode(true)).unwrap();
+        rig.control.send(Control::GameMode(Play::On)).unwrap();
         rig.until("gaming", |r| slot(r) == 0);
-        rig.control.send(Control::GameMode(false)).unwrap();
+        rig.control.send(Control::GameMode(Play::Off)).unwrap();
         rig.until("back", |r| slot(r) == before);
         assert_eq!(crate::lock(&rig.board).activations, [0, before]);
         // And no more after that
@@ -822,11 +832,11 @@ fn game_mode_switches_to_gaming_and_back_to_the_slot_it_was_in() {
 #[test]
 fn game_mode_leaves_a_board_chosen_slot_and_one_already_gaming() {
     let mut rig = game_rig("keymux-lykboard-game-chosen");
-    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
     rig.until("gaming", |r| slot(r) == 0);
     // The owner picks steno on the board while the game runs: not undone
     crate::lock(&rig.board).slot = 2;
-    rig.control.send(Control::GameMode(false)).unwrap();
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
     rig.run_for(Duration::from_millis(200));
     assert_eq!(slot(&rig), 2);
     assert_eq!(crate::lock(&rig.board).activations, [0]);
@@ -834,9 +844,9 @@ fn game_mode_leaves_a_board_chosen_slot_and_one_already_gaming() {
     // Already gaming: nothing is sent, nothing restored
     crate::lock(&rig.board).slot = 0;
     crate::lock(&rig.board).activations.clear();
-    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
     rig.run_for(Duration::from_millis(150));
-    rig.control.send(Control::GameMode(false)).unwrap();
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
     rig.run_for(Duration::from_millis(150));
     assert_eq!(crate::lock(&rig.board).activations.len(), 0);
 }
@@ -845,33 +855,89 @@ fn game_mode_leaves_a_board_chosen_slot_and_one_already_gaming() {
 fn game_mode_waits_out_busy_and_gives_up_on_old_firmware_and_overrides() {
     let mut rig = game_rig("keymux-lykboard-game-busy");
     crate::lock(&rig.board).busy = 2;
-    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
     rig.until("gaming after busy", |r| slot(r) == 0);
 
     let mut rig = game_rig("keymux-lykboard-game-old");
     crate::lock(&rig.board).no_profiles = true;
-    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
     rig.run_for(Duration::from_millis(200));
     assert_eq!(slot(&rig), 1);
     assert!(crate::lock(&rig.status).game.contains("no profile switch"));
 
     let mut rig = game_rig("keymux-lykboard-game-raw");
     crate::lock(&rig.board).overridden = true;
-    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
     rig.run_for(Duration::from_millis(200));
     assert_eq!(slot(&rig), 1);
     assert_eq!(crate::lock(&rig.board).activations.len(), 0);
     // Leaving the override: the next game mode works
     crate::lock(&rig.board).overridden = false;
-    rig.control.send(Control::GameMode(false)).unwrap();
-    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
     rig.until("gaming", |r| slot(r) == 0);
+}
+
+/// Fn+top-left on the fake board: it goes to `slot` and holds it.
+fn board_game_key(rig: &Rig, slot: u8) {
+    let mut board = crate::lock(&rig.board);
+    board.slot = slot;
+    board.key_held = true;
+}
+
+#[test]
+fn the_boards_game_key_leaves_a_running_game_until_it_is_pressed_again() {
+    let mut rig = game_rig("keymux-lykboard-game-left");
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("gaming", |r| slot(r) == 0);
+    board_game_key(&rig, 1);
+    rig.until("noticed", |r| crate::lock(&r.seen).game_left == [true]);
+    assert!(crate::lock(&rig.status).game.contains("left on the board"));
+    // Not put back: not by itself, not by the game losing and regaining the focus
+    rig.run_for(Duration::from_millis(150));
+    for play in [Play::Off, Play::Left, Play::Off, Play::Left] {
+        rig.control.send(Control::GameMode(play)).unwrap();
+        rig.run_for(Duration::from_millis(100));
+        assert_eq!(slot(&rig), 1, "{play:?}");
+    }
+    assert_eq!(crate::lock(&rig.board).activations, [0]);
+    // Pressed again: back in, and the switch away from the game restores typing as before
+    board_game_key(&rig, 0);
+    rig.until("back in", |r| {
+        crate::lock(&r.seen).game_left == [true, false]
+    });
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
+    rig.until("typing", |r| slot(r) == 1);
+}
+
+#[test]
+fn a_game_key_press_just_before_the_focus_leaves_is_still_heard() {
+    let mut rig = game_rig("keymux-lykboard-game-left-late");
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("gaming", |r| slot(r) == 0);
+    board_game_key(&rig, 1);
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
+    rig.until("noticed", |r| crate::lock(&r.seen).game_left == [true]);
+    assert_eq!(slot(&rig), 1);
+}
+
+#[test]
+fn another_game_is_played_after_one_was_left_and_the_left_one_stays_out() {
+    let mut rig = game_rig("keymux-lykboard-game-other");
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("gaming", |r| slot(r) == 0);
+    board_game_key(&rig, 1);
+    rig.until("noticed", |r| !crate::lock(&r.seen).game_left.is_empty());
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("the other game", |r| slot(r) == 0);
+    rig.control.send(Control::GameMode(Play::Left)).unwrap();
+    rig.until("back to the left one", |r| slot(r) == 1);
 }
 
 #[test]
 fn game_mode_is_applied_again_after_a_reconnect() {
     let mut rig = game_rig("keymux-lykboard-game-reconnect");
-    rig.control.send(Control::GameMode(true)).unwrap();
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
     rig.until("gaming", |r| slot(r) == 0);
     // The board goes quiet, restarts into typing, answers again
     crate::lock(&rig.board).answers = false;
@@ -882,6 +948,6 @@ fn game_mode_is_applied_again_after_a_reconnect() {
         board.answers = true;
     }
     rig.until("gaming again", |r| slot(r) == 0);
-    rig.control.send(Control::GameMode(false)).unwrap();
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
     rig.until("typing again", |r| slot(r) == 1);
 }

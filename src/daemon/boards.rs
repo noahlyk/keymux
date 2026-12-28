@@ -9,7 +9,7 @@
 use crate::config::Config;
 use crate::event_processor::machine::StrokeTyper;
 use crate::lykboard::find::BoardNode;
-use crate::lykboard::session::{Control, DictSource, Hooks, Inputs, Session, Setup, Status};
+use crate::lykboard::session::{Control, DictSource, Hooks, Inputs, Play, Session, Setup, Status};
 use crate::lykboard::state::{self, State};
 use crate::lykboard::tools::{self, RunAs};
 use crate::lykboard::{self as board, link::Hidraw, wire, ToolJobs};
@@ -29,6 +29,8 @@ pub enum BoardEvent {
     NotABoard { usb_device: PathBuf },
     /// A session's thread ended (unplugged)
     Ended { node: PathBuf, run: u64 },
+    /// Fn+top-left on a board left game mode, or went back into it
+    GameLeft(bool),
 }
 
 /// Who a board is served for.
@@ -67,8 +69,12 @@ pub struct Boards {
     probing: HashSet<PathBuf>,
     /// USB devices that answered this time
     answered: HashSet<PathBuf>,
-    /// Game mode, handed to every board (new sessions too)
-    game_mode: bool,
+    /// The game in front (its app_id), if any
+    game: Option<String>,
+    /// The last game that was in front, for a key press heard just after it lost focus
+    last_game: String,
+    /// Games whose game mode the owner left with Fn+top-left, until their window closes
+    left: HashSet<String>,
 }
 
 impl Boards {
@@ -170,8 +176,8 @@ impl Boards {
                 Arc::clone(&status),
             );
             let _ = control.send(Control::Inputs(Box::new(inputs_for(owner, &home))));
-            if self.game_mode {
-                let _ = control.send(Control::GameMode(true));
+            if self.play() != Play::Off {
+                let _ = control.send(Control::GameMode(self.play()));
             }
             let node = board_node.node.clone();
             let ended = events.clone();
@@ -235,11 +241,41 @@ impl Boards {
         }
     }
 
-    /// Game mode changed: every board goes to its gaming profile, or back.
-    pub fn set_game_mode(&mut self, on: bool) {
-        self.game_mode = on;
+    /// The game in front changed (`None`: none): every board goes to its gaming profile, or
+    /// back.
+    pub fn set_game(&mut self, game: Option<String>) {
+        if let Some(game) = &game {
+            self.last_game.clone_from(game);
+        }
+        self.game = game;
+        self.tell_play();
+    }
+
+    /// Niri closed a window; these are the ones left. A game that is gone is forgotten.
+    pub fn windows_open(&mut self, open: &[String]) {
+        self.left
+            .retain(|game| game.is_empty() || open.contains(game));
+        self.tell_play();
+    }
+
+    /// A `keymux gamemode` override was given: it counts from now on.
+    pub fn forget_left(&mut self) {
+        self.left.clear();
+        self.tell_play();
+    }
+
+    fn play(&self) -> Play {
+        match &self.game {
+            None => Play::Off,
+            Some(game) if self.left.contains(game) => Play::Left,
+            Some(_) => Play::On,
+        }
+    }
+
+    /// Sessions ignore what they already have.
+    fn tell_play(&self) {
         for run in self.runs.values() {
-            let _ = run.control.send(Control::GameMode(on));
+            let _ = run.control.send(Control::GameMode(self.play()));
         }
     }
 
@@ -253,6 +289,15 @@ impl Boards {
                 true
             }
             BoardEvent::NotABoard { usb_device } => self.probing.remove(&usb_device),
+            BoardEvent::GameLeft(left) => {
+                if left {
+                    self.left.insert(self.last_game.clone());
+                } else {
+                    self.left.remove(&self.last_game);
+                }
+                self.tell_play();
+                false
+            }
             BoardEvent::Ended { node, run } => {
                 if self.runs.get(&node).is_some_and(|r| r.id == run) {
                     if let Some(mut ended) = self.runs.remove(&node) {
@@ -514,6 +559,10 @@ impl Hooks for DaemonHooks {
         });
     }
 
+    fn game_left(&mut self, left: bool) {
+        let _ = self.events.send(BoardEvent::GameLeft(left));
+    }
+
     fn not_a_board(&mut self) {
         let _ = self.events.send(BoardEvent::NotABoard {
             usb_device: self.usb_device.clone(),
@@ -573,6 +622,35 @@ mod tests {
         }));
         assert!(boards.leaves_alone(Path::new("/sys/devices/usb1/1-1"), "0.9.1"));
         assert!(!boards.leaves_alone(Path::new("/sys/devices/usb1/1-1"), "other"));
+    }
+
+    #[test]
+    fn a_game_left_on_the_board_stays_left_until_its_window_closes() {
+        let mut boards = Boards::default();
+        let game = || Some("steam_app_1".to_string());
+        assert_eq!(boards.play(), Play::Off);
+        boards.set_game(game());
+        assert_eq!(boards.play(), Play::On);
+        boards.event(BoardEvent::GameLeft(true));
+        assert_eq!(boards.play(), Play::Left);
+        boards.set_game(None);
+        boards.set_game(Some("steam_app_2".into()));
+        assert_eq!(boards.play(), Play::On, "another game");
+        boards.set_game(game());
+        assert_eq!(boards.play(), Play::Left, "back to the one left");
+        boards.windows_open(&["steam_app_1".into(), "kitty".into()]);
+        assert_eq!(boards.play(), Play::Left, "another window closed");
+        boards.set_game(None);
+        boards.windows_open(&["kitty".into()]);
+        boards.set_game(game());
+        assert_eq!(
+            boards.play(),
+            Play::On,
+            "the game was closed and started again"
+        );
+        boards.event(BoardEvent::GameLeft(true));
+        boards.event(BoardEvent::GameLeft(false));
+        assert_eq!(boards.play(), Play::On, "pressed again");
     }
 
     #[test]

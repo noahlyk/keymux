@@ -227,9 +227,15 @@ pub mod ipc {
         line.starts_with("{\"WindowFocusChanged\"")
     }
 
-    /// Follow the event stream until it ends; `on_focus` is called for each focus change and
-    /// stops the loop by returning false. Whether the stream could be opened.
-    pub fn follow(mut on_focus: impl FnMut() -> bool) -> bool {
+    /// Whether an event line of the event stream is a window closing.
+    #[must_use]
+    pub fn is_window_close(line: &str) -> bool {
+        line.starts_with("{\"WindowClosed\"")
+    }
+
+    /// Follow the event stream until it ends; `on_event` is called for each line `wanted`
+    /// takes and stops the loop by returning false. Whether the stream could be opened.
+    pub fn follow(wanted: fn(&str) -> bool, mut on_event: impl FnMut() -> bool) -> bool {
         let Some(mut stream) = connect() else {
             return false;
         };
@@ -245,7 +251,7 @@ pub mod ipc {
         }
         for line in lines {
             let Ok(line) = line else { break };
-            if is_focus_change(&line) && !on_focus() {
+            if wanted(&line) && !on_event() {
                 break;
             }
         }
@@ -271,7 +277,7 @@ pub fn start_niri_monitor_sync(tx: impl EventSink) {
     }
     std::thread::spawn(move || loop {
         info!("niri: following the event stream on its socket");
-        let opened = ipc::follow(|| {
+        let opened = ipc::follow(ipc::is_focus_change, || {
             tx.send_event(
                 crate::window_manager::WindowManagerEvent::WindowFocusChanged(
                     Niri::get_focused_window_info(),
@@ -284,6 +290,19 @@ pub fn start_niri_monitor_sync(tx: impl EventSink) {
             return;
         }
         error!("niri: event stream ended, reconnecting in 5 seconds...");
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    });
+}
+
+/// On a thread of its own: `closed` gets the app_ids still open each time a window closes.
+pub fn start_close_monitor(closed: impl Fn(Vec<String>) + Send + 'static) {
+    std::thread::spawn(move || loop {
+        ipc::follow(ipc::is_window_close, || {
+            if let Some(windows) = ipc::windows() {
+                closed(windows.into_iter().filter_map(|w| w.app_id).collect());
+            }
+            true
+        });
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
 }
@@ -322,5 +341,7 @@ mod ipc_tests {
     fn only_focus_changes_of_the_event_stream_count() {
         assert!(is_focus_change(r#"{"WindowFocusChanged":{"id":5}}"#));
         assert!(!is_focus_change(r#"{"WindowsChanged":{"windows":[]}}"#));
+        assert!(is_window_close(r#"{"WindowClosed":{"id":5}}"#));
+        assert!(!is_window_close(r#"{"WindowsChanged":{"windows":[]}}"#));
     }
 }

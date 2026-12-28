@@ -650,6 +650,11 @@ keymux gamemode global auto      # default: defer to window overrides / detectio
 keymux gamemode global status
 ```
 
+**A lykboard** has a key for this on the board itself: **Fn+top-left** leaves game mode at once
+and keeps it off for that game, also through alt-tabs, until the game's window closes or
+Fn+top-left is pressed again (which goes back in). See
+"lykboard: board sync" below.
+
 All of these target the currently focused window by default, or take an
 explicit app_id (`keymux gamemode window off com.obsproject.Studio`). They
 are **session-only**: overrides live in the running daemon's memory and
@@ -1749,6 +1754,8 @@ On every connect, in this order:
 2. **Back-off.** A board that answered is remembered by its USB serial in `~/.local/state/keymux/lykboard/boards.json` and stays backed off, also when it stops answering later. `keymux board forget SERIAL` undoes it. The heartbeat goes out every 0.5 s; 3 s without an answer is a lapse: the sync stops, a hello goes out every 2 s, and the sync runs again when the board answers.
 3. **Settings.** The `lykboard:` block below goes onto the board, only what differs: keymux compares the board's settings fingerprint (`0x8D`) and the hash of the block with the pair it kept from its last apply, and runs `lykboard-calib config apply --save` only when one changed. A save of `config.ron` that changes the block is applied within about a second, without restarting any keyboard. A change made on the board itself (the fingerprint moved, the block did not) is dumped to `board-settings-SERIAL-DATE.ron` in the state folder before keymux's block wins. No block: the board's settings are left as they are.
 4. **Dictionary.** keymux is the master of the steno folder (the steno layer's dictionaries, the one Plover HID strokes go to, in the priority keymux loads them). The board's brain holds a main dictionary keymux packed (the base) and an overlay of changes in front of it. An edit saved in a dictionary file reaches the board as one overlay write a few milliseconds after keymux reads the file again (well under a second); more than 300 changes since the base, or more than 14 KB of them, or a base keymux does not know, make a full push instead, in the background (`steno-dict-pack`, then `lykboard-calib dict push`), during which the board hands each stroke to keymux to translate and type. Entries made on the board are pulled into `00-user.json` (backed up first to `00-user.json.bak-DATE` next to it); an outline changed on both sides goes to the later change, and each pull and conflict is logged in `board-sync.log` in the state folder.
+
+**Game mode.** While a game is in front (see "Game Mode Detection"), the board is in its `gaming` profile; when it is not, the board goes back to the profile it was in. **Fn+top-left on the board wins:** it leaves game mode at once, and keymux keeps it off for that game (by app_id), through alt-tabs and reconnects, until the game's window closes or Fn+top-left is pressed again. keymux hears of the key from the board's heartbeat (within half a second). A `keymux gamemode window` or `global` command also drops it. Closed windows are reported by `keymux niri-daemon`; with another compositor the game stays left until Fn+top-left, such a command, or a daemon restart. `keymux board` says when a game is left.
 
 ```ron
 lykboard: (

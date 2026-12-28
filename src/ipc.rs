@@ -74,6 +74,9 @@ pub enum IpcRequest {
     Latency,
     /// `keymux board`: the lykboards' sync (see [`crate::lykboard`]). Answered with `Text`.
     Board(BoardRequest),
+    /// Reported by the niri watcher when a window closes: the app_ids still open. A game
+    /// left with the lykboard's Fn+top-left is forgotten once its window is gone.
+    OpenWindows { app_ids: Vec<String> },
 }
 
 /// What `keymux board` asks.

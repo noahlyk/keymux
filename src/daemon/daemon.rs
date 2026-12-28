@@ -1817,6 +1817,7 @@ impl Daemon {
                         self.window_overrides.remove(&app_id);
                     }
                 }
+                self.boards.forget_left();
                 self.recompute_and_apply_game_mode();
                 IpcResponse::Ok
             }
@@ -1847,6 +1848,7 @@ impl Daemon {
                     WindowOverride::On
                 };
                 self.window_overrides.insert(app_id, new_state);
+                self.boards.forget_left();
                 self.recompute_and_apply_game_mode();
                 IpcResponse::Ok
             }
@@ -1861,6 +1863,7 @@ impl Daemon {
             }
             IpcRequest::SetGlobalOverride(state) => {
                 self.global_override = state;
+                self.boards.forget_left();
                 self.recompute_and_apply_game_mode();
                 IpcResponse::Ok
             }
@@ -2053,6 +2056,10 @@ impl Daemon {
                 });
                 IpcResponse::Ok
             }
+            IpcRequest::OpenWindows { app_ids } => {
+                self.boards.windows_open(&app_ids);
+                IpcResponse::Ok
+            }
             // The IPC thread answers this itself; here only so the match stays complete
             IpcRequest::Version => IpcResponse::Version(crate::running::VERSION.to_string()),
             // The IPC thread hands subscriptions to their own thread before they get here
@@ -2086,6 +2093,10 @@ impl Daemon {
 
     /// Set game mode for all active processors
     fn set_game_mode_all(&mut self, enabled: bool) {
+        // Boards also care which game it is, so they hear of it before the check below
+        let game = enabled.then(|| self.game_identity());
+        self.boards.set_game(game);
+
         // Only update if the state actually changed
         if self.game_mode_active == enabled {
             return;
@@ -2108,7 +2119,15 @@ impl Daemon {
             run.control.send(Signal::GameMode(enabled));
         }
         self.machines.send_all(Signal::GameMode(enabled));
-        self.boards.set_game_mode(enabled);
+    }
+
+    /// The app_id of the game in front; empty under the global override, where no one
+    /// window is the game.
+    fn game_identity(&self) -> String {
+        match (&self.global_override, &self.last_focused_window) {
+            (GlobalOverride::AlwaysOn, _) | (_, None) => String::new(),
+            (_, Some(window)) => window.app_id.clone().unwrap_or_default(),
+        }
     }
 
     /// Trigger adaptive stats save for all active processors

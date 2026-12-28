@@ -107,6 +107,8 @@ pub trait Hooks: Send {
     fn tick(&mut self) {}
     /// An engine command the board's text made (`{:run:NAME}`).
     fn command(&mut self, _text: &str) {}
+    /// Fn+top-left on the board left game mode (`true`) or went back into it (`false`).
+    fn game_left(&mut self, _left: bool) {}
 }
 
 /// Where the steno dictionaries are, as the user's steno layer reads them.
@@ -139,9 +141,22 @@ pub enum Control {
     Inputs(Box<Inputs>),
     /// `keymux board sync --now`
     SyncNow,
-    /// Game mode on or off: the board's "gaming" profile while on
-    GameMode(bool),
+    /// Game mode: the board's "gaming" profile while [`Play::On`]
+    GameMode(Play),
     Shutdown,
+}
+
+/// What the board is to do about the focused window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Play {
+    /// No game in front
+    #[default]
+    Off,
+    /// A game is in front
+    On,
+    /// A game is in front, and the owner left game mode with the board's Fn+top-left: it
+    /// stays out until that game's window closes or Fn+top-left is pressed again
+    Left,
 }
 
 /// A board's state as `keymux board` shows it.
@@ -184,8 +199,8 @@ pub struct Setup {
 /// What game mode has done to one board.
 #[derive(Default)]
 struct Game {
-    /// The daemon's game mode
-    want: bool,
+    /// What the daemon asks for
+    want: Play,
     /// The board is in its gaming slot because of it (or already was)
     on: bool,
     /// The slot to go back to; kept over a reconnect
@@ -357,9 +372,12 @@ impl<P: Port> Session<P> {
                     self.settings_retry = None;
                     self.push_retry = None;
                 }
-                Ok(Control::GameMode(on)) => {
-                    if self.game.want != on {
-                        self.game.want = on;
+                Ok(Control::GameMode(play)) => {
+                    if self.game.want != play {
+                        self.game.want = play;
+                        if play == Play::Left {
+                            self.show_left();
+                        }
                         // A new decision: what was refused or unsupported is tried again
                         self.game.refused = false;
                         self.game.retry = None;
@@ -479,10 +497,13 @@ impl<P: Port> Session<P> {
             .link
             .exchange(&wire::heartbeat(), Duration::from_millis(400))
         {
-            Ok(answer) if wire::Heartbeat::decode(&answer).is_some() => {
-                self.beat_answered = Instant::now();
+            Ok(answer) => {
+                if let Some(beat) = wire::Heartbeat::decode(&answer) {
+                    self.beat_answered = Instant::now();
+                    self.observe_game_key(beat);
+                }
             }
-            Ok(_) | Err(LinkError::Timeout | LinkError::Status(..)) => {}
+            Err(LinkError::Timeout | LinkError::Status(..)) => {}
             Err(e) => return Err(e),
         }
         if self.beat_answered.elapsed() >= self.timing.lapse {
@@ -624,10 +645,50 @@ impl<P: Port> Session<P> {
             .link
             .exchange(&wire::heartbeat(), Duration::from_millis(400))
         {
-            Ok(answer) => Ok(wire::Heartbeat::decode(&answer).map(|h| h.active_slot)),
+            Ok(answer) => Ok(wire::Heartbeat::decode(&answer).map(|beat| {
+                self.observe_game_key(beat);
+                beat.active_slot
+            })),
             Err(LinkError::Timeout | LinkError::Status(..)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Fn+top-left, read from the heartbeat: keymux's own switches end the board's override,
+    /// so an override in the typing slot while keymux holds the board in gaming is the owner
+    /// leaving game mode, and one in the gaming slot after that is the owner going back.
+    fn observe_game_key(&mut self, beat: wire::Heartbeat) {
+        if !beat.overridden() {
+            return;
+        }
+        if self.game.on && beat.active_slot == wire::slot::TYPING {
+            self.game.on = false;
+            if self.game.want == Play::On {
+                self.game.want = Play::Left;
+            }
+            info!(
+                "lykboard {}: game mode left on the board (Fn+top-left)",
+                self.setup.serial
+            );
+            self.show_left();
+            self.hooks.game_left(true);
+        } else if self.game.want == Play::Left && beat.active_slot == wire::slot::GAMING {
+            self.game.want = Play::On;
+            self.game.on = true;
+            self.game.before.get_or_insert(wire::slot::TYPING);
+            info!(
+                "lykboard {}: game mode back on from the board (Fn+top-left)",
+                self.setup.serial
+            );
+            self.show(|s| s.game = "gaming profile (game mode)".into());
+            self.hooks.game_left(false);
+        }
+    }
+
+    fn show_left(&self) {
+        self.show(|s| {
+            s.game = "left on the board (Fn+top-left): off until the game closes".into();
+        });
     }
 
     /// `ActivateProfile slot`: whether the board took it. A refusal is remembered.
@@ -686,7 +747,8 @@ impl<P: Port> Session<P> {
             return Ok(());
         }
         self.game.retry = None;
-        if self.game.want && !self.game.on {
+        let want = self.game.want;
+        if want == Play::On && !self.game.on {
             let Some(active) = self.active_slot()? else {
                 self.game.retry = Some(Instant::now() + Duration::from_secs(1));
                 return Ok(());
@@ -703,7 +765,9 @@ impl<P: Port> Session<P> {
                 );
                 self.show(|s| s.game = "gaming profile (game mode)".into());
             }
-        } else if !self.game.want && (self.game.on || self.game.before.is_some()) {
+        } else if (want != Play::On && self.game.on)
+            || (want == Play::Off && self.game.before.is_some())
+        {
             let Some(active) = self.active_slot()? else {
                 self.game.retry = Some(Instant::now() + Duration::from_secs(1));
                 return Ok(());
@@ -728,7 +792,11 @@ impl<P: Port> Session<P> {
             if done {
                 self.game.on = false;
                 self.game.before = None;
-                self.show(|s| s.game.clear());
+                if want == Play::Left {
+                    self.show_left();
+                } else {
+                    self.show(|s| s.game.clear());
+                }
             }
         }
         Ok(())

@@ -277,6 +277,12 @@ pub struct Heartbeat {
 }
 
 impl Heartbeat {
+    /// An on-board key holds the profile (flags bit 0).
+    #[must_use]
+    pub const fn overridden(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
     #[must_use]
     pub fn decode(r: &Report) -> Option<Self> {
         (r[0] == cmd::HEARTBEAT && r[1] == status::OK).then_some(Self {
