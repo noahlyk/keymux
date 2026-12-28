@@ -264,6 +264,21 @@ impl Previewer {
         let _ = self.jobs.send(Job::Chord(seq, chord));
     }
 
+    /// Strike chords on `translator` (a [`Translator::preview_handle`] of it: its history as it
+    /// is when each preview is made), written in `notation`, from now on.
+    pub fn set_base(&mut self, translator: &Translator, notation: &Notation) {
+        let base = Box::new((translator.preview_handle(), notation.clone()));
+        self.based = self.jobs.send(Job::Base(base)).is_ok();
+    }
+
+    /// Preview `chord` on the base [`Self::set_base`] gave. Nothing without one.
+    pub fn request_chord(&mut self, chord: u32) {
+        if self.based {
+            let seq = self.bump();
+            let _ = self.jobs.send(Job::Chord(seq, chord));
+        }
+    }
+
     /// No preview is wanted any more (the stroke went, or nothing is held): one being made is
     /// not shown.
     pub fn cancel(&self) {

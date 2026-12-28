@@ -3,8 +3,11 @@
 //! The board mirrors them on its Plover HID interface while its brain translates (tag-team cap `KEYS_MIRROR`, the board's
 //! `docs/board-sync.md`), and a thread of keymux's reads them here for the overlay only.
 //!
-//! Nothing is typed or translated from them: the board types its own strokes, and what a stroke
-//! typed comes as its echo (`0x8F`) through the session. Only a board that answered keymux's
+//! Nothing is typed from them: the board types its own strokes, and what a stroke typed comes as
+//! its echo (`0x8F`) through the session. While a chord is held keymux previews it (the
+//! overlay's dimmed live line, as for its own steno): struck on a shadow of its own translator
+//! that follows the board's strokes (their echoes), never typed, and replaced by the board's echo
+//! when the stroke ends. Only a board that answered keymux's
 //! hello is read this way, and only while it agreed to the mirror; every other keyboard and
 //! machine goes through keymux's own engine as ever.
 
@@ -12,8 +15,10 @@ use crate::event_processor::control::{Controlled, Signal};
 use crate::event_processor::machine::{Next, Node};
 use crate::plover_hid::{self, KeyMap};
 use crate::steno::overlay::OverlayHub;
+use crate::steno::preview::Previewer;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tracing::{error, info};
 
 /// The chord the board's keys make, as the overlay draws a stroke being written.
@@ -69,9 +74,10 @@ impl Live {
     }
 }
 
-/// What the overlay is told of one report, while the board agreed to the mirror (`active`):
-/// the chord, or nothing. Reports while it is off are dropped, and a chord in progress when it
-/// goes off is cleared.
+/// What the overlay is told of one report.
+///
+/// While the board agreed to the mirror (`active`): the chord, or nothing. Reports while it is off are dropped, and a chord in progress when it
+/// goes off is cleared. The chord to preview, when a key went down: what it would type.
 pub fn show(
     keys: &KeyMap,
     chord: &mut Chord,
@@ -79,21 +85,37 @@ pub fn show(
     active: bool,
     hub: &OverlayHub,
     live: &Live,
-) {
-    let Some(down) = plover_hid::parse_report(report) else {
-        return;
-    };
+) -> Option<u32> {
+    let down = plover_hid::parse_report(report)?;
     if !active {
         if chord.held != 0 {
             *chord = Chord::default();
             live.set(*chord);
             hub.set_keys(0, 0);
         }
-        return;
+        return None;
     }
+    let before = chord.chord;
     let shown = chord.report(keys.stroke_bits(down));
     live.set(shown);
     hub.set_keys(shown.chord, shown.held);
+    (shown.held != 0 && shown.chord != before).then_some(shown.chord)
+}
+
+/// The preview of the board's chords (see [`crate::steno::preview`]).
+///
+/// Set while the board mirrors its keys and the overlay's preview is on, its base the shadow translator the session
+/// follows the board's strokes on. Shared by the keys' thread (each chord) and the session (the
+/// chord again once a stroke's echo moved the shadow on).
+pub type Previews = Arc<Mutex<Option<Previewer>>>;
+
+/// Ask `previews` for `chord`'s preview, if an overlay is there to show it.
+pub fn ask(previews: &Previews, hub: &OverlayHub, chord: u32) {
+    if hub.watched() {
+        if let Some(previewer) = crate::lock(previews).as_mut() {
+            previewer.request_chord(chord);
+        }
+    }
 }
 
 /// Read the board's Plover HID node `path` until it is unplugged or the session says stop.
@@ -110,6 +132,7 @@ pub fn run(
     ready: &AtomicBool,
     active: &AtomicBool,
     live: &Live,
+    previews: &Previews,
 ) {
     crate::realtime::tune_key_thread();
     let mut node = match Node::open(path) {
@@ -134,7 +157,7 @@ pub fn run(
         }
         match node.read() {
             Next::Report(report) => {
-                show(
+                let grew = show(
                     keys,
                     &mut chord,
                     report,
@@ -142,6 +165,9 @@ pub fn run(
                     hub,
                     live,
                 );
+                if let Some(chord) = grew {
+                    ask(previews, hub, chord);
+                }
             }
             Next::Nothing => {
                 if !node.wait(None, control.bell()) {
@@ -191,7 +217,7 @@ mod tests {
         let mut chord = Chord::default();
         let bits = |s: &str| layout.parse_stroke(s).unwrap();
         let mut see = |names: &[&str]| {
-            show(&keys, &mut chord, &down(names), true, hub, &live);
+            let _ = show(&keys, &mut chord, &down(names), true, hub, &live);
             let s = hub.snapshot();
             (s.chord, s.held)
         };
@@ -218,16 +244,16 @@ mod tests {
         let hub: &'static OverlayHub = Box::leak(Box::default());
         let live = Live::default();
         let mut chord = Chord::default();
-        show(&keys, &mut chord, &down(&["K-"]), false, hub, &live);
+        let _ = show(&keys, &mut chord, &down(&["K-"]), false, hub, &live);
         assert_eq!(hub.snapshot().chord, 0);
-        show(&keys, &mut chord, &down(&["K-"]), true, hub, &live);
+        let _ = show(&keys, &mut chord, &down(&["K-"]), true, hub, &live);
         assert_ne!(hub.snapshot().held, 0);
         // The handshake lost mid-chord: the keys go dark, and later reports show nothing
-        show(&keys, &mut chord, &down(&["K-", "A-"]), false, hub, &live);
+        let _ = show(&keys, &mut chord, &down(&["K-", "A-"]), false, hub, &live);
         let s = hub.snapshot();
         assert_eq!((s.chord, s.held), (0, 0));
         assert_eq!(live.held(), None);
-        show(&keys, &mut chord, &down(&["A-"]), false, hub, &live);
+        let _ = show(&keys, &mut chord, &down(&["A-"]), false, hub, &live);
         assert_eq!(hub.snapshot().chord, 0);
     }
 
@@ -265,7 +291,7 @@ mod tests {
         while lags.len() < 1000 {
             match node.read() {
                 Next::Report(report) => {
-                    show(&keys, &mut chord, report, true, hub, &live);
+                    let _ = show(&keys, &mut chord, report, true, hub, &live);
                     let at = crate::lock(&sent)[lags.len()];
                     lags.push(at.elapsed());
                 }
@@ -355,7 +381,7 @@ mod tests {
         assert_eq!(notation.render_stroke(shown), notation.render_stroke(own));
         assert_eq!(notation.render_stroke(shown), "FLOUR");
         // The lyk keys Plover HID has no key for: the join key (T or G) and the vowel key (Q)
-        show(&keys, &mut chord, &board_keys(&[]), true, hub, &live);
+        let _ = show(&keys, &mut chord, &board_keys(&[]), true, hub, &live);
         show(
             &keys,
             &mut chord,
@@ -366,5 +392,86 @@ mod tests {
         );
         let bit = |name: &str| 1u32 << layout.slot_by_name(name).unwrap();
         assert_eq!(hub.snapshot().chord, bit("+") | bit("ə") | bit("*"));
+    }
+
+    /// Wait (a little) for the hub to show a preview with `text` for the chord lit.
+    fn preview_shows(hub: &OverlayHub, text: &str) -> Option<Duration> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if hub
+                .snapshot()
+                .preview
+                .is_some_and(|preview| preview.shown() == text)
+            {
+                return Some(start.elapsed());
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        None
+    }
+
+    #[test]
+    fn a_chord_held_on_the_board_previews_what_it_would_type_after_the_boards_strokes() {
+        use crate::steno::dict::Dictionary;
+        use crate::steno::engine::StenoEngine;
+        let layout = Layout::plover();
+        let mut dict = Dictionary::default();
+        dict.merge_json(
+            r#"{"KAT": "cat", "KAT/HROG": "catalog", "TKOG": "dog", "HROG": "log"}"#,
+            &layout,
+        )
+        .unwrap();
+        let hub: &'static OverlayHub = Box::leak(Box::default());
+        let _overlay = hub.watch();
+        let mut engine = StenoEngine::for_tests(dict, &std::collections::HashMap::new());
+        engine.set_hub(hub);
+        assert!(
+            engine.board_preview().is_none(),
+            "the overlay's preview is off"
+        );
+        engine.set_preview(true);
+        let (mut shadow, notation) = engine.board_preview().unwrap();
+        let previews: Previews = Arc::new(Mutex::new(Previewer::spawn(hub)));
+        crate::lock(&previews)
+            .as_mut()
+            .unwrap()
+            .set_base(&shadow, &notation);
+        let keys = KeyMap::new(&layout, &BTreeMap::new()).unwrap();
+        let live = Live::default();
+        let mut chord = Chord::default();
+        let mut press = |names: &[&str]| {
+            if let Some(c) = show(&keys, &mut chord, &down(names), true, hub, &live) {
+                ask(&previews, hub, c);
+            }
+        };
+        // K, A, T going down: the preview follows, the whole word at the end
+        press(&["K-"]);
+        press(&["K-", "A-"]);
+        press(&["K-", "A-", "-T"]);
+        preview_shows(hub, "cat").expect("the preview of KAT");
+        // All up: the chord stays lit, its preview with it, until the board's echo
+        press(&[]);
+        assert_eq!(hub.snapshot().preview.unwrap().shown(), "cat");
+        let kat = layout.parse_stroke("KAT").unwrap();
+        hub.push_stroke(kat, "cat".into(), false);
+        assert!(
+            hub.snapshot().preview.is_none(),
+            "the tape has the truth now"
+        );
+        // The board typed KAT: the shadow follows it, and HROG now previews as the outline's word
+        let _ = shadow.stroke(kat);
+        press(&["H-"]);
+        press(&["H-", "R-", "O-", "-G"]);
+        preview_shows(hub, "catalog").expect("the second stroke of KAT/HROG");
+        // Nothing of the user's own history changed: a fresh engine translator previews HROG alone
+        assert_eq!(
+            engine
+                .board_preview()
+                .unwrap()
+                .0
+                .preview(layout.parse_stroke("HROG").unwrap())
+                .text,
+            "log"
+        );
     }
 }

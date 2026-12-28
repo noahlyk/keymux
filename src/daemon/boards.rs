@@ -175,6 +175,10 @@ impl Boards {
                 steno_retry: None,
                 mirror_off: false,
                 live: Arc::default(),
+                previews: Arc::default(),
+                shadow: None,
+                previewing: false,
+                status: Arc::clone(&status),
             };
             let session = Session::new(
                 port,
@@ -480,6 +484,12 @@ pub fn render(status: &Status) -> String {
             "  steno keys: shown when each stroke is done\n"
         });
     }
+    if status.preview_checked > 0 {
+        out.push_str(&format!(
+            "  preview: {} of {} board strokes typed something else than keymux would have\n",
+            status.preview_disagreed, status.preview_checked
+        ));
+    }
     if status.strokes_handed_off > 0 {
         out.push_str(&format!(
             "  strokes typed by keymux while the board could not: {}\n",
@@ -578,6 +588,15 @@ struct DaemonHooks {
     mirror_off: bool,
     /// The keys held on the board now, as the reader last showed them
     live: Arc<board::mirror::Live>,
+    /// The preview of the board's chords, while it mirrors them (see `lykboard::mirror`)
+    previews: board::mirror::Previews,
+    /// The board's strokes followed on keymux's own translator (no typing, a history of its
+    /// own), which the preview strikes chords on: what a chord held on the board would type
+    shadow: Option<crate::steno::translate::Translator>,
+    /// The board mirrors its keys: its chords are to be previewed
+    previewing: bool,
+    /// What `keymux board` shows
+    status: Arc<Mutex<Status>>,
 }
 
 /// The thread that reads a board's Plover HID interface for the overlay
@@ -666,6 +685,7 @@ impl DaemonHooks {
         let active = Arc::new(AtomicBool::new(false));
         let (thread_ready, thread_active) = (Arc::clone(&ready), Arc::clone(&active));
         let live = Arc::clone(&self.live);
+        let previews = Arc::clone(&self.previews);
         let spawned = thread::Builder::new()
             .name("lykboard keys".into())
             .spawn(move || {
@@ -677,6 +697,7 @@ impl DaemonHooks {
                     &thread_ready,
                     &thread_active,
                     &live,
+                    &previews,
                 );
             });
         match spawned {
@@ -691,6 +712,71 @@ impl DaemonHooks {
             Err(e) => {
                 warn!("lykboard: cannot start reading its keys: {e}");
                 self.steno_retry = Some(now + STENO_RETRY);
+            }
+        }
+    }
+}
+
+/// Whether keymux, striking a board's stroke itself (`ours`), would have typed what the board
+/// did (`echo`): `None` when the two cannot be compared (a key combination, a command, nothing).
+fn same_as_board(
+    ours: Option<crate::steno::translate::StenoOutput>,
+    echo: &wire::Echo,
+) -> Option<bool> {
+    use crate::steno::translate::StenoOutput;
+    if echo.combo {
+        return None;
+    }
+    let (backspaces, text) = match ours? {
+        StenoOutput::Type(text) => (0, text),
+        StenoOutput::Retype { backspaces, text } => (backspaces, text),
+        StenoOutput::Ops(_) => return None,
+    };
+    Some(backspaces == usize::from(echo.backspaces) && text == echo.text)
+}
+
+impl DaemonHooks {
+    /// (Re)start the preview of the board's chords: a fresh shadow of the steno layer's
+    /// translator, with the dictionaries loaded now. Nothing when the overlay's preview is off.
+    fn start_preview(&mut self) {
+        let made = self
+            .typer()
+            .and_then(|typer| typer.machine().board_preview());
+        let Some((shadow, notation)) = made else {
+            self.stop_preview();
+            return;
+        };
+        let Some(mut previewer) =
+            crate::steno::preview::Previewer::spawn(crate::steno::overlay::OverlayHub::global())
+        else {
+            return;
+        };
+        previewer.set_base(&shadow, &notation);
+        self.shadow = Some(shadow);
+        *crate::lock(&self.previews) = Some(previewer);
+    }
+
+    fn stop_preview(&mut self) {
+        self.shadow = None;
+        // Its thread ends with it
+        *crate::lock(&self.previews) = None;
+    }
+
+    /// The board's stroke `echo` on the shadow: the next chord previews after it, as on the
+    /// board. What keymux would have typed is compared with what the board typed, and a
+    /// difference counted (the tape shows the board's).
+    fn follow_board(&mut self, echo: &wire::Echo) {
+        let Some(shadow) = &mut self.shadow else {
+            return;
+        };
+        if echo.bits == 0 {
+            return;
+        }
+        if let Some(same) = same_as_board(shadow.stroke(echo.bits), echo) {
+            let mut status = crate::lock(&self.status);
+            status.preview_checked += 1;
+            if !same {
+                status.preview_disagreed += 1;
             }
         }
     }
@@ -718,6 +804,12 @@ impl Hooks for DaemonHooks {
     fn mirror_agreed(&mut self, on: bool) {
         if let Some(mirror) = &self.mirror {
             mirror.active.store(on, Ordering::Release);
+        }
+        self.previewing = on;
+        if on {
+            self.start_preview();
+        } else {
+            self.stop_preview();
         }
     }
 
@@ -765,8 +857,12 @@ impl Hooks for DaemonHooks {
                 .mirror
                 .as_ref()
                 .is_some_and(|m| m.active.load(Ordering::Acquire));
+            self.follow_board(&echo);
             if let Some(chord) = self.live.held().filter(|_| mirroring) {
-                crate::steno::overlay::OverlayHub::global().set_keys(chord.chord, chord.held);
+                let hub = crate::steno::overlay::OverlayHub::global();
+                hub.set_keys(chord.chord, chord.held);
+                // Previewed again after this stroke, as the board will read it
+                board::mirror::ask(&self.previews, hub, chord.chord);
             }
         }
     }
@@ -784,8 +880,18 @@ impl Hooks for DaemonHooks {
     }
 
     fn tick(&mut self) {
-        if let Some(typer) = &mut self.typer {
-            let _ = typer.tick();
+        let Some(typer) = &mut self.typer else {
+            return;
+        };
+        let _ = typer.tick();
+        // The dictionaries (re)loaded since the shadow was made: preview with them. Or it was
+        // not made yet when the board agreed (no typer then)
+        let stale = self
+            .shadow
+            .as_ref()
+            .is_some_and(|shadow| typer.machine().board_preview_stale(shadow));
+        if stale || (self.previewing && self.shadow.is_none()) {
+            self.start_preview();
         }
     }
 }
@@ -944,5 +1050,29 @@ mod tests {
             !wants_mirror(true, &config),
             "the daemon's machines read it"
         );
+    }
+
+    #[test]
+    fn what_keymux_would_have_typed_is_compared_with_what_the_board_typed() {
+        use crate::steno::translate::StenoOutput;
+        let echo = |backspaces, text: &str| wire::Echo {
+            backspaces,
+            text: text.into(),
+            ..wire::Echo::default()
+        };
+        let typed = |text: &str| Some(StenoOutput::Type(text.into()));
+        assert_eq!(same_as_board(typed(" cat"), &echo(0, " cat")), Some(true));
+        assert_eq!(same_as_board(typed(" cat"), &echo(0, " kat")), Some(false));
+        let undo = Some(StenoOutput::Retype {
+            backspaces: 4,
+            text: String::new(),
+        });
+        assert_eq!(same_as_board(undo, &echo(4, "")), Some(true));
+        assert_eq!(same_as_board(None, &echo(0, " cat")), None);
+        let combo = wire::Echo {
+            combo: true,
+            ..echo(0, "ctrl+c")
+        };
+        assert_eq!(same_as_board(typed("x"), &combo), None);
     }
 }

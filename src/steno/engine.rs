@@ -858,6 +858,23 @@ impl StenoEngine {
         };
     }
 
+    /// What a board's chords are previewed on, when the preview is on (`overlay: (preview:
+    /// true)`): a [`Translator::shadow`] of this engine's translator, to follow the board's strokes
+    /// on (its own history: nothing of the user's changes), and the notation. A lykboard
+    /// translates its strokes itself; keymux follows them on the shadow so a chord held on the
+    /// board previews exactly as one held here would.
+    #[must_use]
+    pub fn board_preview(&self) -> Option<(Translator, Notation)> {
+        matches!(self.preview, Preview::Thread(_))
+            .then(|| (self.translator.shadow(), self.notation.clone()))
+    }
+
+    /// A [`Self::board_preview`] shadow made before this engine's dictionaries last (re)loaded.
+    #[must_use]
+    pub fn board_preview_stale(&self, shadow: &Translator) -> bool {
+        !self.translator.same_dictionaries(shadow)
+    }
+
     /// Preview here and at once, for tests.
     #[cfg(test)]
     pub fn set_preview_inline(&mut self) {

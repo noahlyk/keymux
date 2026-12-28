@@ -199,6 +199,11 @@ pub struct Status {
     /// The board mirrors its steno keys on Plover HID for the overlay
     #[serde(default)]
     pub keys_mirror: bool,
+    /// Board strokes keymux followed for the preview, and those the board typed differently
+    #[serde(default)]
+    pub preview_checked: u64,
+    #[serde(default)]
+    pub preview_disagreed: u64,
     /// What the game mode did to the board's profile, for `keymux board`
     #[serde(default)]
     pub game: String,

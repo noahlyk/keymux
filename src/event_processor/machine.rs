@@ -170,6 +170,23 @@ impl Machine {
             .show_board_stroke(echo.bits, echo.backspaces, &echo.text, echo.combo);
     }
 
+    /// What the board's chords are previewed on (see [`StenoEngine::board_preview`]).
+    #[must_use]
+    pub fn board_preview(
+        &self,
+    ) -> Option<(
+        crate::steno::translate::Translator,
+        crate::steno::notation::Notation,
+    )> {
+        self.engine.board_preview()
+    }
+
+    /// A shadow from [`Self::board_preview`] that predates the dictionaries now loaded.
+    #[must_use]
+    pub fn board_preview_stale(&self, shadow: &crate::steno::translate::Translator) -> bool {
+        self.engine.board_preview_stale(shadow)
+    }
+
     /// The board went into its steno profile, or left it.
     pub fn show_layer(&mut self, on: bool) {
         self.hub.set_layer(on.then_some(self.layer.as_str()));

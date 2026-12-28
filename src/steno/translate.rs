@@ -1000,6 +1000,12 @@ impl Translator {
         }
     }
 
+    /// Whether `other` reads the very same dictionaries (the same load of them).
+    #[must_use]
+    pub fn same_dictionaries(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.dict, &other.dict)
+    }
+
     /// A copy to follow strokes on for `{:outline:next}` and `{:outline:explain}` (see
     /// [`Self::follow_stroke`]): the same dictionaries, text on screen and stroke log, so a
     /// plugin reads exactly as it would here, but nothing translated yet, so the first stroke
