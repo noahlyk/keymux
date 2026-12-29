@@ -24,7 +24,7 @@ use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 use tracing::{info, warn};
 
 /// The most members one group can have: one bit each of the holder mask.
@@ -290,10 +290,14 @@ impl<M: Member> Source for Merge<M> {
     }
 
     fn wait(&mut self, deadline: Option<Instant>, bell: &Doorbell) {
-        let timeout = deadline.map(|at| at.saturating_duration_since(Instant::now()));
-        // poll counts whole milliseconds; round up so a deadline is never woken for early
-        let millis = timeout.map_or(-1, |wait: Duration| {
-            i32::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+        // To the nanosecond, as one keyboard's own wait is (`pump`): `poll` counts whole
+        // milliseconds, and rounded up a deadline came up to one late
+        let timeout = deadline.map(|at| {
+            let wait = at.saturating_duration_since(Instant::now());
+            libc::timespec {
+                tv_sec: libc::time_t::try_from(wait.as_secs()).unwrap_or(libc::time_t::MAX),
+                tv_nsec: libc::c_long::from(wait.subsec_nanos()),
+            }
         });
         self.pollfds.clear();
         self.pollfds
@@ -307,12 +311,16 @@ impl<M: Member> Source for Merge<M> {
             events: libc::POLLIN,
             revents: 0,
         });
-        // SAFETY: `pollfds` holds exactly `len` valid, initialized entries
+        // SAFETY: `pollfds` holds exactly `len` valid, initialized entries; the timeout is a
+        // valid timespec or null (no deadline), and no signal mask is changed
         unsafe {
-            libc::poll(
+            libc::ppoll(
                 self.pollfds.as_mut_ptr(),
                 self.pollfds.len() as libc::nfds_t,
-                millis,
+                timeout
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+                std::ptr::null(),
             )
         };
         if self
