@@ -136,8 +136,24 @@ pub fn for_user(user: u32) -> SharedHistory {
     )
 }
 
+/// How many times [`fence_all`] and [`distrust_all`] have run: a lykboard that runs steno on board (its own
+/// history, on its brain) is told the same (`lykboard::session`, tag-team `HOST_KEYS`).
+static FENCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DISTRUSTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The counts of [`fence_all`] and [`distrust_all`] so far.
+#[must_use]
+pub fn context_marks() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        FENCES.load(Ordering::Relaxed),
+        DISTRUSTS.load(Ordering::Relaxed),
+    )
+}
+
 /// Forget what is on screen for everyone: the focus moved to another window.
 pub fn fence_all() {
+    FENCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let users = crate::lock(registry());
     for history in users.values() {
         lock(history).fence();
@@ -146,6 +162,7 @@ pub fn fence_all() {
 
 /// [`History::distrust`] for everyone: a mouse button went down.
 pub fn distrust_all() {
+    DISTRUSTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let users = crate::lock(registry());
     for history in users.values() {
         lock(history).distrust();

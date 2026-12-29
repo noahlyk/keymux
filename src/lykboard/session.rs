@@ -305,6 +305,8 @@ pub struct Session<P: Port> {
     last_hello: Option<Instant>,
     /// When the board was last asked for its caps
     last_caps: Instant,
+    /// `journal::context_marks` as last passed on to the board (`HOST_KEYS`)
+    marks: (u64, u64),
     /// The overlay was told the board is in its steno profile
     steno_shown: bool,
     last_beat: Instant,
@@ -365,6 +367,7 @@ impl<P: Port> Session<P> {
             told_not_board: false,
             last_hello: None,
             last_caps: now,
+            marks: crate::steno::journal::context_marks(),
             steno_shown: false,
             last_beat: now,
             beat_answered: now,
@@ -798,10 +801,13 @@ impl<P: Port> Session<P> {
         self.settings_dirty = true;
         self.dict_dirty = true;
         self.next_status = now + self.timing.status;
+        // What happened before the board came up is no news to its brain, which starts fresh
+        self.marks = crate::steno::journal::context_marks();
     }
 
     fn up(&mut self) -> Result<(), LinkError> {
         self.refresh_caps()?;
+        self.forward_context()?;
         self.advance_game()?;
         self.advance_settings()?;
         self.advance_push()?;
@@ -813,6 +819,31 @@ impl<P: Port> Session<P> {
             self.dict_dirty = false;
             self.sync_dict()?;
         }
+        Ok(())
+    }
+
+    /// keymux's steno history forgot or distrusted what is on screen since the last round (a focus
+    /// change, a mouse click): the board's brain, which keeps its own, is told the same, so a
+    /// suffix or `*` struck on the board next does not reach into text that is not there.
+    fn forward_context(&mut self) -> Result<(), LinkError> {
+        let marks = crate::steno::journal::context_marks();
+        if marks == self.marks {
+            return Ok(());
+        }
+        let fenced = marks.0 != self.marks.0;
+        self.marks = marks;
+        if self.agreed & caps::HOST_KEYS == 0 {
+            return Ok(());
+        }
+        let key = if fenced {
+            wire::HOST_FENCE
+        } else {
+            wire::HOST_DISTRUST
+        };
+        self.link.exchange(
+            &wire::host_keys(&key.to_string()),
+            Duration::from_millis(200),
+        )?;
         Ok(())
     }
 

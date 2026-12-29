@@ -58,6 +58,8 @@ struct Board {
     activations: Vec<u8>,
     /// The caps of keymux's last hello
     last_hello_caps: u32,
+    /// What keymux passed on with `HostKeys`
+    host_keys: Vec<String>,
 }
 
 fn u32_at(r: &[u8], at: usize) -> u32 {
@@ -107,6 +109,11 @@ impl Board {
             cmd::HEARTBEAT => {
                 out[2] = self.slot;
                 out[3] = u8::from(self.key_held);
+            }
+            cmd::HOST_KEYS => {
+                let n = usize::from(r[1]);
+                self.host_keys
+                    .push(String::from_utf8_lossy(&r[2..2 + n]).into_owned());
             }
             cmd::ACTIVATE_PROFILE => {
                 if self.no_profiles {
@@ -613,7 +620,11 @@ fn connect_back_off_settings_full_push_live_edits_pull_lapse_and_reconnect() {
     });
     assert_eq!(crate::lock(&rig.seen).backed_off, ["0.9.1"]);
     assert!(rig.state().boards["0.9.1"].backed_off);
-    assert_eq!(crate::lock(&rig.status).agreed, wire::caps::KEYMUX);
+    // A board from before `HOST_KEYS` (bits 0-11): everything else keymux asks for
+    assert_eq!(
+        crate::lock(&rig.status).agreed,
+        wire::caps::KEYMUX & !wire::caps::HOST_KEYS
+    );
 
     // Settings: applied once, the pair kept
     rig.until("settings applied", |r| {
@@ -1281,7 +1292,11 @@ fn a_board_without_the_mirror_agrees_to_none_however_keymux_asks() {
     });
     rig.steps(4);
     assert_eq!(crate::lock(&rig.seen).mirror_agreed, Vec::<bool>::new());
-    assert_eq!(crate::lock(&rig.status).agreed, wire::caps::KEYMUX);
+    // A board from before `HOST_KEYS` (bits 0-11): everything else keymux asks for
+    assert_eq!(
+        crate::lock(&rig.status).agreed,
+        wire::caps::KEYMUX & !wire::caps::HOST_KEYS
+    );
 }
 
 #[test]
@@ -1340,4 +1355,27 @@ fn the_boards_profile_switch_shows_and_hides_the_steno_layer_at_once() {
     crate::lock(&rig.inbox).push_back(event(wire::slot::TYPING));
     rig.steps(1);
     assert_eq!(crate::lock(&rig.seen).steno_shown, [true, false]);
+}
+
+#[test]
+fn a_focus_change_and_a_click_reach_a_board_that_runs_steno() {
+    // keymux's history forgets what is on screen when the focus moves and distrusts it after a
+    // click: the board's brain keeps its own and is told the same (`HOST_KEYS`)
+    let mut rig = rig("keymux-lykboard-host-keys", None, 5);
+    crate::lock(&rig.board).caps = 0xFFF | wire::caps::HOST_KEYS;
+    rig.until("backed off", |r| {
+        crate::lock(&r.status).agreed & wire::caps::HOST_KEYS != 0
+    });
+    crate::steno::journal::fence_all();
+    rig.until("fence passed on", |r| {
+        crate::lock(&r.board)
+            .host_keys
+            .contains(&wire::HOST_FENCE.to_string())
+    });
+    crate::steno::journal::distrust_all();
+    rig.until("distrust passed on", |r| {
+        crate::lock(&r.board)
+            .host_keys
+            .contains(&wire::HOST_DISTRUST.to_string())
+    });
 }

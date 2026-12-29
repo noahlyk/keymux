@@ -46,6 +46,8 @@ pub mod cmd {
     pub const STROKE: u8 = 0x8E;
     /// What a stroke the board's brain translated typed, unasked ([`super::Echo`]).
     pub const STROKE_ECHO: u8 = 0x8F;
+    /// What reached the PC besides the board, for its brain's record of the text ([`super::host_keys`]).
+    pub const HOST_KEYS: u8 = 0x90;
 }
 
 /// Status bytes of the board's answers.
@@ -102,13 +104,24 @@ pub mod caps {
     /// while keymux reads that interface (the session's `Hooks::mirror_ready`).
     pub const KEYS_MIRROR: u32 = 1 << 12;
 
+    /// keymux tells the board when its steno history forgets what is on screen (0x90).
+    ///
+    /// A focus change, a mouse click (`journal::fence_all`, `journal::distrust_all`): the board's
+    /// own history (on its brain) does the same.
+    pub const HOST_KEYS: u32 = 1 << 13;
+
     /// What keymux implements: it backs off the board's keyboard (steno on the board, the
     /// board's keymap), keeps its dictionary and settings in step, and types handed-off strokes.
-    pub const KEYMUX: u32 =
-        STENO_ON_BOARD | DICT_OVERLAY | BOARD_KEYMAP | STROKE_HANDOFF | SETTINGS_SYNC | STROKE_ECHO;
+    pub const KEYMUX: u32 = STENO_ON_BOARD
+        | DICT_OVERLAY
+        | BOARD_KEYMAP
+        | STROKE_HANDOFF
+        | SETTINGS_SYNC
+        | STROKE_ECHO
+        | HOST_KEYS;
 
     /// The names of the bits, bit 0 first.
-    pub const NAMES: [&str; 13] = [
+    pub const NAMES: [&str; 14] = [
         "cmd-keys",
         "profile-events",
         "unicode",
@@ -122,6 +135,7 @@ pub mod caps {
         "settings-sync",
         "stroke-echo",
         "keys-mirror",
+        "host-keys",
     ];
 
     /// The names of the bits set in `bits`, comma separated.
@@ -340,6 +354,25 @@ pub const fn brain_status() -> Report {
     r[0] = cmd::BRAIN_STATUS;
     r
 }
+
+/// `0x90 HostKeys`: `[1]` length `[2..]` UTF-8 in the board's `link::keys` language.
+///
+/// [`HOST_FENCE`]: what is on screen is not known any more, the focus moved; [`HOST_DISTRUST`]:
+/// it may not be what was typed, a mouse button went down. Answer `[0x90, status]`.
+#[must_use]
+pub fn host_keys(text: &str) -> Report {
+    let mut r = [0u8; REPORT_LEN];
+    r[0] = cmd::HOST_KEYS;
+    let n = text.len().min(REPORT_LEN - 2);
+    r[1] = n as u8;
+    r[2..2 + n].copy_from_slice(&text.as_bytes()[..n]);
+    r
+}
+
+/// The focus moved: the board forgets the text before the caret (`link::keys::FENCE`).
+pub const HOST_FENCE: char = '\u{c}';
+/// A mouse button went down: what is on screen may not be what was typed (`link::keys::DISTRUST`).
+pub const HOST_DISTRUST: char = '\u{e}';
 
 /// What keymux reads of the brain status: `[2]` flags (bit 0 fitted, 1 up, 3 updating) `[19..23]`
 /// dictionary version `[31..35]` the caps agreed with the host.
@@ -996,8 +1029,8 @@ mod tests {
         let r = hello.encode();
         assert_eq!(r[0], 0x80);
         assert_eq!(r[1], 3);
-        // Bits 3, 7, 8, 9, 10 and 11
-        assert_eq!(&r[2..6], &[0x88, 0x0F, 0, 0]);
+        // Bits 3, 7, 8, 9, 10, 11 and 13
+        assert_eq!(&r[2..6], &[0x88, 0x2F, 0, 0]);
         assert_eq!(r[18] as usize, "1.27.0+3.gabc".len());
         assert_eq!(&r[19..19 + 13], b"1.27.0+3.gabc");
         assert_eq!(r[41], 0);
@@ -1211,7 +1244,7 @@ mod tests {
     fn caps_are_named() {
         assert_eq!(
             caps::describe(caps::KEYMUX),
-            "steno-on-board, dict-overlay, board-keymap, stroke-handoff, settings-sync, stroke-echo"
+            "steno-on-board, dict-overlay, board-keymap, stroke-handoff, settings-sync, stroke-echo, host-keys"
         );
         assert_eq!(caps::describe(0), "none");
         assert_eq!(caps::describe(caps::KEYS_MIRROR), "keys-mirror");
