@@ -2018,3 +2018,7 @@ pub extern "C" fn groups(_ptr: i32, _len: i32) -> i64 {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "plugin_cost_tests.rs"]
+mod cost_tests;
