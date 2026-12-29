@@ -56,6 +56,9 @@ pub struct Timing {
     pub caps: Duration,
     /// The same while steno is not on the board
     pub caps_waiting: Duration,
+    /// The PC's levels go to the board again this often when none changed (the board drops a
+    /// level after 3 s)
+    pub levels: Duration,
 }
 
 impl Default for Timing {
@@ -69,6 +72,7 @@ impl Default for Timing {
             retry: Duration::from_secs(60),
             caps: Duration::from_secs(5),
             caps_waiting: Duration::from_secs(1),
+            levels: Duration::from_secs(1),
         }
     }
 }
@@ -129,6 +133,12 @@ pub trait Hooks: Send {
     /// The board agreed (`true`) or stopped agreeing (or the handshake was lost) to mirror its
     /// steno keys: the overlay shows them only while it is on.
     fn mirror_agreed(&mut self, _on: bool) {}
+    /// The PC's volume, microphone and display brightness for the board's knob meters, and a
+    /// number that changes with them (`levels::Watch`); `None`: keymux reads none. Asked every
+    /// round once the board agreed to `HOST_LEVELS`: keep it cheap.
+    fn host_levels(&mut self) -> Option<(wire::HostLevels, u64)> {
+        None
+    }
 }
 
 /// Where the steno dictionaries are, as the user's steno layer reads them.
@@ -307,6 +317,8 @@ pub struct Session<P: Port> {
     last_caps: Instant,
     /// `journal::context_marks` as last passed on to the board (`HOST_KEYS`)
     marks: (u64, u64),
+    /// The PC's levels last sent to the board: their generation, and when (`HOST_LEVELS`)
+    levels_sent: Option<(u64, Instant)>,
     /// The overlay was told the board is in its steno profile
     steno_shown: bool,
     last_beat: Instant,
@@ -368,6 +380,7 @@ impl<P: Port> Session<P> {
             last_hello: None,
             last_caps: now,
             marks: crate::steno::journal::context_marks(),
+            levels_sent: None,
             steno_shown: false,
             last_beat: now,
             beat_answered: now,
@@ -803,11 +816,14 @@ impl<P: Port> Session<P> {
         self.next_status = now + self.timing.status;
         // What happened before the board came up is no news to its brain, which starts fresh
         self.marks = crate::steno::journal::context_marks();
+        // A board that came back has no levels
+        self.levels_sent = None;
     }
 
     fn up(&mut self) -> Result<(), LinkError> {
         self.refresh_caps()?;
         self.forward_context()?;
+        self.forward_levels()?;
         self.advance_game()?;
         self.advance_settings()?;
         self.advance_push()?;
@@ -844,6 +860,29 @@ impl<P: Port> Session<P> {
             &wire::host_keys(&key.to_string()),
             Duration::from_millis(200),
         )?;
+        Ok(())
+    }
+
+    /// The PC's levels for the board's knob meters: when one changed, and every
+    /// [`Timing::levels`] (the board shows a level only for a while after it came, so a level
+    /// keymux stopped sending is never shown).
+    fn forward_levels(&mut self) -> Result<(), LinkError> {
+        if self.agreed & caps::HOST_LEVELS == 0 {
+            return Ok(());
+        }
+        let Some((levels, generation)) = self.hooks.host_levels() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let due = self.levels_sent.is_none_or(|(sent, at)| {
+            sent != generation || now.duration_since(at) >= self.timing.levels
+        });
+        if !due {
+            return Ok(());
+        }
+        self.levels_sent = Some((generation, now));
+        self.link
+            .exchange(&wire::host_levels(&levels), Duration::from_millis(200))?;
         Ok(())
     }
 

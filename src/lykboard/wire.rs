@@ -48,6 +48,9 @@ pub mod cmd {
     pub const STROKE_ECHO: u8 = 0x8F;
     /// What reached the PC besides the board, for its brain's record of the text ([`super::host_keys`]).
     pub const HOST_KEYS: u8 = 0x90;
+    /// The PC's volume, microphone and display brightness, for the board's knob meters
+    /// ([`super::host_levels`]).
+    pub const HOST_LEVELS: u8 = 0x91;
 }
 
 /// Status bytes of the board's answers.
@@ -110,6 +113,10 @@ pub mod caps {
     /// own history (on its brain) does the same.
     pub const HOST_KEYS: u32 = 1 << 13;
 
+    /// keymux sends the PC's levels for the board's knob meters (0x91): the board shows the
+    /// volume, microphone and display brightness knobs' meter from them, and no meter without.
+    pub const HOST_LEVELS: u32 = 1 << 14;
+
     /// What keymux implements: it backs off the board's keyboard (steno on the board, the
     /// board's keymap), keeps its dictionary and settings in step, and types handed-off strokes.
     pub const KEYMUX: u32 = STENO_ON_BOARD
@@ -118,10 +125,11 @@ pub mod caps {
         | STROKE_HANDOFF
         | SETTINGS_SYNC
         | STROKE_ECHO
-        | HOST_KEYS;
+        | HOST_KEYS
+        | HOST_LEVELS;
 
     /// The names of the bits, bit 0 first.
-    pub const NAMES: [&str; 14] = [
+    pub const NAMES: [&str; 15] = [
         "cmd-keys",
         "profile-events",
         "unicode",
@@ -136,6 +144,7 @@ pub mod caps {
         "stroke-echo",
         "keys-mirror",
         "host-keys",
+        "host-levels",
     ];
 
     /// The names of the bits set in `bits`, comma separated.
@@ -366,6 +375,32 @@ pub fn host_keys(text: &str) -> Report {
     let n = text.len().min(REPORT_LEN - 2);
     r[1] = n as u8;
     r[2..2 + n].copy_from_slice(&text.as_bytes()[..n]);
+    r
+}
+
+/// The PC's levels for the board's knob meters: volume, microphone, display brightness.
+///
+/// Each is permille (0-1000; a volume over 100 % is sent as it is, the board shows it full) and
+/// muted, `None` where the PC has none or keymux cannot read it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostLevels {
+    pub levels: [Option<(u16, bool)>; 3],
+}
+
+/// `0x91 HostLevels`: `[1]` known (bit 0 volume, 1 microphone, 2 display) `[2]` muted (same
+/// bits) `[3..5]` volume `[5..7]` microphone `[7..9]` display, permille, little endian. Answer
+/// `[0x91, status]`.
+#[must_use]
+pub fn host_levels(levels: &HostLevels) -> Report {
+    let mut r = [0u8; REPORT_LEN];
+    r[0] = cmd::HOST_LEVELS;
+    for (i, level) in levels.levels.iter().enumerate() {
+        if let Some((permille, muted)) = *level {
+            r[1] |= 1 << i;
+            r[2] |= u8::from(muted) << i;
+            r[3 + 2 * i..5 + 2 * i].copy_from_slice(&permille.to_le_bytes());
+        }
+    }
     r
 }
 
@@ -1029,8 +1064,8 @@ mod tests {
         let r = hello.encode();
         assert_eq!(r[0], 0x80);
         assert_eq!(r[1], 3);
-        // Bits 3, 7, 8, 9, 10, 11 and 13
-        assert_eq!(&r[2..6], &[0x88, 0x2F, 0, 0]);
+        // Bits 3, 7, 8, 9, 10, 11, 13 and 14
+        assert_eq!(&r[2..6], &[0x88, 0x6F, 0, 0]);
         assert_eq!(r[18] as usize, "1.27.0+3.gabc".len());
         assert_eq!(&r[19..19 + 13], b"1.27.0+3.gabc");
         assert_eq!(r[41], 0);
@@ -1241,10 +1276,23 @@ mod tests {
     }
 
     #[test]
+    fn host_levels_are_laid_out_as_the_board_reads_them() {
+        let r = host_levels(&HostLevels {
+            levels: [Some((790, true)), None, Some((1000, false))],
+        });
+        // the firmware's own test (hands/tests/host_levels.rs) has the same bytes
+        assert_eq!(
+            &r[..9],
+            &[cmd::HOST_LEVELS, 0b101, 0b001, 0x16, 0x03, 0, 0, 0xE8, 0x03]
+        );
+        assert!(r[9..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
     fn caps_are_named() {
         assert_eq!(
             caps::describe(caps::KEYMUX),
-            "steno-on-board, dict-overlay, board-keymap, stroke-handoff, settings-sync, stroke-echo, host-keys"
+            "steno-on-board, dict-overlay, board-keymap, stroke-handoff, settings-sync, stroke-echo, host-keys, host-levels"
         );
         assert_eq!(caps::describe(0), "none");
         assert_eq!(caps::describe(caps::KEYS_MIRROR), "keys-mirror");

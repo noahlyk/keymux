@@ -13,10 +13,13 @@
 //!   base and overlay), in the user's state folder.
 //! - [`tools`]: the board's host tools (`lykboard-calib`, `steno-dict-pack`), run as the user.
 //! - [`userdict`]: entries made on the board, written into `00-user.json`.
+//! - [`levels`]: the PC's volume, microphone and display brightness for the board's knob
+//!   meters.
 
 pub mod block;
 pub mod dictsync;
 pub mod find;
+pub mod levels;
 pub mod link;
 pub mod mirror;
 pub mod owner;

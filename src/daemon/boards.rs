@@ -160,8 +160,10 @@ impl Boards {
                 owner: user.clone(),
             };
             let tools_dir = tools_dir(&owner.config, &home);
+            let levels_user = user.clone();
             let jobs = ToolJobs::find(user, tools_dir.as_deref(), &board_node.serial);
             let hooks = DaemonHooks {
+                levels_user,
                 events: events.clone(),
                 usb_device: board_node.usb_device.clone(),
                 config: owner.config.clone(),
@@ -568,6 +570,8 @@ fn dict_source(
 
 /// What a session asks of the daemon.
 struct DaemonHooks {
+    /// Who the PC's volume and microphone are read as (PipeWire is the user's), for the knob meters
+    levels_user: board::tools::RunAs,
     events: Sender<BoardEvent>,
     usb_device: PathBuf,
     config: Config,
@@ -783,6 +787,11 @@ impl DaemonHooks {
 }
 
 impl Hooks for DaemonHooks {
+    fn host_levels(&mut self) -> Option<(wire::HostLevels, u64)> {
+        let r = board::levels::Watch::shared(&self.levels_user).current();
+        Some((r.levels, r.generation))
+    }
+
     fn mirror_ready(&mut self) -> bool {
         if self.mirror.as_ref().is_some_and(|m| m.thread.is_finished()) {
             // It failed (its log says why) or the node went: tried again later

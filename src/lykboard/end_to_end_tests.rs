@@ -60,6 +60,8 @@ struct Board {
     last_hello_caps: u32,
     /// What keymux passed on with `HostKeys`
     host_keys: Vec<String>,
+    /// The `HostLevels` reports keymux sent, as they came
+    host_levels: Vec<Report>,
 }
 
 fn u32_at(r: &[u8], at: usize) -> u32 {
@@ -110,6 +112,7 @@ impl Board {
                 out[2] = self.slot;
                 out[3] = u8::from(self.key_held);
             }
+            cmd::HOST_LEVELS => self.host_levels.push(*r),
             cmd::HOST_KEYS => {
                 let n = usize::from(r[1]);
                 self.host_keys
@@ -394,6 +397,8 @@ struct Seen {
     /// What `mirror_ready` answers
     mirror_ready: bool,
     mirror_agreed: Vec<bool>,
+    /// What `host_levels` answers
+    levels: Option<(wire::HostLevels, u64)>,
 }
 
 struct FakeHooks(Arc<Mutex<Seen>>);
@@ -425,6 +430,9 @@ impl Hooks for FakeHooks {
     }
     fn mirror_agreed(&mut self, on: bool) {
         crate::lock(&self.0).mirror_agreed.push(on);
+    }
+    fn host_levels(&mut self) -> Option<(wire::HostLevels, u64)> {
+        crate::lock(&self.0).levels
     }
 }
 
@@ -528,6 +536,7 @@ fn rig(name: &str, state: Option<&State>, push_polls: usize) -> Rig {
         retry: Duration::from_secs(60),
         caps: Duration::from_millis(100),
         caps_waiting: Duration::from_millis(40),
+        levels: Duration::from_millis(200),
     };
     let (chains, feed) = mpsc::channel();
     chains.send(chain(&dir)).unwrap();
@@ -623,7 +632,7 @@ fn connect_back_off_settings_full_push_live_edits_pull_lapse_and_reconnect() {
     // A board from before `HOST_KEYS` (bits 0-11): everything else keymux asks for
     assert_eq!(
         crate::lock(&rig.status).agreed,
-        wire::caps::KEYMUX & !wire::caps::HOST_KEYS
+        wire::caps::KEYMUX & !(wire::caps::HOST_KEYS | wire::caps::HOST_LEVELS)
     );
 
     // Settings: applied once, the pair kept
@@ -1318,7 +1327,7 @@ fn a_board_without_the_mirror_agrees_to_none_however_keymux_asks() {
     // A board from before `HOST_KEYS` (bits 0-11): everything else keymux asks for
     assert_eq!(
         crate::lock(&rig.status).agreed,
-        wire::caps::KEYMUX & !wire::caps::HOST_KEYS
+        wire::caps::KEYMUX & !(wire::caps::HOST_KEYS | wire::caps::HOST_LEVELS)
     );
 }
 
@@ -1401,4 +1410,55 @@ fn a_focus_change_and_a_click_reach_a_board_that_runs_steno() {
             .host_keys
             .contains(&wire::HOST_DISTRUST.to_string())
     });
+}
+
+#[test]
+fn the_pcs_levels_reach_a_board_that_shows_them_and_go_again_while_unchanged() {
+    // The board's volume and display knobs show the PC's level on their meter (`HOST_LEVELS`):
+    // keymux sends it when it changes and every `Timing::levels`, so the board (which drops a
+    // level after 3 s) never shows one keymux stopped sending
+    let mut rig = rig("keymux-lykboard-host-levels", None, 5);
+    let first = wire::HostLevels {
+        levels: [Some((790, false)), Some((1000, true)), None],
+    };
+    crate::lock(&rig.seen).levels = Some((first, 1));
+    crate::lock(&rig.board).caps = 0xFFF | wire::caps::HOST_LEVELS;
+    rig.until("agreed", |r| {
+        crate::lock(&r.status).agreed & wire::caps::HOST_LEVELS != 0
+    });
+    rig.until("levels sent", |r| {
+        !crate::lock(&r.board).host_levels.is_empty()
+    });
+    assert_eq!(
+        crate::lock(&rig.board).host_levels[0],
+        wire::host_levels(&first)
+    );
+    // a change goes at once
+    let louder = wire::HostLevels {
+        levels: [Some((850, false)), Some((1000, true)), None],
+    };
+    crate::lock(&rig.seen).levels = Some((louder, 2));
+    rig.steps(2);
+    assert_eq!(
+        crate::lock(&rig.board).host_levels.last(),
+        Some(&wire::host_levels(&louder))
+    );
+    // unchanged: again after a while, not every round
+    let sent = crate::lock(&rig.board).host_levels.len();
+    rig.steps(2);
+    assert_eq!(crate::lock(&rig.board).host_levels.len(), sent);
+    rig.until("sent again", |r| {
+        crate::lock(&r.board).host_levels.len() > sent
+    });
+}
+
+#[test]
+fn a_board_without_the_levels_gets_none() {
+    let mut rig = rig("keymux-lykboard-no-levels", None, 5);
+    crate::lock(&rig.seen).levels = Some((wire::HostLevels::default(), 1));
+    rig.until("backed off", |r| {
+        !crate::lock(&r.seen).backed_off.is_empty()
+    });
+    rig.steps(20);
+    assert_eq!(crate::lock(&rig.board).host_levels, Vec::<Report>::new());
 }
