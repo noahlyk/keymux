@@ -24,8 +24,35 @@ pub trait Sink {
 
 impl Sink for VirtualDevice {
     fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
-        Self::emit(self, events)
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: the device's own descriptor, open for as long as `self` is borrowed; the file
+        // is never dropped, so it is not closed here
+        let mut file =
+            std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(self.as_raw_fd()) });
+        write_with_syn(&mut *file, events)
     }
+}
+
+/// Events written at once without a heap buffer: a keystroke is four, a word a few dozen.
+const ON_STACK: usize = 64;
+
+/// `events` and a SYN_REPORT after them, in one write. evdev's own `emit` writes the two
+/// separately, two system calls for every key; uinput reads a write as the events in it, one
+/// at a time, so what the virtual keyboard sends is exactly the same. The SYN_REPORT is evdev's
+/// own (`InputEvent::new`, no time: the kernel stamps every event it is given).
+fn write_with_syn(out: &mut impl std::io::Write, events: &[InputEvent]) -> io::Result<()> {
+    let syn = InputEvent::new(EventType::SYNCHRONIZATION, SYN_CODE, SYN_REPORT);
+    let raw: smallvec::SmallVec<[libc::input_event; ON_STACK]> = events
+        .iter()
+        .chain(std::iter::once(&syn))
+        .map(|event| *event.as_ref())
+        .collect();
+    // SAFETY: `input_event` is the kernel's plain C struct (no padding on 64-bit Linux: a
+    // timeval and three integers), so its slice is readable as bytes
+    let bytes = unsafe {
+        std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), std::mem::size_of_val(&*raw))
+    };
+    out.write_all(bytes)
 }
 
 /// How text with a character the virtual keyboard has no key for is typed: the user's
@@ -658,5 +685,65 @@ pub const fn char_to_key(ch: char) -> (Option<Key>, bool) {
         '~' => (Some(Key::KEY_GRAVE), true),
 
         _ => (None, false),
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    /// Bytes as the kernel reads them.
+    fn bytes_of(events: &[libc::input_event]) -> Vec<u8> {
+        // SAFETY: plain C structs, read as bytes
+        unsafe {
+            std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events))
+        }
+        .to_vec()
+    }
+
+    /// What evdev's own `emit` wrote, in its two writes: the events, then its SYN_REPORT.
+    fn evdev_wrote(events: &[InputEvent]) -> Vec<u8> {
+        let mut all: Vec<libc::input_event> = events.iter().map(|e| *e.as_ref()).collect();
+        all.push(*InputEvent::new(EventType::SYNCHRONIZATION, 0, 0).as_ref());
+        bytes_of(&all)
+    }
+
+    /// A writer that counts its writes.
+    #[derive(Default)]
+    struct Counting {
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl std::io::Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn one_write_carries_what_evdevs_two_did() {
+        let key = |code, value| InputEvent::new(EventType::KEY, code, value);
+        let runs: [Vec<InputEvent>; 4] = [
+            Vec::new(),
+            vec![key(30, 1)],
+            vec![key(42, 1), key(30, 1), key(30, 0), key(42, 0)],
+            // Past what fits on the stack
+            (0..200)
+                .map(|i| key(30 + i % 20, i32::from(i % 2 == 0)))
+                .collect(),
+        ];
+        for events in runs {
+            let mut out = Counting::default();
+            write_with_syn(&mut out, &events).unwrap();
+            assert_eq!(out.writes, 1, "{} events", events.len());
+            assert_eq!(out.bytes, evdev_wrote(&events), "{} events", events.len());
+        }
     }
 }
