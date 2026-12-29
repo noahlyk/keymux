@@ -402,6 +402,7 @@ struct Seen {
     /// What `window_open` answers
     window_open: bool,
     mirror_agreed: Vec<bool>,
+    host_context: Vec<bool>,
     /// What `host_levels` answers
     levels: Option<(wire::HostLevels, u64)>,
 }
@@ -426,6 +427,9 @@ impl Hooks for FakeHooks {
     }
     fn steno_shown(&mut self, on: bool) {
         crate::lock(&self.0).steno_shown.push(on);
+    }
+    fn host_context(&mut self, fenced: bool) {
+        crate::lock(&self.0).host_context.push(fenced);
     }
     fn command(&mut self, text: &str) {
         crate::lock(&self.0).commands.push(text.into());
@@ -1440,6 +1444,12 @@ fn a_focus_change_and_a_click_reach_a_board_that_runs_steno() {
         crate::lock(&r.board)
             .host_keys
             .contains(&wire::HOST_DISTRUST.to_string())
+    });
+    // What follows the board's strokes hears it too, to do as the board does (other tests
+    // may move the focus as well: the marks are the process's)
+    rig.until("shadow told", |r| {
+        let told = &crate::lock(&r.seen).host_context;
+        told.contains(&true) && told.contains(&false)
     });
 }
 

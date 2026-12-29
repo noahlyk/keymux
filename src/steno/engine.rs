@@ -1758,6 +1758,16 @@ impl StenoEngine {
         }
     }
 
+    /// Whether `text` is just `stroke`'s keys, in this layer's or in Plover's: what is typed for
+    /// a stroke nothing reads.
+    #[must_use]
+    pub fn is_raw_stroke(&self, stroke: u32, text: &str) -> bool {
+        stroke != 0
+            && [&self.layout, &Layout::plover()]
+                .iter()
+                .any(|layout| layout.render_raw_stroke(stroke) == text.trim())
+    }
+
     /// A stroke a lykboard's brain translated, on the overlay: its keys and what it typed there
     /// (`combo`: a key combination instead of text). Display only; `stroke` 0 is a line with no
     /// stroke of its own.
@@ -1773,12 +1783,7 @@ impl StenoEngine {
         }
         // The brain types a stroke nothing reads as the stroke itself, in this layer's keys or
         // in Plover's
-        let unmatched = !combo
-            && stroke != 0
-            && backspaces == 0
-            && [&self.layout, &Layout::plover()]
-                .iter()
-                .any(|layout| layout.render_raw_stroke(stroke) == text.trim());
+        let unmatched = !combo && backspaces == 0 && self.is_raw_stroke(stroke, text);
         let description = if combo {
             text.replace(' ', "")
         } else {

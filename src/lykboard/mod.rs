@@ -19,6 +19,7 @@
 
 pub mod block;
 pub mod dictsync;
+pub mod divergence;
 pub mod find;
 pub mod grab;
 pub mod levels;

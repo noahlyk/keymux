@@ -9,6 +9,7 @@
 use crate::config::Config;
 use crate::event_processor::control;
 use crate::event_processor::machine::StrokeTyper;
+use crate::lykboard::divergence::{classify, Divergence, Typed};
 use crate::lykboard::find::BoardNode;
 use crate::lykboard::session::{Control, DictSource, Hooks, Inputs, Play, Session, Setup, Status};
 use crate::lykboard::state::{self, State};
@@ -181,6 +182,7 @@ impl Boards {
                 shadow: None,
                 previewing: false,
                 grab: None,
+                host_event: false,
                 status: Arc::clone(&status),
             };
             let session = Session::new(
@@ -493,6 +495,14 @@ pub fn render(status: &Status) -> String {
             status.preview_disagreed, status.preview_checked
         ));
     }
+    if !status.preview_why.is_empty() {
+        let why: Vec<String> = status
+            .preview_why
+            .iter()
+            .map(|(why, count)| format!("{} {count}", why.name()))
+            .collect();
+        out.push_str(&format!("  why: {}\n", why.join(", ")));
+    }
     if status.strokes_handed_off > 0 {
         out.push_str(&format!(
             "  strokes typed by keymux while the board could not: {}\n",
@@ -602,6 +612,9 @@ struct DaemonHooks {
     previewing: bool,
     /// The board's keyboard while a window is open, and the modifiers it holds
     grab: Option<(board::grab::Grab, crate::steno::lookup::LookupInput)>,
+    /// Since the board's last stroke the PC did something its history or the shadow's does not
+    /// follow: a focus change, a click, the board out of steno (typing by hand)
+    host_event: bool,
     /// What `keymux board` shows
     status: Arc<Mutex<Status>>,
 }
@@ -726,10 +739,11 @@ impl DaemonHooks {
 
 /// Whether keymux, striking a board's stroke itself (`ours`), would have typed what the board
 /// did (`echo`): `None` when the two cannot be compared (a key combination, a command, nothing).
+/// Where not, the backspaces and text keymux would have typed.
 fn same_as_board(
     ours: Option<crate::steno::translate::StenoOutput>,
     echo: &wire::Echo,
-) -> Option<bool> {
+) -> Option<Result<(), (usize, String)>> {
     use crate::steno::translate::StenoOutput;
     if echo.combo {
         return None;
@@ -739,7 +753,54 @@ fn same_as_board(
         StenoOutput::Retype { backspaces, text } => (backspaces, text),
         StenoOutput::Ops(_) => return None,
     };
-    Some(backspaces == usize::from(echo.backspaces) && text == echo.text)
+    let same = backspaces == usize::from(echo.backspaces) && text == echo.text;
+    Some(if same {
+        Ok(())
+    } else {
+        Err((backspaces, text))
+    })
+}
+
+/// The board's stroke `echo` struck on `shadow`, and why the two differ if they do.
+/// `host_event`: see [`DaemonHooks::host_event`]. `is_raw`: whether a text is just the stroke's
+/// keys.
+fn follow_on(
+    shadow: &mut crate::steno::translate::Translator,
+    echo: &wire::Echo,
+    host_event: bool,
+    is_raw: impl Fn(&str) -> bool,
+) -> Option<Result<(), Divergence>> {
+    // The history as it was before the stroke, to tell what it had to do with a difference
+    let before = shadow.clone();
+    let followed = same_as_board(shadow.stroke(echo.bits), echo)?;
+    Some(followed.map_err(|(backspaces, text)| {
+        let history =
+            host_event || same_as_board(before.fresh().stroke(echo.bits), echo) == Some(Ok(()));
+        let ours = Typed {
+            backspaces,
+            text: &text,
+            raw: is_raw(&text),
+        };
+        let board = Typed {
+            backspaces: usize::from(echo.backspaces),
+            text: &echo.text,
+            raw: is_raw(&echo.text),
+        };
+        classify(ours, board, history)
+    }))
+}
+
+/// A shadow made anew (the dictionaries reloaded) goes on from what the one before it had
+/// followed: the board's history did not start over.
+fn carry_history(
+    old: &crate::steno::translate::Translator,
+    new: &mut crate::steno::translate::Translator,
+) {
+    use crate::steno::journal;
+    let options = new.options();
+    let history = std::mem::take(&mut *journal::lock(&old.history()));
+    *journal::lock(&new.history()) = history;
+    new.set_options(options);
 }
 
 impl DaemonHooks {
@@ -749,7 +810,7 @@ impl DaemonHooks {
         let made = self
             .typer()
             .and_then(|typer| typer.machine().board_preview());
-        let Some((shadow, notation)) = made else {
+        let Some((mut shadow, notation)) = made else {
             self.stop_preview();
             return;
         };
@@ -758,6 +819,9 @@ impl DaemonHooks {
         else {
             return;
         };
+        if let Some(old) = &self.shadow {
+            carry_history(old, &mut shadow);
+        }
         previewer.set_base(&shadow, &notation);
         self.shadow = Some(shadow);
         *crate::lock(&self.previews) = Some(previewer);
@@ -779,11 +843,16 @@ impl DaemonHooks {
         if echo.bits == 0 {
             return;
         }
-        if let Some(same) = same_as_board(shadow.stroke(echo.bits), echo) {
+        let host_event = std::mem::take(&mut self.host_event);
+        let machine = self.typer.as_mut().map(|typer| &*typer.machine());
+        let is_raw =
+            |text: &str| machine.is_some_and(|machine| machine.is_raw_stroke(echo.bits, text));
+        if let Some(followed) = follow_on(shadow, echo, host_event, is_raw) {
             let mut status = crate::lock(&self.status);
             status.preview_checked += 1;
-            if !same {
+            if let Err(why) = followed {
                 status.preview_disagreed += 1;
+                *status.preview_why.entry(why).or_default() += 1;
             }
         }
     }
@@ -829,6 +898,17 @@ impl Drop for DaemonHooks {
 }
 
 impl Hooks for DaemonHooks {
+    fn host_context(&mut self, fenced: bool) {
+        self.host_event = true;
+        if let Some(shadow) = &mut self.shadow {
+            if fenced {
+                shadow.start_fresh();
+            } else {
+                crate::steno::journal::lock(&shadow.history()).distrust();
+            }
+        }
+    }
+
     fn host_levels(&mut self) -> Option<(wire::HostLevels, u64)> {
         let r = board::levels::Watch::shared(&self.levels_user).current();
         Some((r.levels, r.generation))
@@ -922,6 +1002,8 @@ impl Hooks for DaemonHooks {
     }
 
     fn steno_shown(&mut self, on: bool) {
+        // Out of steno the board types by hand, which its brain records and the shadow cannot
+        self.host_event |= !on;
         if let Some(typer) = self.typer() {
             typer.machine().show_layer(on);
             // Leaving steno closes a window, as leaving keymux's steno layer does: it must not
@@ -1133,18 +1215,121 @@ mod tests {
             ..wire::Echo::default()
         };
         let typed = |text: &str| Some(StenoOutput::Type(text.into()));
-        assert_eq!(same_as_board(typed(" cat"), &echo(0, " cat")), Some(true));
-        assert_eq!(same_as_board(typed(" cat"), &echo(0, " kat")), Some(false));
+        let same = |ours, echo| same_as_board(ours, &echo).map(|r| r.is_ok());
+        assert_eq!(same(typed(" cat"), echo(0, " cat")), Some(true));
+        assert_eq!(same(typed(" cat"), echo(0, " kat")), Some(false));
         let undo = Some(StenoOutput::Retype {
             backspaces: 4,
             text: String::new(),
         });
-        assert_eq!(same_as_board(undo, &echo(4, "")), Some(true));
-        assert_eq!(same_as_board(None, &echo(0, " cat")), None);
+        assert_eq!(same(undo, echo(4, "")), Some(true));
+        assert_eq!(same(None, echo(0, " cat")), None);
         let combo = wire::Echo {
             combo: true,
             ..echo(0, "ctrl+c")
         };
-        assert_eq!(same_as_board(typed("x"), &combo), None);
+        assert_eq!(same(typed("x"), combo), None);
+    }
+
+    const WORDS: &str = r#"{"KAT": "cat", "-S": "{^s}"}"#;
+
+    fn translator() -> crate::steno::translate::Translator {
+        let mut dict = crate::steno::dict::Dictionary::default();
+        dict.merge_json(WORDS, &crate::steno::layout::Layout::plover())
+            .unwrap();
+        crate::steno::translate::Translator::new(dict)
+    }
+
+    fn bits(stroke: &str) -> u32 {
+        crate::steno::layout::Layout::plover()
+            .parse_stroke(stroke)
+            .unwrap()
+    }
+
+    fn board_typed(stroke: &str, backspaces: u16, text: &str) -> wire::Echo {
+        wire::Echo {
+            bits: bits(stroke),
+            backspaces,
+            text: text.into(),
+            ..wire::Echo::default()
+        }
+    }
+
+    fn hooks() -> DaemonHooks {
+        DaemonHooks {
+            levels_user: RunAs::owner_of(Path::new("/")),
+            events: crossbeam_channel::unbounded().0,
+            usb_device: PathBuf::new(),
+            config: ron::from_str("()").unwrap(),
+            config_path: PathBuf::new(),
+            uid: 0,
+            typer: None,
+            typer_failed: true,
+            echo: wire::Echo::default(),
+            answered: false,
+            mirror: None,
+            steno_retry: None,
+            mirror_off: false,
+            live: Arc::default(),
+            previews: Arc::default(),
+            shadow: Some(translator()),
+            previewing: false,
+            grab: None,
+            host_event: false,
+            status: Arc::default(),
+        }
+    }
+
+    fn why(hooks: &DaemonHooks) -> Vec<(Divergence, u64)> {
+        let status = crate::lock(&hooks.status);
+        status.preview_why.iter().map(|(k, v)| (*k, *v)).collect()
+    }
+
+    #[test]
+    fn a_disagreement_is_counted_by_cause() {
+        let mut hooks = hooks();
+        hooks.follow_board(&board_typed("KAT", 0, "cat"));
+        hooks.follow_board(&board_typed("KAT", 0, " Cat"));
+        assert_eq!(why(&hooks), [(Divergence::Case, 1)]);
+        // The board forgot what was before, keymux did not hear of it: nothing typed yet, a
+        // shadow agrees
+        hooks.follow_board(&board_typed("KAT", 0, "cat"));
+        assert_eq!(
+            why(&hooks),
+            [(Divergence::History, 1), (Divergence::Case, 1)]
+        );
+        let status = crate::lock(&hooks.status).clone();
+        assert_eq!(status.preview_disagreed, 2);
+        assert!(render(&status).contains("  why: history 1, case 1\n"));
+    }
+
+    #[test]
+    fn what_the_board_was_told_of_the_pc_is_done_on_the_shadow() {
+        let mut hooks = hooks();
+        hooks.follow_board(&board_typed("KAT", 0, "cat"));
+        // The focus moved: the board's next word starts afresh, and so does the shadow's
+        hooks.host_context(true);
+        hooks.follow_board(&board_typed("KAT", 0, "cat"));
+        assert_eq!(why(&hooks), []);
+        // What differs right after the PC did something goes with that, once
+        hooks.host_context(false);
+        hooks.follow_board(&board_typed("KAT", 0, " dog"));
+        hooks.follow_board(&board_typed("KAT", 0, " dog"));
+        assert_eq!(
+            why(&hooks),
+            [(Divergence::History, 1), (Divergence::Other, 1)]
+        );
+    }
+
+    #[test]
+    fn a_shadow_made_anew_goes_on_from_the_old_ones_history() {
+        let mut old = translator();
+        old.stroke(bits("KAT"));
+        let mut new = translator();
+        carry_history(&old, &mut new);
+        assert_eq!(
+            same_as_board(new.stroke(bits("KAT")), &board_typed("KAT", 0, " cat")),
+            Some(Ok(()))
+        );
     }
 }

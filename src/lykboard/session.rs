@@ -19,6 +19,7 @@
 
 use super::block;
 use super::dictsync::{self, Want};
+use super::divergence::Divergence;
 use super::link::{Link, LinkError, Port};
 use super::state::{
     self, Base, BoardState, DictState, OverlayEntry, SettingsPair, Snapshot, State,
@@ -112,6 +113,10 @@ pub trait Hooks: Send {
     fn backed_off(&mut self, serial: &str);
     /// The device did not answer a hello: the daemon may grab it as any keyboard.
     fn not_a_board(&mut self);
+    /// The board was just told that the text before the caret is gone (`fenced`, a focus
+    /// change) or may not be what was typed (a mouse click): what follows its strokes does the
+    /// same.
+    fn host_context(&mut self, _fenced: bool) {}
     /// A stroke the board handed over during a full push: translate and type it.
     fn stroke(&mut self, stroke: wire::Stroke);
     /// Time passed: a typer's timed work (a plugin's late reading).
@@ -220,6 +225,9 @@ pub struct Status {
     pub preview_checked: u64,
     #[serde(default)]
     pub preview_disagreed: u64,
+    /// The disagreements by cause
+    #[serde(default)]
+    pub preview_why: BTreeMap<Divergence, u64>,
     /// What the game mode did to the board's profile, for `keymux board`
     #[serde(default)]
     pub game: String,
@@ -870,6 +878,7 @@ impl<P: Port> Session<P> {
             &wire::host_keys(&key.to_string()),
             Duration::from_millis(200),
         )?;
+        self.hooks.host_context(fenced);
         Ok(())
     }
 

@@ -171,6 +171,12 @@ impl Machine {
             .show_board_stroke(echo.bits, echo.backspaces, &echo.text, echo.combo);
     }
 
+    /// Whether `text` is just the keys of `bits` (see [`StenoEngine::is_raw_stroke`]).
+    #[must_use]
+    pub fn is_raw_stroke(&self, bits: u32, text: &str) -> bool {
+        self.engine.is_raw_stroke(bits, text)
+    }
+
     /// What the board's chords are previewed on (see [`StenoEngine::board_preview`]).
     #[must_use]
     pub fn board_preview(
