@@ -190,10 +190,15 @@ pub struct OverlaySnapshot {
 }
 
 impl OverlaySnapshot {
-    /// Bring every line's `gone` up to date with the screen, after a line changed it.
+    /// Bring every line's `gone` up to date with the screen, after a line changed it: the
+    /// lines from the oldest one the screen changed on, not the whole tape (400 lines) again.
     fn refresh_gone(&mut self) {
-        let mut lines = self.screen.every_gone().peekable();
-        for entry in &mut self.tape {
+        let Some(from) = Arc::make_mut(&mut self.screen).take_touched() else {
+            return;
+        };
+        let mut lines = self.screen.gone_from(from).peekable();
+        let start = self.tape.partition_point(|entry| entry.seq < from);
+        for entry in self.tape.range_mut(start..) {
             while lines.next_if(|(id, _)| *id < entry.seq).is_some() {}
             if let Some((_, gone)) = lines.next_if(|(id, _)| *id == entry.seq) {
                 if entry.gone != gone {

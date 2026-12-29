@@ -233,22 +233,50 @@ struct Line {
     once: Option<usize>,
 }
 
+/// The oldest line whose characters may have changed since [`Screen::take_touched`] last
+/// said. Bookkeeping, not content: it is left out when two screens are compared.
+#[derive(Debug, Clone, Copy, Default)]
+struct Touched(Option<u64>);
+
+impl PartialEq for Touched {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Touched {}
+
+impl Touched {
+    fn mark(&mut self, id: u64) {
+        self.0 = Some(self.0.map_or(id, |oldest| oldest.min(id)));
+    }
+}
+
 /// The tape's lines, replayed: which characters each one typed are still on screen.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Screen {
     lines: VecDeque<Line>,
     /// Nothing before this (a line's id, and how many of its characters) can be taken back
     floor: Option<(u64, usize)>,
+    touched: Touched,
 }
 
 impl Screen {
     /// Start line `id`, newer than every line so far. What [`Self::apply`] does lands on it.
     pub fn line(&mut self, id: u64) {
+        self.touched.mark(id);
         self.lines.push_back(Line {
             id,
             alive: Vec::new(),
             once: None,
         });
+    }
+
+    /// The oldest line whose characters may have changed since the last time this was asked
+    /// (by a line started, text typed, a backspace), if any did: the lines older than it are
+    /// as they were.
+    pub const fn take_touched(&mut self) -> Option<u64> {
+        self.touched.0.take()
     }
 
     /// What the newest line's description did, once more (a held stroke applies each time it
@@ -257,6 +285,7 @@ impl Screen {
     pub fn apply(&mut self, pieces: &[Piece]) {
         if let Some(line) = self.lines.back_mut() {
             line.once.get_or_insert_with(|| typed_len(pieces));
+            self.touched.mark(line.id);
         }
         for piece in pieces {
             match piece {
@@ -303,6 +332,7 @@ impl Screen {
                 _ => 0,
             };
             let lowest = lowest.min(line.alive.len());
+            self.touched.mark(line.id);
             for alive in line.alive[lowest..].iter_mut().rev() {
                 if count == 0 {
                     return;
@@ -352,9 +382,10 @@ impl Screen {
             .map_or_else(Vec::new, Line::gone)
     }
 
-    /// [`Self::gone`] for every line, oldest first, with its id.
-    pub fn every_gone(&self) -> impl Iterator<Item = (u64, Vec<[u32; 2]>)> + '_ {
-        self.lines.iter().map(|line| (line.id, line.gone()))
+    /// [`Self::gone`] for every line from line `from` on, oldest first, with its id.
+    pub fn gone_from(&self, from: u64) -> impl Iterator<Item = (u64, Vec<[u32; 2]>)> + '_ {
+        let start = self.lines.partition_point(|line| line.id < from);
+        self.lines.range(start..).map(|line| (line.id, line.gone()))
     }
 }
 
