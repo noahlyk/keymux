@@ -255,6 +255,34 @@ fn compiled(source: &Path, cache_dir: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// `wasm` compiled to machine code by wasmtime. Compiling lyk's solver takes about 300 ms and
+/// 40 MB, and every steno engine (a keyboard's, a board's) loads its folder on its own at
+/// startup: a module compiled in the last minute is shared, by the file's path, which names its
+/// content. The instances made from it are each engine's own, as before.
+fn module_of(wasm: &Path) -> Result<Module> {
+    /// How long a compiled module is kept for another engine's load to share
+    const SHARED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+    static ENGINE: std::sync::OnceLock<Engine> = std::sync::OnceLock::new();
+    static MODULES: Mutex<Vec<(PathBuf, Module, std::time::Instant)>> = Mutex::new(Vec::new());
+    let engine = ENGINE.get_or_init(Engine::default);
+    // Held while compiling: an engine loading the same plugin at the same moment waits for this
+    // compile instead of doing it again
+    let mut modules = lock(&MODULES);
+    modules.retain(|(_, _, at)| at.elapsed() < SHARED_FOR);
+    if let Some((_, module, _)) = modules.iter().find(|(path, ..)| path == wasm) {
+        return Ok(module.clone());
+    }
+    let module =
+        Module::from_file(engine, wasm).map_err(|e| anyhow::anyhow!("{}: {e}", wasm.display()))?;
+    modules.push((
+        wasm.to_path_buf(),
+        module.clone(),
+        std::time::Instant::now(),
+    ));
+    drop(modules);
+    Ok(module)
+}
+
 /// A word-reading plugin's `alloc(len) -> ptr` and `fallback(ptr, len) -> packed`.
 type Reads = (TypedFunc<i32, i32>, TypedFunc<(i32, i32), i64>);
 
@@ -343,10 +371,7 @@ impl fmt::Debug for Plugin {
 
 impl Plugin {
     fn load(name: String, wasm: &Path) -> Result<Self> {
-        let engine = Engine::default();
-        let module = Module::from_file(&engine, wasm)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", wasm.display()))?;
-        Self::instantiate(name, module)
+        Self::instantiate(name, module_of(wasm)?)
     }
 
     /// A fresh instance of `module`, with its own memory and state.
