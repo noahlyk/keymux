@@ -9,6 +9,7 @@
 //! - [`wire`]: the messages, byte for byte.
 //! - [`link`]: requests and answers on the hidraw node.
 //! - [`find`]: the boards in sysfs, and which USB device an event node is.
+//! - [`grab`]: the board's keyboard, grabbed while a lookup or add window is open.
 //! - [`state`]: what keymux remembers per board (back-off, the last apply, the dictionary
 //!   base and overlay), in the user's state folder.
 //! - [`tools`]: the board's host tools (`lykboard-calib`, `steno-dict-pack`), run as the user.
@@ -19,6 +20,7 @@
 pub mod block;
 pub mod dictsync;
 pub mod find;
+pub mod grab;
 pub mod levels;
 pub mod link;
 pub mod mirror;

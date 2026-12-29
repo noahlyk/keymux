@@ -133,6 +133,11 @@ pub trait Hooks: Send {
     /// The board agreed (`true`) or stopped agreeing (or the handshake was lost) to mirror its
     /// steno keys: the overlay shows them only while it is on.
     fn mirror_agreed(&mut self, _on: bool) {}
+    /// A lookup or add window keymux opened is up: the board hands it its strokes. Asked every
+    /// round once the board agreed to `STROKE_CAPTURE`: keep it cheap.
+    fn window_open(&mut self) -> bool {
+        false
+    }
     /// The PC's volume, microphone and display brightness for the board's knob meters, and a
     /// number that changes with them (`levels::Watch`); `None`: keymux reads none. Asked every
     /// round once the board agreed to `HOST_LEVELS`: keep it cheap.
@@ -321,6 +326,8 @@ pub struct Session<P: Port> {
     levels_sent: Option<(u64, Instant)>,
     /// The overlay was told the board is in its steno profile
     steno_shown: bool,
+    /// Whether the board was last told to hand its strokes over (`None`: not yet this connection)
+    capture: Option<bool>,
     last_beat: Instant,
     beat_answered: Instant,
     settings_text: Option<Result<String, String>>,
@@ -382,6 +389,7 @@ impl<P: Port> Session<P> {
             marks: crate::steno::journal::context_marks(),
             levels_sent: None,
             steno_shown: false,
+            capture: None,
             last_beat: now,
             beat_answered: now,
             settings_text: None,
@@ -816,14 +824,16 @@ impl<P: Port> Session<P> {
         self.next_status = now + self.timing.status;
         // What happened before the board came up is no news to its brain, which starts fresh
         self.marks = crate::steno::journal::context_marks();
-        // A board that came back has no levels
+        // A board that came back has no levels, and hands no strokes over
         self.levels_sent = None;
+        self.capture = None;
     }
 
     fn up(&mut self) -> Result<(), LinkError> {
         self.refresh_caps()?;
         self.forward_context()?;
         self.forward_levels()?;
+        self.forward_capture()?;
         self.advance_game()?;
         self.advance_settings()?;
         self.advance_push()?;
@@ -883,6 +893,26 @@ impl<P: Port> Session<P> {
         self.levels_sent = Some((generation, now));
         self.link
             .exchange(&wire::host_levels(&levels), Duration::from_millis(200))?;
+        Ok(())
+    }
+
+    /// Tell the board to hand its strokes over while a window of keymux's is open, and to stop
+    /// when it closed. A refusal (the board is busy) is tried again next round.
+    fn forward_capture(&mut self) -> Result<(), LinkError> {
+        if self.agreed & caps::STROKE_CAPTURE == 0 {
+            self.capture = None;
+            return Ok(());
+        }
+        let want = self.hooks.window_open();
+        if self.capture == Some(want) {
+            return Ok(());
+        }
+        let answer = self
+            .link
+            .exchange(&wire::capture(want), Duration::from_millis(200))?;
+        if answer[1] == wire::status::OK {
+            self.capture = Some(want);
+        }
         Ok(())
     }
 

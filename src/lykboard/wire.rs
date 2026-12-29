@@ -51,6 +51,8 @@ pub mod cmd {
     /// The PC's volume, microphone and display brightness, for the board's knob meters
     /// ([`super::host_levels`]).
     pub const HOST_LEVELS: u8 = 0x91;
+    /// Strokes to keymux (`0x8E`) while one of its windows is open ([`super::capture`]).
+    pub const CAPTURE: u8 = 0x92;
 }
 
 /// Status bytes of the board's answers.
@@ -117,6 +119,10 @@ pub mod caps {
     /// volume, microphone and display brightness knobs' meter from them, and no meter without.
     pub const HOST_LEVELS: u32 = 1 << 14;
 
+    /// keymux takes the board's strokes while its lookup or add window is open (0x92): the board
+    /// types nothing for them.
+    pub const STROKE_CAPTURE: u32 = 1 << 15;
+
     /// What keymux implements: it backs off the board's keyboard (steno on the board, the
     /// board's keymap), keeps its dictionary and settings in step, and types handed-off strokes.
     pub const KEYMUX: u32 = STENO_ON_BOARD
@@ -126,10 +132,11 @@ pub mod caps {
         | SETTINGS_SYNC
         | STROKE_ECHO
         | HOST_KEYS
-        | HOST_LEVELS;
+        | HOST_LEVELS
+        | STROKE_CAPTURE;
 
     /// The names of the bits, bit 0 first.
-    pub const NAMES: [&str; 15] = [
+    pub const NAMES: [&str; 16] = [
         "cmd-keys",
         "profile-events",
         "unicode",
@@ -145,6 +152,7 @@ pub mod caps {
         "keys-mirror",
         "host-keys",
         "host-levels",
+        "stroke-capture",
     ];
 
     /// The names of the bits set in `bits`, comma separated.
@@ -354,6 +362,15 @@ impl Heartbeat {
             flags: r[3],
         })
     }
+}
+
+/// `[0] 0x92 [1] 1` hand every stroke to keymux (`0x8E`), `0` stop. Answer `[0x92, status]`.
+#[must_use]
+pub fn capture(on: bool) -> Report {
+    let mut r = [0u8; REPORT_LEN];
+    r[0] = cmd::CAPTURE;
+    r[1] = u8::from(on);
+    r
 }
 
 /// The brain status request.
@@ -1064,8 +1081,8 @@ mod tests {
         let r = hello.encode();
         assert_eq!(r[0], 0x80);
         assert_eq!(r[1], 3);
-        // Bits 3, 7, 8, 9, 10, 11, 13 and 14
-        assert_eq!(&r[2..6], &[0x88, 0x6F, 0, 0]);
+        // Bits 3, 7, 8, 9, 10, 11, 13, 14 and 15
+        assert_eq!(&r[2..6], &[0x88, 0xEF, 0, 0]);
         assert_eq!(r[18] as usize, "1.27.0+3.gabc".len());
         assert_eq!(&r[19..19 + 13], b"1.27.0+3.gabc");
         assert_eq!(r[41], 0);
@@ -1292,7 +1309,7 @@ mod tests {
     fn caps_are_named() {
         assert_eq!(
             caps::describe(caps::KEYMUX),
-            "steno-on-board, dict-overlay, board-keymap, stroke-handoff, settings-sync, stroke-echo, host-keys, host-levels"
+            "steno-on-board, dict-overlay, board-keymap, stroke-handoff, settings-sync, stroke-echo, host-keys, host-levels, stroke-capture"
         );
         assert_eq!(caps::describe(0), "none");
         assert_eq!(caps::describe(caps::KEYS_MIRROR), "keys-mirror");

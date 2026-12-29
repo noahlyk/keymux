@@ -62,6 +62,8 @@ struct Board {
     host_keys: Vec<String>,
     /// The `HostLevels` reports keymux sent, as they came
     host_levels: Vec<Report>,
+    /// The `Capture` states keymux asked for
+    captures: Vec<u8>,
 }
 
 fn u32_at(r: &[u8], at: usize) -> u32 {
@@ -113,6 +115,7 @@ impl Board {
                 out[3] = u8::from(self.key_held);
             }
             cmd::HOST_LEVELS => self.host_levels.push(*r),
+            cmd::CAPTURE => self.captures.push(r[1]),
             cmd::HOST_KEYS => {
                 let n = usize::from(r[1]);
                 self.host_keys
@@ -396,6 +399,8 @@ struct Seen {
     commands: Vec<String>,
     /// What `mirror_ready` answers
     mirror_ready: bool,
+    /// What `window_open` answers
+    window_open: bool,
     mirror_agreed: Vec<bool>,
     /// What `host_levels` answers
     levels: Option<(wire::HostLevels, u64)>,
@@ -427,6 +432,9 @@ impl Hooks for FakeHooks {
     }
     fn mirror_ready(&mut self) -> bool {
         crate::lock(&self.0).mirror_ready
+    }
+    fn window_open(&mut self) -> bool {
+        crate::lock(&self.0).window_open
     }
     fn mirror_agreed(&mut self, on: bool) {
         crate::lock(&self.0).mirror_agreed.push(on);
@@ -632,7 +640,8 @@ fn connect_back_off_settings_full_push_live_edits_pull_lapse_and_reconnect() {
     // A board from before `HOST_KEYS` (bits 0-11): everything else keymux asks for
     assert_eq!(
         crate::lock(&rig.status).agreed,
-        wire::caps::KEYMUX & !(wire::caps::HOST_KEYS | wire::caps::HOST_LEVELS)
+        wire::caps::KEYMUX
+            & !(wire::caps::HOST_KEYS | wire::caps::HOST_LEVELS | wire::caps::STROKE_CAPTURE)
     );
 
     // Settings: applied once, the pair kept
@@ -1348,7 +1357,8 @@ fn a_board_without_the_mirror_agrees_to_none_however_keymux_asks() {
     // A board from before `HOST_KEYS` (bits 0-11): everything else keymux asks for
     assert_eq!(
         crate::lock(&rig.status).agreed,
-        wire::caps::KEYMUX & !(wire::caps::HOST_KEYS | wire::caps::HOST_LEVELS)
+        wire::caps::KEYMUX
+            & !(wire::caps::HOST_KEYS | wire::caps::HOST_LEVELS | wire::caps::STROKE_CAPTURE)
     );
 }
 
@@ -1482,4 +1492,25 @@ fn a_board_without_the_levels_gets_none() {
     });
     rig.steps(20);
     assert_eq!(crate::lock(&rig.board).host_levels, Vec::<Report>::new());
+}
+
+#[test]
+fn an_open_window_takes_the_boards_strokes_and_gives_them_back_when_it_closes() {
+    let mut rig = rig("keymux-lykboard-capture", None, 5);
+    crate::lock(&rig.board).caps = 0xFFF | wire::caps::STENO_ON_BOARD | wire::caps::STROKE_CAPTURE;
+    rig.until("agreed", |r| {
+        crate::lock(&r.status).agreed & wire::caps::STROKE_CAPTURE != 0
+    });
+    rig.steps(2);
+    assert_eq!(
+        crate::lock(&rig.board).captures,
+        [0],
+        "told once on connect"
+    );
+    crate::lock(&rig.seen).window_open = true;
+    rig.steps(3);
+    assert_eq!(crate::lock(&rig.board).captures, [0, 1]);
+    crate::lock(&rig.seen).window_open = false;
+    rig.steps(3);
+    assert_eq!(crate::lock(&rig.board).captures, [0, 1, 0]);
 }

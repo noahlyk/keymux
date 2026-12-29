@@ -1407,3 +1407,72 @@ fn a_layer_that_remaps_escape_keeps_its_own_escape() {
         ProcessResult::TypeString("and".into())
     );
 }
+
+/// What the application shows after `result`.
+fn show(screen: &mut String, result: ProcessResult) {
+    match result {
+        ProcessResult::None => {}
+        ProcessResult::TypeString(text) => screen.push_str(&text),
+        ProcessResult::Retype { backspaces, text } => {
+            for _ in 0..backspaces {
+                screen.pop();
+            }
+            screen.push_str(&text);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The same strokes and Escapes, to the letter, as the lykboard's
+/// `the_esc_key_in_steno_is_keymuxs_escape` (`firmware/brain-core/tests/keyboard.rs`): the
+/// board's Esc key types what keymux's Escape does.
+#[test]
+#[allow(clippy::literal_string_with_formatting_args)]
+fn escape_on_a_steno_layer_is_the_boards_escape() {
+    use KeyCode::*;
+    let fixture = Fixture::new("escape-board");
+    let mut p = fixture.processor_with(
+        &config_without_escape_remap(),
+        r#"{"KAT": "{cat^}", "-PB": "and", "-S": "{-|}", "-T": "{:transparent}{:outline:raw}",
+        "-Z": "{:transparent}{:surround:each:`}", "*": "=undo"}"#,
+    );
+    enter_steno(&mut p);
+    let mut screen = String::new();
+    let and = [KC_I, KC_K];
+    let strike = |p: &mut KeymapProcessor, screen: &mut String, keys: &[KeyCode]| {
+        show(screen, chord(p, keys));
+    };
+    let escape = |p: &mut KeymapProcessor| {
+        assert_eq!(p.process_key(KC_ESC, true), ProcessResult::None);
+        assert_eq!(p.process_key(KC_ESC, false), ProcessResult::None);
+    };
+    strike(&mut p, &mut screen, &and);
+    strike(&mut p, &mut screen, &[KC_SCLN]);
+    escape(&mut p);
+    strike(&mut p, &mut screen, &and);
+    assert_eq!(screen, "and and");
+    strike(&mut p, &mut screen, &[KC_S, KC_C, KC_P]);
+    escape(&mut p);
+    strike(&mut p, &mut screen, &and);
+    assert_eq!(screen, "and and cat and");
+    strike(&mut p, &mut screen, &[KC_P]);
+    strike(&mut p, &mut screen, &and);
+    escape(&mut p);
+    strike(&mut p, &mut screen, &and);
+    assert_eq!(screen, "and and cat and -PB and");
+    strike(&mut p, &mut screen, &[KC_QUOT]);
+    strike(&mut p, &mut screen, &and);
+    escape(&mut p);
+    strike(&mut p, &mut screen, &and);
+    assert_eq!(screen, "and and cat and -PB and `and` and");
+    for key in and {
+        assert_eq!(p.process_key(key, true), ProcessResult::None);
+    }
+    escape(&mut p);
+    for key in and {
+        show(&mut screen, p.process_key(key, false));
+    }
+    assert_eq!(screen, "and and cat and -PB and `and` and");
+    strike(&mut p, &mut screen, &[KC_T]);
+    assert_eq!(screen, "and and cat and -PB and `and`");
+}

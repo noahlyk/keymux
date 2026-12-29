@@ -20,6 +20,7 @@ use crate::keycode::KeyCode;
 use crate::plover_hid::{self, KeyMap};
 use crate::steno::journal;
 use crate::steno::layout::Layout;
+use crate::steno::lookup::LookupInput;
 use crate::steno::overlay::OverlayHub;
 use crate::steno::run_control::Runtime;
 use crate::steno::{setup, StenoEngine};
@@ -195,9 +196,39 @@ impl Machine {
         }
     }
 
-    /// An engine command the board's text made: the overlay's own are run here.
+    /// An engine command the board's text made, run as keymux runs its own strokes'.
     pub fn board_command(&mut self, text: &str) {
-        self.engine.board_overlay_control(text);
+        self.engine.board_command(text);
+    }
+
+    /// Whether a lookup or add window is open.
+    pub const fn window_open(&self) -> bool {
+        self.engine.lookup_active()
+    }
+
+    /// The board's Esc while keymux has its strokes: an open window closes, else the steno
+    /// layer's escape.
+    pub fn escape(&mut self) {
+        if self.engine.lookup_active() {
+            self.engine.close_lookup();
+        } else {
+            self.engine.escape();
+        }
+    }
+
+    /// Close the lookup or add window, if one is open.
+    pub fn close_window(&mut self) {
+        self.engine.close_lookup();
+    }
+
+    /// A key of the board keymux grabbed while a window is open.
+    pub fn window_key_event(&mut self, input: &mut LookupInput, key: KeyCode, pressed: bool) {
+        self.engine.window_key_event(input, key, pressed);
+    }
+
+    /// The keys held on the board, for `{:tape:peek}`.
+    pub fn board_peek(&mut self, chord: u32) {
+        self.engine.board_peek(chord);
     }
 
     /// One whole stroke, `bits` in the layer's stroke bits (a lykboard hands its strokes over

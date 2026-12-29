@@ -7,7 +7,7 @@ use super::dict::Dictionary;
 use super::journal::{MachineId, SharedHistory};
 use super::layout::{preset, Layout};
 use super::live;
-use super::lookup::{Lookup, LookupKey, LookupSearch};
+use super::lookup::{Lookup, LookupInput, LookupKey, LookupSearch};
 use super::notation::{Notation, Split};
 use super::overlay::OverlayHub;
 use super::plugin::Chain;
@@ -113,6 +113,10 @@ pub struct StenoEngine {
     hub: &'static OverlayHub,
     /// The lookup that is open right now. While it is, keys are QWERTY input to it.
     lookup: Option<Lookup>,
+    /// What strokes that are not keys type into the open window, translated on a history of its
+    /// own (made with the first such stroke, gone with the window): a steno machine's or a
+    /// lykboard's strokes
+    window_translator: Option<Translator>,
     /// The history's length when a one-shot wrap was armed (see [`Self::drop_undone_wrap`])
     once_armed_at: Option<usize>,
     /// Finds the open lookup's rows off this thread; tests, which look at the result at once,
@@ -325,6 +329,7 @@ impl StenoEngine {
             disabled_in_game_mode,
             hub: OverlayHub::global(),
             lookup: None,
+            window_translator: None,
             once_armed_at: None,
             lookup_search: (!cfg!(test)).then(|| LookupSearch::new(OverlayHub::global())),
             notation: Notation::plain(layout.clone()),
@@ -358,6 +363,7 @@ impl StenoEngine {
     pub fn enter(&mut self) {
         // A lookup left open before leaving the layer isn't carried over
         self.lookup = None;
+        self.window_translator = None;
         // Raw mode is switched on and off on purpose, so it stays on through leaving the layer
         // and coming back; what is armed for the next stroke does not. Its shadow starts again
         // from what is typed now.
@@ -516,6 +522,7 @@ impl StenoEngine {
 
     /// Close the lookup, if one is open.
     pub fn close_lookup(&mut self) {
+        self.window_translator = None;
         if self.lookup.take().is_some() {
             if let Some(search) = &self.lookup_search {
                 search.cancel();
@@ -1203,6 +1210,12 @@ impl StenoEngine {
             self.add_stroke(stroke);
             return None;
         }
+        // Another window is open and the stroke reached the engine (a steno machine, a lykboard
+        // whose strokes keymux takes): what it types goes into the window
+        if self.lookup_active() {
+            self.window_stroke(stroke);
+            return None;
+        }
         // Armed by `{:outline:next}` or `{:outline:explain}`, or following the outline one
         // started: the stroke types notation instead of translating or acting
         // The wrap mode wraps each word: armed afresh before each stroke
@@ -1749,6 +1762,15 @@ impl StenoEngine {
     /// (`combo`: a key combination instead of text). Display only; `stroke` 0 is a line with no
     /// stroke of its own.
     pub fn show_board_stroke(&mut self, stroke: u32, backspaces: u16, text: &str, combo: bool) {
+        // A peek takes no line: keymux shows it while its keys are held (`board_peek`)
+        if !combo
+            && backspaces == 0
+            && text.is_empty()
+            && stroke != 0
+            && self.translator.is_tape_peek(stroke)
+        {
+            return;
+        }
         // The brain types a stroke nothing reads as the stroke itself, in this layer's keys or
         // in Plover's
         let unmatched = !combo
@@ -1780,20 +1802,83 @@ impl StenoEngine {
         self.hub.set_splits(&[stroke], &splits);
     }
 
-    /// An `overlay_control:NAME:PARAM` command from a board's stroke. The lookup is left out: it
-    /// reads strokes keymux translates, which the board's are not.
-    pub fn board_overlay_control(&mut self, command: &str) {
-        use super::overlay_control::{parse, Control, COMMAND};
-        let Some((name, param)) = command
-            .strip_prefix(COMMAND)
-            .and_then(|rest| rest.strip_prefix(':'))
-            .and_then(|rest| rest.split_once(':'))
-        else {
+    /// A stroke while a window is open that does not take strokes as an outline: what it types
+    /// is typed into the window, a new line and a tab being its Enter and Tab, and its commands
+    /// (closing the window) run.
+    fn window_stroke(&mut self, stroke: u32) {
+        self.hub.set_keys(0, 0);
+        let translator = self.window_translator.get_or_insert_with(|| {
+            let mut fresh = self.translator.fresh();
+            let mut options = fresh.options();
+            options.start_attached = true;
+            options.start_capitalized = false;
+            options.spaces_after = false;
+            fresh.set_options(options);
+            fresh
+        });
+        let Some(output) = translator.stroke(stroke) else {
             return;
         };
-        match parse(name, param) {
-            Some(Control::View(view)) => self.hub.control(view),
-            Some(Control::ClearTape) => self.hub.clear_tape(),
+        for op in output.into_ops() {
+            match op {
+                OutputOp::Backspaces(n) => {
+                    for _ in 0..n {
+                        self.lookup_input(LookupKey::Backspace);
+                    }
+                }
+                OutputOp::Text(text) => {
+                    for c in text.chars() {
+                        self.lookup_input(match c {
+                            '\n' => LookupKey::Enter,
+                            '\t' => LookupKey::Next,
+                            c => LookupKey::Char(c),
+                        });
+                    }
+                }
+                OutputOp::Keys(keys) => {
+                    let ops = StenoOutput::Ops(vec![OutputOp::Keys(keys)]);
+                    if let Some(key) = window_key(&ops) {
+                        self.lookup_input(key);
+                    }
+                }
+                OutputOp::Command(command) => self.run_command(&command),
+            }
+        }
+    }
+
+    /// A key of a keyboard keymux grabbed while a window is open (a lykboard's own): typed into
+    /// it as the layers' keys are, Esc and Enter closing it (Enter saves an add form).
+    pub fn window_key_event(&mut self, input: &mut LookupInput, key: KeyCode, pressed: bool) {
+        if let Some(key) = input.key(key, pressed) {
+            self.lookup_input(key);
+        }
+    }
+
+    /// The keys held on a lykboard (`chord`, 0 when all are up): a `{:tape:peek}` chord shows
+    /// the full tape while it is held, as keymux's own strokes do.
+    pub fn board_peek(&mut self, chord: u32) {
+        if chord == 0 {
+            self.end_peek();
+        } else if !self.peeking
+            && !self.loading
+            && self.lookup.is_none()
+            && self.translator.is_tape_peek(chord)
+        {
+            self.peeking = true;
+            self.hub.set_peek(true);
+        }
+    }
+
+    /// An engine command from a board's stroke that only the PC can do: the overlay's own, the
+    /// lookup and add windows and `{:run:NAME}`. The board does the rest itself.
+    pub fn board_command(&mut self, command: &str) {
+        let (name, _) = command.split_once(':').unwrap_or((command, ""));
+        match name.trim().to_ascii_lowercase().as_str() {
+            "lookup" | "add_translation" | "run" | super::overlay_control::COMMAND => {
+                // The dictionaries the windows search may have been let go
+                self.wake();
+                self.run_command(command);
+            }
             _ => {}
         }
     }
@@ -1921,6 +2006,7 @@ impl StenoEngine {
             disabled_in_game_mode: true,
             hub: OverlayHub::global(),
             lookup: None,
+            window_translator: None,
             once_armed_at: None,
             lookup_search: None,
             notation: Notation::plain(Layout::plover()),
@@ -3046,6 +3132,145 @@ mod tests {
 
     fn stroke_of(text: &str) -> u32 {
         Layout::plover().parse_stroke(text).unwrap()
+    }
+
+    // A lykboard's strokes: what keymux does with a command the board's brain sent is what it does with its own stroke
+    // of the same entry. The command strings are the ones the board sends (its `brain-core/tests/keyboard.rs`).
+
+    /// An engine over `{"KAT": entry}` with its own hub, commands recorded.
+    fn board_engine(
+        entry: &str,
+    ) -> (
+        StenoEngine,
+        &'static OverlayHub,
+        std::sync::Arc<super::super::run_control::tests::Recorder>,
+    ) {
+        let entry = serde_json::to_string(entry).unwrap();
+        let (mut engine, hub) = engine_with_hub(&format!(
+            r#"{{"KAT": {entry}, "TKOG": "dog", "*": "=undo"}}"#
+        ));
+        let recorder = std::sync::Arc::new(super::super::run_control::tests::Recorder::default());
+        engine.launcher = Launcher::new(
+            HashMap::from([("screenshot".to_string(), "shoot".to_string())]),
+            recorder.clone(),
+        );
+        (engine, hub, recorder)
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn a_boards_command_does_what_keymuxs_own_stroke_of_the_entry_does() {
+        for (entry, command) in [
+            ("{:lookup}", "lookup"),
+            ("{PLOVER:LOOKUP}", "LOOKUP"),
+            ("{:add_translation}", "add_translation"),
+            ("{PLOVER:ADD_TRANSLATION}", "ADD_TRANSLATION"),
+            ("{:lookup:open}", "overlay_control:lookup:open"),
+            ("{:lookup:close}", "overlay_control:lookup:close"),
+            ("{:lookup:toggle}", "overlay_control:lookup:toggle"),
+            ("{:overlay:show}", "overlay_control:overlay:show"),
+            ("{:overlay:hide}", "overlay_control:overlay:hide"),
+            ("{:overlay:toggle}", "overlay_control:overlay:toggle"),
+            ("{:keyboard:toggle}", "overlay_control:keyboard:toggle"),
+            ("{:tape:toggle}", "overlay_control:tape:toggle"),
+            ("{:tape:clear}", "overlay_control:tape:clear"),
+            ("{:run:screenshot}", "run:screenshot"),
+        ] {
+            let (mut own, own_hub, own_ran) = board_engine(entry);
+            let (mut board, board_hub, board_ran) = board_engine(entry);
+            assert!(own.translate(stroke_of("KAT"), false).is_none(), "{entry}");
+            board.board_command(command);
+            let (a, b) = (own_hub.snapshot(), board_hub.snapshot());
+            assert_eq!(a.lookup, b.lookup, "{entry}");
+            assert_eq!(a.controls, b.controls, "{entry}");
+            assert_eq!(own_ran.ran(), board_ran.ran(), "{entry}");
+            assert_eq!(own.lookup_active(), board.lookup_active(), "{entry}");
+        }
+        let (mut board, _, ran) = board_engine("x");
+        for never in ["shell:rm -rf x", "suspend", "set_config:'a':True", "normal"] {
+            board.board_command(never);
+        }
+        assert!(ran.ran().is_empty() && !board.take_leave_request());
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn a_boards_strokes_type_into_the_open_lookup() {
+        let (mut engine, hub, _) = board_engine("{:lookup}");
+        engine.board_command("lookup");
+        let now = Instant::now();
+        let _ = engine.machine_keys(stroke_of("TKOG"), now);
+        assert_eq!(engine.machine_keys(0, now), None, "nothing typed to the PC");
+        assert_eq!(hub.snapshot().lookup.unwrap().query, "dog");
+        let _ = engine.machine_keys(stroke_of("*"), now);
+        let _ = engine.machine_keys(0, now);
+        assert_eq!(hub.snapshot().lookup.unwrap().query, "");
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn a_translation_is_added_from_the_boards_strokes() {
+        let (mut engine, _, _) = board_engine("cat");
+        engine.board_command("add_translation");
+        let now = Instant::now();
+        let strike = |engine: &mut StenoEngine, bits| {
+            let _ = engine.machine_keys(bits, now);
+            assert_eq!(engine.machine_keys(0, now), None);
+        };
+        let (kat, tkog) = (stroke_of("KAT"), stroke_of("TKOG"));
+        let new = stroke_of("STKPW");
+        strike(&mut engine, new);
+        assert!(engine.takes_strokes());
+        // The text field: moved on to from the window, typed by the board's own keys
+        let mut input = LookupInput::new(crate::steno::typing::TypingLayout::Us);
+        engine.window_key_event(&mut input, KeyCode::KC_ENT, true);
+        assert!(!engine.takes_strokes() && engine.lookup_active());
+        // A stroke writes into the field, a key of the board does too
+        strike(&mut engine, kat);
+        engine.window_key_event(&mut input, KeyCode::KC_S, true);
+        strike(&mut engine, tkog);
+        engine.window_key_event(&mut input, KeyCode::KC_ENT, true);
+        assert!(!engine.lookup_active(), "saved and closed");
+        let out = engine.translate(new, false).map(StenoOutput::into_ops);
+        assert_eq!(out, Some(vec![OutputOp::Text("cats dog".to_string())]));
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn the_boards_escape_closes_the_window_and_keeps_what_is_armed() {
+        let (mut engine, _, _) = board_engine("{:surround:each:`}");
+        engine.translate(stroke_of("KAT"), false);
+        engine.board_command("lookup");
+        engine.close_lookup();
+        assert!(
+            engine.wrap_each.is_some(),
+            "closing a window is not {{:normal}}"
+        );
+    }
+
+    #[test]
+    fn the_boards_escape_closes_the_window() {
+        let (mut engine, hub, _) = board_engine("x");
+        engine.board_command("lookup");
+        let mut input = LookupInput::new(crate::steno::typing::TypingLayout::Us);
+        engine.window_key_event(&mut input, KeyCode::KC_ESC, true);
+        assert!(!engine.lookup_active());
+        assert_eq!(hub.snapshot().lookup, None);
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn a_tape_peek_held_on_the_board_shows_the_tape_and_takes_no_line() {
+        let (mut engine, hub, _) = board_engine("{:tape:peek}");
+        let kat = stroke_of("KAT");
+        engine.board_peek(kat);
+        assert!(hub.snapshot().tape_peek);
+        engine.board_peek(kat | stroke_of("TKOG"));
+        assert!(hub.snapshot().tape_peek, "stays on while more keys join");
+        engine.board_peek(0);
+        assert!(!hub.snapshot().tape_peek);
+        engine.show_board_stroke(kat, 0, "", false);
+        assert!(hub.snapshot().tape.is_empty());
     }
 
     #[test]

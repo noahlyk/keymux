@@ -180,6 +180,7 @@ impl Boards {
                 previews: Arc::default(),
                 shadow: None,
                 previewing: false,
+                grab: None,
                 status: Arc::clone(&status),
             };
             let session = Session::new(
@@ -599,6 +600,8 @@ struct DaemonHooks {
     shadow: Option<crate::steno::translate::Translator>,
     /// The board mirrors its keys: its chords are to be previewed
     previewing: bool,
+    /// The board's keyboard while a window is open, and the modifiers it holds
+    grab: Option<(board::grab::Grab, crate::steno::lookup::LookupInput)>,
     /// What `keymux board` shows
     status: Arc<Mutex<Status>>,
 }
@@ -786,6 +789,45 @@ impl DaemonHooks {
     }
 }
 
+impl DaemonHooks {
+    /// While a lookup or add window is open the board's keyboard is grabbed and typed into it.
+    fn follow_window(&mut self) {
+        let open = self.window_open();
+        if open && self.grab.is_none() {
+            let layout = self
+                .config
+                .plover_hid_layer()
+                .and_then(|(_, _, steno)| {
+                    crate::steno::typing::TypingLayout::parse(&steno.typing_layout)
+                })
+                .unwrap_or_default();
+            self.grab = Some((
+                board::grab::Grab::open(&self.usb_device),
+                crate::steno::lookup::LookupInput::new(layout),
+            ));
+        }
+        let (Some((grab, input)), Some(typer)) = (&mut self.grab, &mut self.typer) else {
+            return;
+        };
+        let machine = typer.machine();
+        let done = grab.poll(open, |key, pressed| {
+            machine.window_key_event(input, key, pressed);
+        });
+        if done {
+            self.grab = None;
+        }
+    }
+}
+
+impl Drop for DaemonHooks {
+    /// The board is gone: its window goes with it (the overlay must not keep showing it).
+    fn drop(&mut self) {
+        if let Some(typer) = &mut self.typer {
+            typer.machine().close_window();
+        }
+    }
+}
+
 impl Hooks for DaemonHooks {
     fn host_levels(&mut self) -> Option<(wire::HostLevels, u64)> {
         let r = board::levels::Watch::shared(&self.levels_user).current();
@@ -844,7 +886,10 @@ impl Hooks for DaemonHooks {
 
     fn stroke(&mut self, stroke: wire::Stroke) {
         if let Some(typer) = self.typer() {
-            if let Err(e) = typer.strike(stroke.bits) {
+            // No keys at all: the board's Esc (no stroke is empty)
+            if stroke.bits == 0 {
+                typer.machine().escape();
+            } else if let Err(e) = typer.strike(stroke.bits) {
                 warn!("lykboard: typing a handed-off stroke failed: {e}");
             }
         }
@@ -879,19 +924,37 @@ impl Hooks for DaemonHooks {
     fn steno_shown(&mut self, on: bool) {
         if let Some(typer) = self.typer() {
             typer.machine().show_layer(on);
+            // Leaving steno closes a window, as leaving keymux's steno layer does: it must not
+            // go on taking the board's keys while the overlay no longer shows it
+            if !on {
+                typer.machine().close_window();
+            }
         }
+        self.follow_window();
     }
 
     fn command(&mut self, text: &str) {
         if let Some(typer) = self.typer() {
             typer.machine().board_command(text);
         }
+        // Grabbed at once: what is typed next goes into the window
+        self.follow_window();
+    }
+
+    fn window_open(&mut self) -> bool {
+        self.typer
+            .as_mut()
+            .is_some_and(|typer| typer.machine().window_open())
     }
 
     fn tick(&mut self) {
+        self.follow_window();
+        let held = self.live.held().map_or(0, |chord| chord.chord);
         let Some(typer) = &mut self.typer else {
             return;
         };
+        // `{:tape:peek}` held on the board (its keys are mirrored)
+        typer.machine().board_peek(held);
         let _ = typer.tick();
         // The dictionaries (re)loaded since the shadow was made: preview with them. Or it was
         // not made yet when the board agreed (no typer then)
