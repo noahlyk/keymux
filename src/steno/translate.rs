@@ -309,11 +309,14 @@ const CURSOR_KEYS: [&str; 14] = [
 #[allow(clippy::literal_string_with_formatting_args)] // a marker, not a format
 fn is_barrier(translation: &Translation) -> bool {
     let english = translation.english.as_deref().unwrap_or_default();
-    if english.contains("{:nobarrier}") {
-        return false;
-    }
-    if english.contains("{:barrier}") || english.contains("{:back") {
-        return true;
+    // Most entries are plain words: one look for a brace before the three for the markers
+    if english.contains('{') {
+        if english.contains("{:nobarrier}") {
+            return false;
+        }
+        if english.contains("{:barrier}") || english.contains("{:back") {
+            return true;
+        }
     }
     translation.formatting.iter().any(|action| {
         action.effective().combo.as_deref().is_some_and(|combo| {
@@ -592,6 +595,7 @@ impl Translator {
                 &late.strokes,
                 Before {
                     text: &late.before,
+                    on_screen: None,
                     base: late.base,
                     log: Some(&late.log),
                 },
@@ -1430,7 +1434,7 @@ impl Translator {
     /// before it: anything that fences the history (a key that moves the caret, a shortcut, a
     /// window change) empties the screen, and a barrier stroke (a key combination that moves
     /// the cursor or deletes, which the screen does not follow) starts it over after itself.
-    fn before(&self, begins: Option<usize>) -> &str {
+    pub(crate) fn before(&self, begins: Option<usize>) -> &str {
         let screen = self.hist.screen.as_str();
         let Some(mut end) = begins else {
             return "";
@@ -1463,7 +1467,8 @@ impl Translator {
     /// [`Self::before`]) and the strokes.
     fn asked(&self, begins: Option<usize>, back: usize) -> Before<'_> {
         Before {
-            text: self.before(begins),
+            text: "",
+            on_screen: Some((self, begins)),
             base: self.hist.strokes.end().saturating_sub(back as u64),
             log: Some(&self.hist.strokes),
         }

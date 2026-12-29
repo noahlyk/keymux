@@ -233,6 +233,7 @@ fn a_plugin_reading_only_a_few_strokes_makes_only_those_calls_however_long_the_h
         &[kat],
         Before {
             text: "",
+            on_screen: None,
             base: 200_000,
             log: Some(&log),
         },
@@ -309,6 +310,7 @@ fn init_context_joins_and_send_early_see_no_history() {
         &[bits("KAT")],
         Before {
             text: "text",
+            on_screen: None,
             base: 3,
             log: Some(&log),
         },
@@ -333,6 +335,7 @@ fn a_plugin_that_does_not_import_the_functions_is_asked_exactly_as_before() {
             &[bits("KAT")],
             Before {
                 text: "x",
+                on_screen: None,
                 base,
                 log: Some(&log),
             },
@@ -407,6 +410,7 @@ fn strokes_struck_while_a_question_is_answered_do_not_change_what_it_reads() {
             &[bits("KAT")],
             Before {
                 text: "",
+                on_screen: None,
                 base: 3000,
                 log: Some(&log),
             },
@@ -430,6 +434,7 @@ fn a_question_cut_under_by_undo_reads_nothing_instead_of_other_strokes() {
             &[bits("KAT")],
             Before {
                 text: "",
+                on_screen: None,
                 base,
                 log: Some(&log),
             },

@@ -178,6 +178,7 @@ use super::parts::Parts;
 use super::run_control::Trust;
 use super::source::is_plugin_file;
 use super::strokes::{StrokeLog, Window};
+use super::translate::Translator;
 use super::worker::{Asked, Budget, Read, Worker};
 use crate::lock;
 use anyhow::{bail, Context, Result};
@@ -746,14 +747,35 @@ impl PluginStep {
 
 /// What is before a run of strokes that a plugin may be told: the text typed (see `context`),
 /// and the strokes struck (see the history functions), as of the run's first stroke.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Before<'a> {
-    /// The text typed before the run
+    /// The text typed before the run, as given (see [`Self::typed`])
     pub text: &'a str,
+    /// The translator and where on its screen the run's text starts, to work the text out from
+    /// instead, and only once a plugin is asked: a stroke the dictionaries answer never needs
+    /// it, and working it out looks through the whole history
+    pub on_screen: Option<(&'a Translator, Option<usize>)>,
     /// The absolute index in `log` of the run's first stroke
     pub base: u64,
     /// The strokes struck, if known
     pub log: Option<&'a StrokeLog>,
+}
+
+impl<'a> Before<'a> {
+    /// The text typed before the run.
+    pub fn typed(&self) -> &'a str {
+        self.on_screen
+            .map_or(self.text, |(translator, begins)| translator.before(begins))
+    }
+}
+
+impl fmt::Debug for Before<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Before")
+            .field("text", &self.typed())
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One step of a lookup: a run of dictionary files merged together, or one plugin.
@@ -1208,7 +1230,7 @@ impl Chain {
                     match asked {
                         Asked::Answered(found) => found,
                         Asked::Late => {
-                            budget.mark_late(strokes, before.text, before.base);
+                            budget.mark_late(strokes, before.typed(), before.base);
                             None
                         }
                     }
@@ -1235,7 +1257,7 @@ impl Chain {
                         plugin,
                         reader,
                         &self.layout.render_strokes(strokes),
-                        plugin.before(before.text),
+                        plugin.before(before.typed()),
                         plugin.window(&before).as_ref(),
                     )
                     // A plugin's reading is a guess at a word: it never runs a command line
@@ -1259,7 +1281,7 @@ impl Chain {
             Step::Plugin(plugin) => plugin.reader.as_ref().is_none_or(|reader| {
                 reader.settled(
                     &outline,
-                    plugin.before(before.text),
+                    plugin.before(before.typed()),
                     plugin.window(&before).as_ref(),
                 )
             }),
