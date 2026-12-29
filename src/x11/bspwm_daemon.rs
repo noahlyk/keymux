@@ -49,6 +49,8 @@ pub fn run_bspwm_daemon() -> Result<()> {
                     }
                 }
             }
+            // Only niri has an overview
+            Ok(crate::window_manager::WindowManagerEvent::OverviewChanged(_)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 error!("bspwm monitor died, exiting");

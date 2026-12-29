@@ -1050,6 +1050,27 @@ fn another_game_is_played_after_one_was_left_and_the_left_one_stays_out() {
     rig.until("back to the left one", |r| slot(r) == 1);
 }
 
+/// What the daemon sends around the overview: `Off` while it is open, `On` again when it closes.
+#[test]
+fn the_overview_over_a_game_leaves_and_returns_also_quickly() {
+    let mut rig = game_rig("keymux-lykboard-game-overview");
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("gaming", |r| slot(r) == 0);
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
+    rig.until("the overview", |r| slot(r) == 1);
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("closed", |r| slot(r) == 0);
+    for _ in 0..20 {
+        rig.control.send(Control::GameMode(Play::Off)).unwrap();
+        rig.control.send(Control::GameMode(Play::On)).unwrap();
+    }
+    rig.run_for(Duration::from_millis(300));
+    assert_eq!(slot(&rig), 0);
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
+    rig.until("open again", |r| slot(r) == 1);
+    assert_eq!(crate::lock(&rig.seen).game_left, [] as [bool; 0]);
+}
+
 #[test]
 fn game_mode_is_applied_again_after_a_reconnect() {
     let mut rig = game_rig("keymux-lykboard-game-reconnect");

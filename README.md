@@ -628,6 +628,12 @@ Game mode activates automatically when the focused window matches one of:
 9. **IS_GAME env var**: the process has `IS_GAME=1` in its environment
 10. **Process tree**: a parent process is `gamescope` or `gamemode`(d)
 
+**niri's overview is a window of its own, and not a game.** While it is open game mode is off,
+also over a focused game; closing it looks at the focused window again. The board's own
+Fn+top-left is not touched by it, and `keymux gamemode global always-on` stays on. This needs
+`keymux niri-daemon` and a niri that reports the overview on its event stream; an older one
+changes nothing.
+
 This runs per-compositor (Niri, Hyprland, Sway, i3, bspwm - see
 Installation), and is intentionally a fixed set of heuristics, not something
 you edit in `config.ron`. When a heuristic gets something wrong for a

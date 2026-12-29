@@ -126,6 +126,8 @@ pub struct Daemon {
     /// resolve "the currently focused window" for CLI commands and to
     /// recompute game mode immediately when an override changes.
     last_focused_window: Option<WindowInfo>,
+    /// The compositor's overview is open: a window of its own, which is not a game.
+    overview_open: bool,
     /// UIDs we've already warned about having no config file, so the
     /// warning is logged once per session rather than every 5-second
     /// session-refresh tick.
@@ -160,11 +162,16 @@ impl Daemon {
             ));
         }
 
+        Ok(Self::idle())
+    }
+
+    /// A daemon that has not looked at anything yet.
+    fn idle() -> Self {
         let session_manager = SessionManager::new();
         let (processor_dead_tx, processor_dead_rx) = unbounded();
         let (board_events_tx, board_events_rx) = unbounded();
 
-        Ok(Self {
+        Self {
             user_configs: HashMap::new(),
             session_manager,
             all_keyboards: HashMap::new(),
@@ -178,12 +185,13 @@ impl Daemon {
             global_override: GlobalOverride::default(),
             window_overrides: HashMap::new(),
             last_focused_window: None,
+            overview_open: false,
             warned_missing_config: HashSet::new(),
             machines: Machines::default(),
             boards: Boards::default(),
             board_events_tx,
             board_events_rx,
-        })
+        }
     }
 
     /// Run the daemon's event loop.
@@ -1722,7 +1730,23 @@ impl Daemon {
             crate::steno::journal::fence_all();
         }
         self.last_focused_window = Some(window);
-        self.set_game_mode_all(state.is_game_mode());
+        self.apply_game_mode(&state);
+    }
+
+    /// Apply the focused window's game mode. The open overview is in front of that window and
+    /// is not a game; only `keymux gamemode global always-on`, which ignores windows, holds.
+    fn apply_game_mode(&mut self, window: &crate::niri::gamemode_detection::GameModeState) {
+        let covered = self.overview_open && self.global_override != GlobalOverride::AlwaysOn;
+        self.set_game_mode_all(window.is_game_mode() && !covered);
+    }
+
+    fn set_overview(&mut self, open: bool) {
+        if self.overview_open == open {
+            return;
+        }
+        debug!("Overview open: {open}");
+        self.overview_open = open;
+        self.recompute_and_apply_game_mode();
     }
 
     /// Recompute game mode from the last known focused window and apply it.
@@ -1731,7 +1755,7 @@ impl Daemon {
     fn recompute_and_apply_game_mode(&mut self) {
         if let Some(window) = self.last_focused_window.clone() {
             let state = self.resolve_effective_game_mode(&window);
-            self.set_game_mode_all(state.is_game_mode());
+            self.apply_game_mode(&state);
         }
     }
 
@@ -1799,6 +1823,10 @@ impl Daemon {
             }
             IpcRequest::WindowFocusChanged { app_id, pid, title } => {
                 self.handle_window_focus_changed(WindowInfo { app_id, pid, title });
+                IpcResponse::Ok
+            }
+            IpcRequest::Overview { open } => {
+                self.set_overview(open);
                 IpcResponse::Ok
             }
             IpcRequest::GetFocusedWindow => {
@@ -2088,6 +2116,9 @@ impl Daemon {
             crate::window_manager::WindowManagerEvent::WindowFocusChanged(window_info) => {
                 self.handle_window_focus_changed(window_info);
             }
+            crate::window_manager::WindowManagerEvent::OverviewChanged(open) => {
+                self.set_overview(open);
+            }
         }
     }
 
@@ -2206,5 +2237,102 @@ impl Daemon {
             }
             self.keyboard_owners.remove(&kbd_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+    use crate::lykboard::session::Play;
+    use crate::window_manager::WindowManagerEvent::OverviewChanged;
+
+    fn focus(daemon: &mut Daemon, app_id: &str) {
+        daemon.handle_ipc_request(IpcRequest::WindowFocusChanged {
+            app_id: Some(app_id.to_string()),
+            pid: None,
+            title: None,
+        });
+    }
+
+    fn overview(daemon: &mut Daemon, open: bool) {
+        daemon.handle_ipc_request(IpcRequest::Overview { open });
+    }
+
+    /// What keymux's own keyboards and the boards are told.
+    fn playing(daemon: &Daemon) -> (bool, Play) {
+        (daemon.game_mode_active, daemon.boards.play())
+    }
+
+    const GAME: (bool, Play) = (true, Play::On);
+    const NONE: (bool, Play) = (false, Play::Off);
+
+    #[test]
+    fn the_overview_over_a_game_is_not_a_game_and_closing_it_is() {
+        let mut daemon = Daemon::idle();
+        focus(&mut daemon, "steam_app_1");
+        assert_eq!(playing(&daemon), GAME);
+        overview(&mut daemon, true);
+        assert_eq!(playing(&daemon), NONE);
+        // Moving around in the overview changes nothing, onto a game or off it
+        focus(&mut daemon, "kitty");
+        focus(&mut daemon, "steam_app_1");
+        assert_eq!(playing(&daemon), NONE);
+        overview(&mut daemon, false);
+        assert_eq!(playing(&daemon), GAME);
+        // Picked another window in the overview
+        overview(&mut daemon, true);
+        focus(&mut daemon, "kitty");
+        overview(&mut daemon, false);
+        assert_eq!(playing(&daemon), NONE);
+        // niri's own monitor reports it the same way
+        focus(&mut daemon, "steam_app_1");
+        daemon.process_niri_event(OverviewChanged(true));
+        assert_eq!(playing(&daemon), NONE);
+        daemon.process_niri_event(OverviewChanged(false));
+        assert_eq!(playing(&daemon), GAME);
+    }
+
+    #[test]
+    fn quick_opening_and_closing_ends_where_the_overview_is() {
+        let mut daemon = Daemon::idle();
+        overview(&mut daemon, true);
+        overview(&mut daemon, false);
+        assert_eq!(playing(&daemon), NONE, "nothing was focused yet");
+        focus(&mut daemon, "steam_app_1");
+        for _ in 0..50 {
+            overview(&mut daemon, true);
+            overview(&mut daemon, true);
+            assert_eq!(playing(&daemon), NONE);
+            overview(&mut daemon, false);
+            assert_eq!(playing(&daemon), GAME);
+        }
+    }
+
+    #[test]
+    fn overrides_do_not_bring_a_game_into_the_overview_but_always_on_holds() {
+        let mut daemon = Daemon::idle();
+        focus(&mut daemon, "kitty");
+        overview(&mut daemon, true);
+        daemon.handle_ipc_request(IpcRequest::SetWindowOverride {
+            app_id: "kitty".into(),
+            state: Some(WindowOverride::On),
+        });
+        assert_eq!(playing(&daemon), NONE);
+        overview(&mut daemon, false);
+        assert_eq!(playing(&daemon), GAME);
+        daemon.handle_ipc_request(IpcRequest::SetGlobalOverride(GlobalOverride::AlwaysOn));
+        overview(&mut daemon, true);
+        assert_eq!(playing(&daemon), GAME);
+    }
+
+    #[test]
+    fn a_game_left_on_the_board_is_still_left_after_the_overview() {
+        let mut daemon = Daemon::idle();
+        focus(&mut daemon, "steam_app_1");
+        daemon.boards.event(BoardEvent::GameLeft(true));
+        overview(&mut daemon, true);
+        assert_eq!(daemon.boards.play(), Play::Off);
+        overview(&mut daemon, false);
+        assert_eq!(playing(&daemon), (true, Play::Left));
     }
 }

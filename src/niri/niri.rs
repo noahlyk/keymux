@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use tracing::{error, info};
 
-use crate::window_manager::{EventSink, WindowInfo, WindowManager};
+use crate::window_manager::{EventSink, WindowInfo, WindowManager, WindowManagerEvent};
 
 #[derive(Clone)]
 pub struct Niri;
@@ -233,9 +233,23 @@ pub mod ipc {
         line.starts_with("{\"WindowClosed\"")
     }
 
-    /// Follow the event stream until it ends; `on_event` is called for each line `wanted`
+    /// The overview's state, if an event line of the event stream reports it. niri sends it
+    /// when the stream opens and on every change; one older than the overview never does.
+    #[must_use]
+    pub fn overview_change(line: &str) -> Option<bool> {
+        if !line.starts_with("{\"OverviewOpenedOrClosed\"") {
+            return None;
+        }
+        let event: Value = serde_json::from_str(line).ok()?;
+        event
+            .get("OverviewOpenedOrClosed")?
+            .get("is_open")?
+            .as_bool()
+    }
+
+    /// Follow the event stream until it ends; `on_event` is called with each line `wanted`
     /// takes and stops the loop by returning false. Whether the stream could be opened.
-    pub fn follow(wanted: fn(&str) -> bool, mut on_event: impl FnMut() -> bool) -> bool {
+    pub fn follow(wanted: fn(&str) -> bool, mut on_event: impl FnMut(&str) -> bool) -> bool {
         let Some(mut stream) = connect() else {
             return false;
         };
@@ -251,7 +265,7 @@ pub mod ipc {
         }
         for line in lines {
             let Ok(line) = line else { break };
-            if wanted(&line) && !on_event() {
+            if wanted(&line) && !on_event(&line) {
                 break;
             }
         }
@@ -277,12 +291,11 @@ pub fn start_niri_monitor_sync(tx: impl EventSink) {
     }
     std::thread::spawn(move || loop {
         info!("niri: following the event stream on its socket");
-        let opened = ipc::follow(ipc::is_focus_change, || {
-            tx.send_event(
-                crate::window_manager::WindowManagerEvent::WindowFocusChanged(
-                    Niri::get_focused_window_info(),
-                ),
-            )
+        let opened = ipc::follow(is_wanted, |line| {
+            tx.send_event(ipc::overview_change(line).map_or_else(
+                || WindowManagerEvent::WindowFocusChanged(Niri::get_focused_window_info()),
+                WindowManagerEvent::OverviewChanged,
+            ))
         });
         if !opened {
             error!("niri: event stream socket unusable; trying `niri msg event-stream`");
@@ -290,14 +303,21 @@ pub fn start_niri_monitor_sync(tx: impl EventSink) {
             return;
         }
         error!("niri: event stream ended, reconnecting in 5 seconds...");
+        // No close would be heard any more; a new stream says if it is still open
+        tx.send_event(WindowManagerEvent::OverviewChanged(false));
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
+}
+
+/// The event stream lines the monitor passes on.
+fn is_wanted(line: &str) -> bool {
+    ipc::is_focus_change(line) || ipc::overview_change(line).is_some()
 }
 
 /// On a thread of its own: `closed` gets the app_ids still open each time a window closes.
 pub fn start_close_monitor(closed: impl Fn(Vec<String>) + Send + 'static) {
     std::thread::spawn(move || loop {
-        ipc::follow(ipc::is_window_close, || {
+        ipc::follow(ipc::is_window_close, |_| {
             if let Some(windows) = ipc::windows() {
                 closed(windows.into_iter().filter_map(|w| w.app_id).collect());
             }
@@ -335,6 +355,18 @@ mod ipc_tests {
         assert_eq!(parse_reply(none, "FocusedWindow").unwrap().len(), 0);
         assert!(parse_reply(r#"{"Err":"no"}"#, "FocusedWindow").is_none());
         assert!(parse_reply("garbage", "Windows").is_none());
+    }
+
+    #[test]
+    fn the_overview_events_of_the_stream_are_read() {
+        let open = r#"{"OverviewOpenedOrClosed":{"is_open":true}}"#;
+        let closed = r#"{"OverviewOpenedOrClosed":{"is_open":false}}"#;
+        assert_eq!(overview_change(open), Some(true));
+        assert_eq!(overview_change(closed), Some(false));
+        assert!(super::is_wanted(open) && super::is_wanted(closed));
+        assert_eq!(overview_change(r#"{"WindowFocusChanged":{"id":5}}"#), None);
+        assert_eq!(overview_change(r#"{"OverviewOpenedOrClosed":{}}"#), None);
+        assert!(!super::is_wanted(r#"{"WindowsChanged":{"windows":[]}}"#));
     }
 
     #[test]

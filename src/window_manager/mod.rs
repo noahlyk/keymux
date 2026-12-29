@@ -15,6 +15,8 @@ pub struct WindowInfo {
 #[derive(Debug, Clone)]
 pub enum WindowManagerEvent {
     WindowFocusChanged(WindowInfo),
+    /// The compositor's overview opened (`true`) or closed; only niri reports it.
+    OverviewChanged(bool),
 }
 
 /// Where a monitor sends the events it reads. `false` once nobody is listening any more.

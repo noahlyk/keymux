@@ -22,8 +22,10 @@ pub fn watch_window_focus(interrupt: Sender<()>) {
         .spawn(move || {
             let (tx, rx) = mpsc::channel();
             crate::niri::start_niri_monitor_sync(tx);
-            while let Ok(WindowManagerEvent::WindowFocusChanged(_)) = rx.recv() {
-                if interrupt.send(()).is_err() {
+            while let Ok(event) = rx.recv() {
+                if matches!(event, WindowManagerEvent::WindowFocusChanged(_))
+                    && interrupt.send(()).is_err()
+                {
                     return; // the Wayland loop is gone
                 }
             }

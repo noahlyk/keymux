@@ -1,6 +1,6 @@
 use crate::ipc::{send_request, DaemonWatch, IpcRequest, IpcResponse};
 use crate::niri;
-use crate::window_manager::WindowManagerEvent::WindowFocusChanged;
+use crate::window_manager::WindowManagerEvent::{OverviewChanged, WindowFocusChanged};
 use anyhow::Result;
 use std::sync::mpsc;
 use std::thread;
@@ -58,6 +58,12 @@ pub fn run_niri_daemon() -> Result<()> {
                         error!("Failed to send window focus update to daemon: {}", e);
                         error!("Is keymux daemon running?");
                     }
+                }
+            }
+            Ok(OverviewChanged(open)) => {
+                info!("Overview {}", if open { "opened" } else { "closed" });
+                if let Err(e) = send_request(&IpcRequest::Overview { open }) {
+                    error!("Failed to send the overview state to daemon: {}", e);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}

@@ -279,7 +279,7 @@ impl Boards {
         self.tell_play();
     }
 
-    fn play(&self) -> Play {
+    pub(crate) fn play(&self) -> Play {
         match &self.game {
             None => Play::Off,
             Some(game) if self.left.contains(game) => Play::Left,

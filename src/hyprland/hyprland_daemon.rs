@@ -49,6 +49,8 @@ pub fn run_hyprland_daemon() -> Result<()> {
                     }
                 }
             }
+            // Only niri has an overview
+            Ok(crate::window_manager::WindowManagerEvent::OverviewChanged(_)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 error!("Hyprland monitor died, exiting");

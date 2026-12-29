@@ -77,6 +77,9 @@ pub enum IpcRequest {
     /// Reported by the niri watcher when a window closes: the app_ids still open. A game
     /// left with the lykboard's Fn+top-left is forgotten once its window is gone.
     OpenWindows { app_ids: Vec<String> },
+    /// Reported by the niri watcher: the overview opened or closed. While it is open no
+    /// window is a game.
+    Overview { open: bool },
 }
 
 /// What `keymux board` asks.
