@@ -1059,6 +1059,29 @@ fn game_mode_is_applied_again_after_a_reconnect() {
     rig.until("typing again", |r| slot(r) == 1);
 }
 
+/// The game loses focus while the board is away: it comes back in its boot profile and stays.
+#[test]
+fn a_game_left_while_the_board_was_away_is_not_applied_again() {
+    let mut rig = game_rig("keymux-lykboard-game-stale");
+    rig.control.send(Control::GameMode(Play::On)).unwrap();
+    rig.until("gaming", |r| slot(r) == 0);
+    crate::lock(&rig.board).answers = false;
+    rig.until("lapsed", |r| !crate::lock(&r.status).connected);
+    rig.control.send(Control::GameMode(Play::Off)).unwrap();
+    {
+        let mut board = crate::lock(&rig.board);
+        board.slot = 1;
+        board.game = false;
+        board.answers = true;
+    }
+    rig.until("back", |r| crate::lock(&r.status).connected);
+    for _ in 0..20 {
+        rig.session.step(Duration::from_millis(5));
+    }
+    assert_eq!(slot(&rig), 1);
+    assert!(!flag(&rig));
+}
+
 /// Fn+top-left in steno: the flag changes, the profile stays.
 fn board_flag_key(rig: &Rig) {
     let mut board = crate::lock(&rig.board);
