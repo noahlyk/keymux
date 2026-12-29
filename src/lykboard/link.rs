@@ -55,9 +55,20 @@ impl Port for Hidraw {
             events: libc::POLLIN,
             revents: 0,
         };
-        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        // SAFETY: one valid pollfd, and 1 says so
-        let ready = unsafe { libc::poll(std::ptr::from_mut(&mut pollfd), 1, millis) };
+        // To the nanosecond: `poll` counts whole milliseconds and takes a wait shorter than one
+        // as none at all, so the last millisecond before every deadline was spent asking again
+        // and again (some 20,000 times a second, a steady 5 % of a core)
+        let wait = timespec(timeout);
+        // SAFETY: one valid pollfd, and 1 says so; `wait` is a valid timespec, and no signal
+        // mask is changed
+        let ready = unsafe {
+            libc::ppoll(
+                std::ptr::from_mut(&mut pollfd),
+                1,
+                std::ptr::from_ref(&wait),
+                std::ptr::null(),
+            )
+        };
         if ready < 0 {
             let error = io::Error::last_os_error();
             return if error.kind() == io::ErrorKind::Interrupted {
@@ -84,6 +95,14 @@ impl Port for Hidraw {
             ));
         }
         Ok(Some(buffer))
+    }
+}
+
+/// `wait` as the kernel's timespec, whole.
+fn timespec(wait: Duration) -> libc::timespec {
+    libc::timespec {
+        tv_sec: libc::time_t::try_from(wait.as_secs()).unwrap_or(libc::time_t::MAX),
+        tv_nsec: libc::c_long::from(wait.subsec_nanos()),
     }
 }
 
@@ -290,6 +309,40 @@ mod tests {
     use super::fake::FakePort;
     use super::*;
     use crate::lykboard::wire::{cmd, short_answer, Fingerprint, Stroke};
+
+    /// A node with nothing to read: one end of a socket pair, the other kept open.
+    fn quiet_node() -> (Hidraw, std::os::unix::net::UnixStream) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(ours));
+        (Hidraw { file }, theirs)
+    }
+
+    #[test]
+    fn a_wait_shorter_than_a_millisecond_is_waited_out_not_spun() {
+        // `poll` took 800 us as 0 ms and came back at once: the session's loop then asked again
+        // and again until its deadline
+        let (mut node, _other) = quiet_node();
+        for wait in [Duration::from_micros(800), Duration::from_micros(2_500)] {
+            let start = Instant::now();
+            assert!(node.read(wait).unwrap().is_none());
+            assert!(
+                start.elapsed() >= wait,
+                "{wait:?} came back after {:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_waiting_on_the_node_is_read_at_once() {
+        let (mut node, mut other) = quiet_node();
+        let mut report = [0u8; REPORT_LEN];
+        report[0] = cmd::STROKE;
+        other.write_all(&report).unwrap();
+        let start = Instant::now();
+        assert_eq!(node.read(Duration::from_secs(5)).unwrap(), Some(report));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn an_answer_is_matched_by_command_and_id_and_events_are_kept() {
